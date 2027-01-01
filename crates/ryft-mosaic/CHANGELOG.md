@@ -8,6 +8,43 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- The compiler report now describes the threads of a block under `thread_roles` and the shared memory of each lifetime
+  under `shared_scope[scope]`. For a rejected kernel it lists every constraint that rejects the kernel on its own under
+  `blocker[constraint]`. If no relaxed request admits the kernel, `blocker[kernel]` has the first error. The report also
+  marks every native product instruction that the target lacks, not only the first one.
+- Added `F16` inputs to portable `Mma::Warp` products and `GpuOperation::WarpMma`.
+- Loops of `Mma::Warp` products with at least two pipeline stages can now keep their products and sums in registers on
+  compute capabilities 12.0 and 12.1, while an additional warp copies the tiles of the next iterations. The five kernels
+  of prompt tree attention fit into the 99 KiB of these targets with two stages and tiles of 32 by 16 or 16 by 32.
+  Loops that do not qualify or do not fit keep the previous schedule.
+- `Mma::Wgmma` now accepts portable products with any positive multiple of 64 rows. Each 64 rows take their own sequence
+  of WGMMA instructions. This path has only been compiled, not run on a device.
+- A kernel with `Mma::Wgmma` whose only loop projects tiles, updates a running sum or does both can now keep the sum in
+  registers. A separate warp copies the tiles of later iterations into shared memory, and the products read them there
+  without repacking. The compiler selects this schedule with two or more pipeline stages for 64 or 128 rows and reports
+  `wgmma` under `product_pipeline`. It has only been compiled, not run on a device.
+- Added `Compiler::native_regions` to propose the matrix families of one or more tile variants of a kernel to
+  `KernelTuner::prepare_contract`. The selection report gives the reason for each rejected combination.
+
+### Changed
+
+- The compiler now reduces a larger shared memory declaration to 227 KiB on compute capability 9.0 and to 99 KiB on 12.0
+  and 12.1, as it already did for 10.0. XLA already rejects such targets for devices that report these capacities.
+- `schedule_fallback` now lists the reason for every product schedule and launch that the compiler skipped. It also
+  appears if no candidate fits.
+- The errors for WGMMA and native `NVFP4` products now name either the compute capability or the number of threads,
+  instead of both. Those for dynamic grids and register limits name either the compute capability or the PTX version.
+- A rejected kernel no longer reports its native instructions as applied.
+- The configuration key of the compiler now covers every source file that affects generated code. Existing compiled
+  kernels and tuning results are therefore invalidated once.
+- Kernels with `Mma::Wgmma` products now defer element-wise operations to their consumers, which usually lowers their
+  peak shared memory. If a kernel does not fit that way, the compiler stores the results as before and gives the reason
+  under `schedule_fallback`. Outside of the new pipeline, the products still write their results to shared memory.
+- Documented that tensor memory on compute capability 10.3 is checked through native compilation and has not run on a
+  device.
+
 ## [0.0.3] - 2027-01-01
 
 ### Added

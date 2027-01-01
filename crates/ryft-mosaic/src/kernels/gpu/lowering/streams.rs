@@ -119,6 +119,7 @@ use crate::kernels::gpu::lowering::products::{ProductRing, is_dimension_arithmet
 use crate::kernels::gpu::lowering::tmem::Tmem;
 use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, Participants, Plan, StoreWindow, append};
 use crate::kernels::gpu::operations::GpuExtension;
+use crate::kernels::gpu::scheduling::roles::ProductRoles;
 use crate::kernels::gpu::synchronization::{
     ClusterOrder, SynchronizationError, SynchronizationEvent, check_transaction,
 };
@@ -712,6 +713,19 @@ impl ProductStream {
         Ok(())
     }
 
+    /// Describes the threads that have each role in a block with the given `roles`. The issuing warps of a stream with
+    /// shared workers also store the results.
+    pub(super) fn participants(&self, roles: &ProductRoles) -> String {
+        let copy = roles.copies().start / 32;
+        let matrix = roles.issuers().start / 32;
+        let computation = roles.computation();
+        let joined = if self.shared_workers.is_some() { ", including both issuing warps" } else { "" };
+        format!(
+            "copies by one thread of warp {copy}, products by one thread of warp {matrix} in the first block, loads, \
+             array operations and stores by threads {computation:?}{joined}"
+        )
+    }
+
     /// Returns the number of bytes before the barriers in the shared buffer of the stream, which hold the responses.
     fn response_bytes(&self) -> usize {
         if self.dynamic { RESPONSES * RESPONSE_BYTES } else { 0 }
@@ -1249,13 +1263,16 @@ impl<'c, 't> Lowering<'c, 't> {
     /// # Errors
     ///
     /// Returns an error in the program of an issuing thread, which would wait forever. [`ProductStream`] admits only
-    /// kernels whose issuing threads need no barrier.
+    /// kernels whose issuing threads need no barrier. Without a stream, returns an error if only some threads of the
+    /// block run the current code.
     pub(super) fn join_threads(&mut self, block: &mut DetachedBlock<'c, 't>) -> Result<(), Error> {
         let Some(stream) = &mut self.stream else {
             if let Some(threads) = self.drain_threads {
                 return self.warp_barrier(block, 0, threads);
             }
 
+            let instruction = self.event_instruction();
+            self.synchronization[0].validate_block_barrier(instruction, &self.active_threads)?;
             if self.register_path.is_some() {
                 // All paths join at distinct instructions. An aligned barrier requires one shared site.
                 return self.warp_barrier(block, 0, self.synchronization[0].participants().get() as usize);

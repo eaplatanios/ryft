@@ -90,7 +90,7 @@ use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
 use ryft_mlir::dialects::builtin::VectorTypeDimension;
 use ryft_mlir::dialects::nvvm::{SharedSpace, Tcgen05FenceKind, Tcgen05WaitKind};
 use ryft_mlir::dialects::vector::BitCastArguments;
-use ryft_mlir::dialects::{arith, llvm, nvvm, scf, vector};
+use ryft_mlir::dialects::{arith, gpu, llvm, nvvm, scf, vector};
 use ryft_mlir::{Attribute, Block, DetachedBlock, Operation, Type, TypeRef, UnknownLocationRef, Value};
 
 use crate::kernels::gpu::lowering::arrays::{
@@ -196,7 +196,8 @@ impl Rows {
     ///   - `body`: Body region of the loop.
     ///   - `columns`: Number of columns of every projection and of `left`.
     ///   - `products`: Projections in the order of their tensor memory columns. The rows must read each of them.
-    ///     Each projection has 128 rows, or 256 for paired row groups and wide split products.
+    ///     Each projection has 128 rows, or 256 for paired row groups and wide split products. With sums in registers
+    ///     it can also have 64 rows.
     ///   - `left`: Left-hand side input of the update before any block quantization, if the loop has an update.
     ///   - `factor`: Value that rescales the running sum, if any. Each thread needs one element of it.
     ///   - `carries`: Positions of the loop state that hold one scalar per row and change across iterations.
@@ -218,6 +219,7 @@ impl Rows {
         let height = match products.as_slice() {
             [first] if left.is_some() && matches!(dimensions(*first)?.as_slice(), [256, 64 | 128]) => 256,
             [first, _] if left.is_none() && dimensions(*first)? == [256, 128] => 256,
+            _ if products.first().copied().or(left).and_then(dimensions).is_some_and(|shape| shape[0] == 64) => 64,
             _ => 128,
         };
         if products.iter().any(|&product| dimensions(product).as_deref() != Some(&[height, columns])) {
@@ -273,7 +275,7 @@ impl Rows {
 
         // The 256-row schedule stages only column vectors shared by all rows. A 128-element vector cannot
         // supply one scalar per logical row in this schedule.
-        let candidates = if height == 128 { staged_rows(body, available, columns) } else { Vec::new() };
+        let candidates = if height <= 128 { staged_rows(body, available, height, columns) } else { Vec::new() };
         let mut selected = Vec::new();
 
         let mut updates = Vec::with_capacity(carries.len());
@@ -695,6 +697,33 @@ impl Rows {
         found
     }
 
+    /// Returns the number of logical rows.
+    pub(super) fn height(&self) -> usize {
+        self.height
+    }
+
+    /// Returns whether four threads can share each row in the pairs of columns that a WGMMA product assigns to them.
+    /// Every reduction then has to combine 32-bit elements of the four threads, which a warp can exchange directly.
+    pub(super) fn supports_fragments<Extension: KernelExtension>(
+        &self,
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    ) -> bool {
+        self.widths.iter().all(|&width| width <= 1 || width.is_multiple_of(8))
+            && body.instructions().iter().all(|instruction| {
+                let KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Reduce(_))) =
+                    instruction.operation()
+                else {
+                    return true;
+                };
+                let output = instruction.outputs()[0];
+                self.widths[output.index()] == 0
+                    || matches!(
+                        body.atoms()[output.index()].r#type().as_array_type().unwrap().data_type(),
+                        DataType::F32 | DataType::I32 | DataType::U32
+                    )
+            })
+    }
+
     /// Whether the rows rescale the sum before each update.
     pub(super) fn rescales(&self) -> bool {
         self.factor.is_some()
@@ -928,7 +957,7 @@ impl<'c, 't> Lowering<'c, 't> {
             &[KernelValue<'c, 't>],
         ) -> Result<(), Error>,
     ) -> Result<Vec<KernelValue<'c, 't>>, Error> {
-        let start = RowStart { paired_column: Some(0), row: self.thread, column: None };
+        let start = RowStart { paired_column: Some(0), row: self.thread, column: None, interleaved: false };
         let local_mask = rows.predicate.is_some_and(|mask| {
             let used = rows.required_widths(body, [mask], None);
             rows.products.iter().all(|id| used[id.index()] == 0)
@@ -1018,8 +1047,8 @@ impl<'c, 't> Lowering<'c, 't> {
                 *width = (*width).min(count);
             }
 
-            let origin =
-                RowStart { paired_column: Some(first), row: self.thread, column: Some(self.index(block, first)?) };
+            let column = Some(self.index(block, first)?);
+            let origin = RowStart { paired_column: Some(first), row: self.thread, column, interleaved: false };
 
             self.evaluate_rows(block, body, rows, inputs, &needed, &mut local, origin, all)?;
 
@@ -1107,7 +1136,7 @@ impl<'c, 't> Lowering<'c, 't> {
         mut inputs: Vec<(AtomId, KernelValue<'c, 't>)>,
         project: impl FnOnce(&mut DetachedBlock<'c, 't>) -> Result<Option<KernelValue<'c, 't>>, Error>,
     ) -> Result<RowValues<'c, 't>, Error> {
-        let start = RowStart { paired_column: None, row, column: None };
+        let start = RowStart { paired_column: None, row, column: None, interleaved: false };
         let all = self.all_columns(block, body, rows, &inputs, start.row)?;
         let mut values = vec![Vec::new(); rows.widths.len()];
         let direct = rows.predicate.zip(all).map(|(predicate, _)| rows.direct_widths(body, predicate));
@@ -1135,6 +1164,50 @@ impl<'c, 't> Lowering<'c, 't> {
         let updates = rows.updates.iter().map(|id| values[id.index()][0]).collect();
 
         Ok(RowValues { left, factor, updates, stores })
+    }
+
+    /// Computes the columns of one row that the calling thread owns in the registers of a WGMMA product.
+    ///
+    /// Every thread of the warp must call this function, because reductions exchange values between the four threads
+    /// that share a row.
+    ///
+    /// # Parameters
+    ///
+    ///   - `block`: Block that receives the instructions.
+    ///   - `body`: Loop body from which `rows` was planned.
+    ///   - `rows`: Plan that satisfies [`Rows::supports_fragments`] and has at most one projection.
+    ///   - `row`: Logical row.
+    ///   - `column`: First column that the thread owns, which is twice its position among the four threads.
+    ///   - `inputs`: Value of each source atom except the projection, as in [`Self::compute_rows`].
+    ///   - `projection`: Owned columns of the projection. Empty if the rows do not read one.
+    pub(super) fn compute_fragment<Extension: KernelExtension>(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        rows: &Rows,
+        row: KernelValue<'c, 't>,
+        column: KernelValue<'c, 't>,
+        inputs: &[(AtomId, KernelValue<'c, 't>)],
+        projection: &[KernelValue<'c, 't>],
+    ) -> Result<RowFragment<'c, 't>, Error> {
+        debug_assert!(rows.supports_fragments(body) && rows.products.len() <= 1);
+        let start = RowStart { paired_column: None, row, column: Some(column), interleaved: true };
+        let widths = rows.widths.iter().map(|&width| if width > 1 { width / 4 } else { width }).collect::<Vec<_>>();
+        let mut values = vec![Vec::new(); widths.len()];
+        if let Some(id) = rows.products.first() {
+            values[id.index()] = projection.to_vec();
+        }
+
+        // The threads of a warp own different columns, so the predicate is evaluated for each of them without a vote.
+        self.load_row_inputs(block, body, rows, inputs, &widths, &mut values, start)?;
+        self.evaluate_rows(block, body, rows, inputs, &widths, &mut values, start, None)?;
+
+        Ok(RowFragment {
+            left: rows.left.map(|id| values[id.index()].clone()).unwrap_or_default(),
+            factor: rows.factor.map(|id| values[id.index()][0]),
+            updates: rows.updates.iter().map(|id| values[id.index()][0]).collect(),
+            stores: rows.stores.iter().map(|id| values[id.index()].clone()).collect(),
+        })
     }
 
     /// Computes the two transformed tiles of the whole-product schedule and writes three tiles to shared memory.
@@ -1188,7 +1261,8 @@ impl<'c, 't> Lowering<'c, 't> {
         let location = self.location;
 
         for first in (0..128).step_by(STRIP) {
-            let start = RowStart { paired_column: None, row: self.thread, column: Some(self.index(block, first)?) };
+            let column = Some(self.index(block, first)?);
+            let start = RowStart { paired_column: None, row: self.thread, column, interleaved: false };
             let mut values = vec![Vec::new(); widths.len()];
             self.load_row_inputs(block, body, rows, inputs, &widths, &mut values, start)?;
             self.load_projections(block, rows, lane, |i| i * 128, first, &widths, &mut values)?;
@@ -1355,7 +1429,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 let step = self.index(block, first)?;
                 append(block, arith::addi(column, step, location)?)?
             };
-            Ok(RowStart { paired_column: None, row: logical, column: Some(column) })
+            Ok(RowStart { paired_column: None, row: logical, column: Some(column), interleaved: false })
         };
 
         let evaluate = |block: &mut DetachedBlock<'c, 't>,
@@ -1931,7 +2005,8 @@ impl<'c, 't> Lowering<'c, 't> {
         self.shared_pointer_at(block, address)
     }
 
-    /// Loads the elements that row `thread` owns of a staged tile at the shared byte address `address`.
+    /// Loads the elements that a thread owns of a staged tile. `address` is the shared byte address of its first column
+    /// in the first row, and `start` selects the row and the distance between columns.
     ///
     /// Consecutive elements share wide loads. The columns of a transposed tile need one load each, and the threads of a
     /// warp then read neighboring elements.
@@ -1941,9 +2016,10 @@ impl<'c, 't> Lowering<'c, 't> {
         address: KernelValue<'c, 't>,
         row: StagedRow,
         data_type: DataType,
-        thread: KernelValue<'c, 't>,
+        start: RowStart<'c, 't>,
     ) -> Result<Vec<KernelValue<'c, 't>>, Error> {
         let location = self.location;
+        let RowStart { row: thread, interleaved, .. } = start;
         let bytes = data_type.bit_width() / 8;
         let element = element_type(self.mlir_context, data_type)?;
         let period = self.index(block, row.period)?;
@@ -1957,7 +2033,18 @@ impl<'c, 't> Lowering<'c, 't> {
         let base = append(block, arith::addi(address, start, location)?)?;
 
         let mut values = Vec::with_capacity(row.width);
-        if row.width > 1 && row.column_stride == 1 {
+        if row.width > 1 && interleaved && row.column_stride == 1 {
+            let alignment = [row.row_stride, row.group, 2].into_iter().filter(|&stride| stride != 0);
+            let alignment = Some((alignment.map(|stride| 1 << stride.trailing_zeros()).min().unwrap() * bytes) as i64);
+            let dimensions = [VectorTypeDimension::Fixed(2)];
+            let vector = self.mlir_context.vector_type(element, &dimensions, location)?;
+            for pair in 0..row.width / 2 {
+                let address = self.add_offset(block, base, pair * 8 * bytes)?;
+                let pointer = self.shared_pointer_at(block, address)?;
+                let elements = append(block, llvm::load(pointer, vector, alignment, false, location)?)?;
+                self.unpack_row_pair(block, elements, element, &mut values)?;
+            }
+        } else if row.width > 1 && row.column_stride == 1 {
             let alignment = [row.row_stride * bytes, row.group * bytes, 16]
                 .into_iter()
                 .filter(|&size| size != 0)
@@ -1974,6 +2061,7 @@ impl<'c, 't> Lowering<'c, 't> {
             }
         } else {
             for column in 0..row.width {
+                let column = if interleaved { column / 2 * 8 + column % 2 } else { column };
                 let address = self.add_offset(block, base, column * row.column_stride * bytes)?;
                 let pointer = self.shared_pointer_at(block, address)?;
                 values.push(append(block, llvm::load(pointer, element, Some(bytes as i64), false, location)?)?);
@@ -2032,7 +2120,8 @@ impl<'c, 't> Lowering<'c, 't> {
         for &(id, row) in &rows.staged {
             if row.width == 1 && data_type(id) == Some(DataType::U32) {
                 let &(_, address) = inputs.iter().find(|(atom, _)| *atom == row.load).unwrap();
-                let value = self.staged_row(block, address, row, DataType::U32, thread)?[0];
+                let start = RowStart { paired_column: None, row: thread, column: None, interleaved: false };
+                let value = self.staged_row(block, address, row, DataType::U32, start)?[0];
                 bounds[id.index()] = Some((value, value));
             }
         }
@@ -2244,6 +2333,14 @@ impl<'c, 't> Lowering<'c, 't> {
             }
 
             let data_type = array(id).data_type();
+            if start.interleaved {
+                // All threads read the same row, each at its own columns.
+                let row = StagedRow { load: id, period: rows.height, group: 0, row_stride: 0, column_stride: 1, width };
+                let base = address(block, input, data_type.bit_width() / 8)?;
+                values[id.index()] = self.staged_row(block, base, row, data_type, start)?;
+                continue;
+            }
+
             let element = element_type(self.mlir_context, data_type)?;
             let (row, offset) = if let Some(index) = rows.products.iter().position(|&product| product == id) {
                 (input, index * width)
@@ -2271,7 +2368,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 let data_type = array(id).data_type();
                 let stride = row.column_stride * (data_type.bit_width() / 8);
                 let base = if width == 1 { base } else { address(block, base, stride)? };
-                values[id.index()] = self.staged_row(block, base, StagedRow { width, ..row }, data_type, start.row)?;
+                values[id.index()] = self.staged_row(block, base, StagedRow { width, ..row }, data_type, start)?;
             }
         }
 
@@ -2376,6 +2473,7 @@ impl<'c, 't> Lowering<'c, 't> {
                             if width > 1 && axis == dimensions.len() - 1 {
                                 let mut row = Vec::with_capacity(width);
                                 for column in 0..width {
+                                    let column = if start.interleaved { column / 2 * 8 + column % 2 } else { column };
                                     let mut coordinate = self.index(block, column)?;
                                     if let Some(first) = start.column {
                                         coordinate = append(block, arith::addi(first, coordinate, location)?)?;
@@ -2435,6 +2533,9 @@ impl<'c, 't> Lowering<'c, 't> {
                         | ArrayOperation::Transpose(_)
                         | ArrayOperation::Broadcast(_)
                         | ArrayOperation::BroadcastLike(_) => broadcast(input(0), width),
+                        ArrayOperation::Reduce(reduction) if start.interleaved => {
+                            vec![self.reduce_fragment(block, reduction.kind(), data_type, input(0), reassociate)?]
+                        }
                         ArrayOperation::Reduce(reduction)
                             if reassociate
                                 && data_type == DataType::F32
@@ -2821,6 +2922,92 @@ impl<'c, 't> Lowering<'c, 't> {
         self.combine(block, kind, DataType::F32, None, identity, partial)
     }
 
+    /// Reduces a row whose columns are [interleaved](RowStart::interleaved) between four consecutive threads, which all
+    /// receive the result.
+    ///
+    /// Thread `k` of the four owns the columns `2 * k` and `2 * k + 1` of every group of eight.
+    ///
+    /// ```text
+    /// independent   two partial results per thread ─▶ exchange at distance 1 ─▶ distance 2 ─▶ add the two results
+    /// ordered       thread 0 folds columns 0..2 ─▶ thread 1 folds 2..4 ─▶ … ─▶ thread 0 folds 8..10 ─▶ …
+    /// ```
+    ///
+    /// The first form adds the same partial sums as [`Self::reassociate_row`] with eight accumulators, so the rounding
+    /// is identical. It also serves the reductions whose result never depends on the order, i.e., extrema and integer
+    /// sums. The second form preserves the order of [`Self::reduce_row`] at the cost of one exchange per pair of
+    /// columns.
+    fn reduce_fragment(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        kind: ReductionKind,
+        data_type: DataType,
+        fragment: &[KernelValue<'c, 't>],
+        reassociate: bool,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let location = self.location;
+        let pairs = fragment.as_chunks::<2>().0;
+        let identity = self.literal(block, data_type, reduction_identity(kind, data_type))?;
+        let extremum =
+            matches!(kind, ReductionKind::Max | ReductionKind::Min | ReductionKind::Any | ReductionKind::All);
+        let (shift, result) = if extremum
+            || data_type != DataType::F32
+            || reassociate && kind == ReductionKind::Sum && self.row_reduction == RowReduction::Eight
+        {
+            let [mut low, mut high] = pairs[0];
+            for &[first, second] in &pairs[1..] {
+                low = self.combine(block, kind, data_type, None, low, first)?;
+                high = self.combine(block, kind, data_type, None, high, second)?;
+            }
+
+            // An extremum needs only one exchanged value. A sum has to keep the two partial sums apart until the end.
+            if extremum {
+                low = self.combine(block, kind, data_type, None, low, high)?;
+                for bit in [1, 2] {
+                    let peer = self.shuffle(block, low, bit)?;
+                    low = self.combine(block, kind, data_type, None, low, peer)?;
+                }
+            } else {
+                for bit in [1, 2] {
+                    for partial in [&mut low, &mut high] {
+                        let peer = self.shuffle(block, *partial, bit)?;
+                        *partial = self.combine(block, kind, data_type, None, *partial, peer)?;
+                    }
+                }
+                low = self.combine(block, kind, data_type, None, low, high)?;
+            }
+
+            (None, self.combine(block, kind, data_type, None, identity, low)?)
+        } else {
+            let shift = if kind == ReductionKind::LogSumExp {
+                let maximum = self.reduce_fragment(block, ReductionKind::Max, data_type, fragment, false)?;
+                Some(self.reduction_shift(block, data_type, maximum)?)
+            } else {
+                None
+            };
+
+            let word = self.mlir_context.signless_integer_type(32);
+            let thread = append(block, arith::index_castui(self.thread, word, location)?)?;
+            let mask = self.integer(block, 32, 28)?;
+            let first = append(block, arith::andi(thread, mask, location)?)?;
+            let warp = self.integer(block, 32, 32)?;
+            let owners = (0..4).map(|owner| self.add_offset(block, first, owner)).collect::<Result<Vec<_>, _>>()?;
+
+            let mut result = identity;
+            for pair in pairs {
+                for &owner in &owners {
+                    for &value in pair {
+                        result = self.combine(block, kind, data_type, shift, result, value)?;
+                    }
+                    result = append(block, gpu::shuffle(result, owner, warp, gpu::ShuffleMode::Index, location)?)?;
+                }
+            }
+
+            (shift, result)
+        };
+
+        self.reduction_result(block, kind, data_type, 4 * fragment.len(), shift, result)
+    }
+
     /// Reduces the elements of one row to a scalar.
     ///
     /// The function uses exactly the scalar carry order of the ordinary lowering, including its initial identity. It
@@ -2847,6 +3034,22 @@ impl<'c, 't> Lowering<'c, 't> {
 
         self.reduction_result(block, kind, data_type, row.len(), shift, result)
     }
+}
+
+/// Columns of one row that a thread computes next to three other threads, which own the remaining columns. Each list
+/// holds the elements in the order of [`RowStart::interleaved`]. All four threads hold the same scalars.
+pub(super) struct RowFragment<'c, 't> {
+    /// Owned columns of the left-hand side input to the accumulating product. Empty if the loop has no update.
+    pub(super) left: Vec<KernelValue<'c, 't>>,
+
+    /// Scalar that multiplies the row of the running sum before the update, if the loop rescales the sum.
+    pub(super) factor: Option<KernelValue<'c, 't>>,
+
+    /// Row scalars for the next iteration in carry order.
+    pub(super) updates: Vec<KernelValue<'c, 't>>,
+
+    /// Owned columns of each stored array in store order. An array with one element per row has a single value.
+    pub(super) stores: Vec<Vec<KernelValue<'c, 't>>>,
 }
 
 /// Register values of one thread at the end of the row operations of an iteration.
@@ -2902,6 +3105,10 @@ struct RowStart<'c, 't> {
 
     /// First column. Absent if the thread evaluates a whole row, which starts at column zero.
     column: Option<KernelValue<'c, 't>>,
+
+    /// Whether the thread owns two adjacent columns out of every eight, as in the registers of a WGMMA product. Element
+    /// `i` is then `i / 2 * 8 + i % 2` columns after the first one. Otherwise the columns are consecutive.
+    interleaved: bool,
 }
 
 /// Position of one thread's row in a staged tile. All distances are in elements.
@@ -2913,10 +3120,11 @@ struct StagedRow {
     /// Tile load that supplies the elements.
     load: AtomId,
 
-    /// Number of consecutive threads with evenly spaced rows. This is 128 if a single matrix covers all threads.
+    /// Number of consecutive threads with evenly spaced rows. This is the number of rows if a single matrix covers
+    /// them.
     period: usize,
 
-    /// Distance between the rows of threads that are `period` apart. Zero if `period` is 128.
+    /// Distance between the rows of threads that are `period` apart. Zero if `period` is the number of rows.
     group: usize,
 
     /// Distance between the rows of neighboring threads within a period. Zero if they share a row.
@@ -2930,17 +3138,18 @@ struct StagedRow {
 }
 
 impl StagedRow {
-    /// Recognizes the source positions of a matrix with one row for each of the 128 threads.
+    /// Recognizes the source positions of a matrix with `rows` rows, which have one thread each. Threads that share a
+    /// row use the same position.
     ///
     /// `sources` holds the position in the tile of each matrix element in row-major order. Returns `None` if the
     /// positions do not follow the regular pattern of this type. Also returns `None` if every thread reads the same
     /// row, which a single access pattern for the whole warp already serves.
-    fn new(load: AtomId, width: usize, sources: &[usize]) -> Option<Self> {
+    fn new(load: AtomId, rows: usize, width: usize, sources: &[usize]) -> Option<Self> {
         let first = |row: usize| sources[row * width];
         let row_stride = first(1).checked_sub(first(0))?;
         let column_stride = if width > 1 { sources[1].checked_sub(sources[0])? } else { 1 };
-        let period = (1..128).find(|&row| first(row) != first(0) + row * row_stride).unwrap_or(128);
-        let group = if period < 128 { first(period).checked_sub(first(0))? } else { 0 };
+        let period = (1..rows).find(|&row| first(row) != first(0) + row * row_stride).unwrap_or(rows);
+        let group = if period < rows { first(period).checked_sub(first(0))? } else { 0 };
         let row = Self { load, period, group, row_stride, column_stride, width };
 
         let matches = sources.iter().enumerate().all(|(index, &source)| {
@@ -2951,11 +3160,12 @@ impl StagedRow {
     }
 }
 
-/// Finds the arrays with one row per thread among the tile loads in `staged` and their shape changes. Each result pairs
-/// the array with the position of its rows in the tile.
+/// Finds the arrays with `height` rows among the tile loads in `staged` and their shape changes. Each result pairs the
+/// array with the position of its rows in the tile.
 fn staged_rows<Extension: KernelExtension>(
     body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
     staged: &[AtomId],
+    height: usize,
     columns: usize,
 ) -> Vec<(AtomId, StagedRow)> {
     let mut rows = Vec::new();
@@ -2963,11 +3173,11 @@ fn staged_rows<Extension: KernelExtension>(
         let Some((load, elements)) = elements else { continue };
         let array = body.atoms()[index].r#type();
         let width = match array.as_array_type().unwrap().static_dimensions().as_deref() {
-            Some([128]) => 1,
-            Some(&[128, width]) if width != 0 => width,
+            Some([rows]) if *rows == height => 1,
+            Some(&[rows, width]) if rows == height && width != 0 => width,
             _ => continue,
         };
-        rows.extend(StagedRow::new(*load, width, elements).map(|row| (AtomId::new(index), row)));
+        rows.extend(StagedRow::new(*load, height, width, elements).map(|row| (AtomId::new(index), row)));
     }
     rows
 }

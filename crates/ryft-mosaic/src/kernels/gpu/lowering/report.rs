@@ -3,25 +3,42 @@
 //! [`Plan::report_schedule`] describes the implementation that emission will use, including the location of every copy
 //! ring and the choices of an explicit schedule. A tuner compares these settings to recognize two requests that
 //! generate the same code.
+//!
+//! [`Plan::report_storage`] adds the facts that explain these choices, namely the matrix family and the accumulator of
+//! each product, the threads that have each role, and the bytes of every shared buffer and of every lifetime. They
+//! follow from the choices above, so they are not part of the key of the generated code.
+//!
+//! [`report_blockers`] describes a rejected kernel. Planning stops at the first error, but a caller that only learns
+//! about this one has to try again to find the next. The report therefore looks for a relaxed request that the compiler
+//! admits and restores one constraint at a time to find those that reject the kernel on their own.
+
+use std::collections::BTreeMap;
+use std::ops::Range;
 
 use ryft_core::{ArrayAddressing, ArrayIrOperation, ArrayOperation, ValueId};
 use ryft_kernels::{
-    KernelCompilerReport, KernelExtension, KernelInstructionLocation, KernelOperation, KernelSetting, VerifiedKernel,
+    KernelCompilerReport, KernelExtension, KernelInstructionLocation, KernelOperation, KernelSchedule, KernelSetting,
+    VerifiedKernel,
 };
 
 use crate::kernels::gpu::lowering::memory::BulkStore;
 use crate::kernels::gpu::lowering::{EntrySchedule, L2Prefetch, Plan, SharedMemory};
-use crate::kernels::gpu::scheduling::explicit::OrdinaryChoices;
-use crate::kernels::gpu::{GpuExtension, GpuOperation, Mma, Options};
+use crate::kernels::gpu::scheduling::explicit::{OrdinaryChoices, describe_launch};
+use crate::kernels::gpu::{Compiler, Error, GpuExtension, GpuOperation, Mma, Options, Target};
 
 impl SharedMemory {
     /// Reports the peak of the allocation, including alignment gaps. Adding view sizes would count both sides of a
     /// reused slot and the buffers of mutually exclusive regions. A placement scope can be a region of the kernel or a
     /// separate phase of a partitioned update.
+    ///
+    /// Each lifetime also has a total. Its bytes count overlapping buffers once, and its range ends at the last byte
+    /// that is in use during that lifetime. The largest of these ends is the peak.
     pub(super) fn report(&self, mut report: KernelCompilerReport) -> KernelCompilerReport {
+        let mut scopes = BTreeMap::<Option<usize>, Vec<Range<usize>>>::new();
         for (index, (array, alignment)) in self.buffers.iter().enumerate() {
             let offset = self.offsets[index];
             let bytes = ArrayAddressing::new(array.clone()).unwrap().storage_byte_len();
+            scopes.entry(self.regions[index]).or_default().push(offset..offset + bytes);
             let scope = match self.regions[index] {
                 Some(scope) => format!("scope {scope}"),
                 None => "fixed".to_owned(),
@@ -33,6 +50,23 @@ impl SharedMemory {
             }
 
             report = report.with_setting(format!("shared_buffer[{index}]"), KernelSetting::Applied(placement));
+        }
+
+        for (scope, mut ranges) in scopes {
+            ranges.sort_unstable_by_key(|range| range.start);
+            let start = ranges[0].start;
+            let mut end = start;
+            let mut bytes = 0;
+            for range in ranges {
+                bytes += range.end.saturating_sub(range.start.max(end));
+                end = end.max(range.end);
+            }
+
+            let scope = scope.map_or_else(|| "fixed".to_owned(), |scope| scope.to_string());
+            report = report.with_setting(
+                format!("shared_scope[{scope}]"),
+                KernelSetting::Applied(format!("{bytes} bytes in {start}..{end}")),
+            );
         }
 
         report.with_setting("shared_bytes", KernelSetting::Applied(self.bytes.to_string()))
@@ -99,22 +133,8 @@ impl Plan {
             }
         }
 
-        // Explicit products need not use the same matrix family as portable dots in this kernel.
         for (id, instruction) in kernel.definition().body().entry_region_ref().instructions_in_closure() {
-            let family = match instruction.operation() {
-                KernelOperation::Portable(ArrayIrOperation::Array(
-                    ArrayOperation::Dot(_) | ArrayOperation::ScaledDot(_),
-                )) => options.mma(),
-                KernelOperation::Extension(extension) => match extension.operation() {
-                    GpuOperation::WarpMma => Some(Mma::Warp),
-                    GpuOperation::Wgmma { .. } => Some(Mma::Wgmma),
-                    GpuOperation::BlockScaledMatmul => Some(Mma::Tmem),
-                    GpuOperation::Tmem(access) if access.operation().accumulation().is_some() => Some(Mma::Tmem),
-                    _ => continue,
-                },
-                _ => continue,
-            };
-
+            let Some(family) = self.matrix_family(instruction.operation(), options) else { continue };
             let accumulator = match family {
                 Some(Mma::Warp) => "mma.sync in registers",
                 Some(Mma::Wgmma) => "WGMMA in registers",
@@ -128,7 +148,102 @@ impl Plan {
             );
         }
 
+        report = report.with_setting("thread_roles", KernelSetting::Applied(self.thread_roles(kernel, options)));
         self.shared_memory.report(report)
+    }
+
+    /// Describes the threads of a block that have each role. The settings of an explicit schedule list the warps of
+    /// individual instructions separately.
+    fn thread_roles<Extension: GpuExtension>(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        options: &Options,
+    ) -> String {
+        match &self.entry {
+            EntrySchedule::Pipeline(products) => return products.participants(),
+            EntrySchedule::Registers(products) => return products.participants(),
+            EntrySchedule::Dual(products) => return products.participants(),
+            EntrySchedule::Fragments(pipeline) => return pipeline.participants(),
+            EntrySchedule::Ordinary | EntrySchedule::Packed(_) => {}
+        }
+
+        let product_roles = self.product_roles();
+        if let Some(stream) = &self.stream {
+            return stream.participants(&product_roles);
+        }
+
+        let computation = product_roles.computation();
+        let copies = product_roles.copies().start / 32;
+        let issuer = product_roles.issuers().start;
+        let mut roles = match &self.warp_layout {
+            Some(layout) => {
+                layout.assignments().map(|(role, range)| format!("{role:?} by warps {range:?}")).collect::<Vec<_>>()
+            }
+            None => vec![format!("program by threads {computation:?}")],
+        };
+
+        let pair = if self.launch.blocks_per_program() > 1 { " in the first block" } else { "" };
+        let mut groups = 0;
+        let mut rings = false;
+        let mut products = false;
+        for (id, instruction) in kernel.definition().body().entry_region_ref().instructions_in_closure() {
+            groups += usize::from(matches!(instruction.operation(), KernelOperation::AsyncCopy(_)));
+            if self.matrix_family(instruction.operation(), options).flatten() == Some(Mma::Tmem) {
+                let ring = self.has_product_ring(id.region()) || self.leads_product_ring(id);
+                rings |= ring;
+                products |= !ring;
+            }
+        }
+
+        if products {
+            roles.push(format!("products by thread {issuer}{pair}"));
+        }
+
+        if rings {
+            roles.push(format!("products in a ring by one thread of warp {}{pair}", issuer / 32));
+            roles.push(format!("copies of their tiles by one thread of warp {copies}"));
+        }
+
+        if self.has_copy_warp(groups) {
+            roles.push(format!("other copies by warp {copies}"));
+        } else if self.pipeline_barriers.is_some() && !self.pipelines.is_empty() {
+            roles.push(format!("bulk tile copies by one thread of warp {}", product_roles.copy_issuer() / 32));
+        }
+
+        if !self.matrix.prefetches.is_empty() && !self.specialized() {
+            roles.push(format!("matrix prefetches by threads {:?}", product_roles.copy_threads(self.producers)));
+        }
+
+        if self.deferred_store.is_some() {
+            // The warpgroup after the computation only stores the result of the preceding program.
+            let threads = computation.end..product_roles.threads();
+            roles.push(format!("stores of the preceding program by threads {threads:?}"));
+        }
+
+        roles.join(", ")
+    }
+
+    /// Returns the instruction family that computes a matrix product, where the inner value is [`None`] for a scalar
+    /// product. Returns [`None`] for all other operations. An explicit product need not use the same family as the
+    /// portable products in its kernel.
+    fn matrix_family<Extension: GpuExtension>(
+        &self,
+        operation: &KernelOperation<Extension>,
+        options: &Options,
+    ) -> Option<Option<Mma>> {
+        match operation {
+            KernelOperation::Portable(ArrayIrOperation::Array(
+                ArrayOperation::Dot(_) | ArrayOperation::ScaledDot(_),
+            )) => Some(options.mma()),
+            KernelOperation::Extension(extension) => match extension.operation() {
+                GpuOperation::WarpMma => Some(Some(Mma::Warp)),
+                GpuOperation::Wgmma { .. } => Some(Some(Mma::Wgmma)),
+                GpuOperation::BlockScaledMatmul => Some(Some(Mma::Tmem)),
+                GpuOperation::Tmem(access) if access.operation().accumulation().is_some() => Some(Some(Mma::Tmem)),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// Records the selected implementation separately from any failed constraints so that a tuner can ignore the
@@ -156,6 +271,7 @@ impl Plan {
             );
         }
 
+        let mut instruction = "tcgen05";
         let (family, order, descriptors) = match &self.entry {
             EntrySchedule::Ordinary => {
                 if let Some((count, width)) = self.channel_groups {
@@ -287,6 +403,14 @@ impl Plan {
                 report = report.with_setting("product_placement", KernelSetting::Applied(products.placement(offset)));
                 ("single_block", products.description(), products.matrices().len())
             }
+            EntrySchedule::Registers(products) => {
+                instruction = "wgmma";
+                report = report.with_setting("product_participants", KernelSetting::Applied(products.participants()));
+                let offset = self.shared_memory.offsets[self.pipeline_barriers.unwrap()];
+                let placement = format!("sums in registers, {} copy slots at byte {offset}", products.stages());
+                report = report.with_setting("product_placement", KernelSetting::Applied(placement));
+                ("register_products", products.description(), products.matrices().len())
+            }
             EntrySchedule::Dual(products) => {
                 let offset = self.shared_memory.offsets[self.pipeline_barriers.unwrap()];
                 report = report.with_setting("product_placement", KernelSetting::Applied(products.placement(offset)));
@@ -302,6 +426,10 @@ impl Plan {
                 let descriptors = products.matrices().count() + usize::from(products.reduction().is_some());
                 (family, products.description(), descriptors)
             }
+            EntrySchedule::Fragments(products) => {
+                instruction = "mma.sync";
+                ("fragments", products.description(), products.matrices().count())
+            }
         };
 
         let descriptors = descriptors + self.tma_copies.len();
@@ -309,7 +437,7 @@ impl Plan {
 
         report
             .with_setting("loop_schedule", KernelSetting::Applied(family.into()))
-            .with_setting("product_pipeline", KernelSetting::Applied("tcgen05".into()))
+            .with_setting("product_pipeline", KernelSetting::Applied(instruction.into()))
             .with_setting("product_order", KernelSetting::Applied(order))
             .with_setting("product_resources", KernelSetting::Applied(resources))
     }
@@ -383,6 +511,153 @@ fn report_choices<Extension: KernelExtension>(
     report
 }
 
+/// Reports the constraints that reject a kernel as `blocker[...]` settings. `failure` is the error of the original
+/// request.
+///
+/// The function looks for a relaxed request that admits the kernel. It starts by lifting every limit of the target, the
+/// options and the schedule. If that is not enough, it also tries other compute capabilities, because one of them can
+/// have the missing instructions. It then restores one constraint at a time and keeps each one that still admits the
+/// kernel. Every other one is a blocker, since restoring it alone makes an admitted request fail. Its reason is the
+/// error of that request, so it does not depend on the order in which the compiler checks the constraints.
+///
+/// If no relaxed request admits the kernel, nothing separates the constraints from the problems of the kernel, and
+/// `blocker[kernel]` has the original error.
+///
+/// Lifting the shared memory limit still leaves the capacity of the hardware. A kernel that needs more than that counts
+/// as admitted here, so that the limit is reported as a blocker together with any others.
+///
+/// The plans only serve the report. Admission and emission always use the original request.
+pub(crate) fn report_blockers<Extension: GpuExtension>(
+    kernel: &VerifiedKernel<'_, Extension>,
+    target: &Target,
+    options: &Options,
+    schedule: &KernelSchedule,
+    failure: &Error,
+    mut report: KernelCompilerReport,
+) -> KernelCompilerReport {
+    /// Target, options and schedule of one attempt to plan the kernel.
+    type Request = (Target, Options, KernelSchedule);
+
+    // The capacity of the original target stays in place for another compute capability. Both can then be blockers.
+    let capacity = target.shared_memory_capacity();
+    let unlimited = i32::MAX as usize;
+    let attempt = |(target, options, schedule): &Request| match Compiler::plan(kernel, target, options, schedule) {
+        Ok(_) => Ok(()),
+        Err(error) => match error.into_cause() {
+            Error::SharedMemory { maximum, .. }
+                if target.maximum_shared_memory_bytes == unlimited && maximum == target.shared_memory_capacity() =>
+            {
+                Ok(())
+            }
+            error => Err(error),
+        },
+    };
+
+    // A launch pin can also be what admits a kernel, so try each compute capability with and without it. A native grid
+    // only matches the launch that it was written for.
+    let original = (Target { maximum_shared_memory_bytes: capacity, ..target.clone() }, options.clone(), *schedule);
+    let capability = target.compute_capability();
+    let launches = if options.launch().is_some() { vec![None, options.launch()] } else { vec![None] };
+    let relaxed = [capability, (10, 0), (10, 7), (9, 0), (12, 0)]
+        .into_iter()
+        .flat_map(|capability| launches.iter().map(move |&launch| (capability, launch)))
+        .map(|(compute_capability, launch)| {
+            let maximum_shared_memory_bytes = unlimited;
+            let schedule = schedule
+                .without_maximum_scratch_bytes()
+                .without_buffering_depth()
+                .without_producer_warps()
+                .without_pipeline_stages()
+                .without_persistent_workers();
+            (
+                Target { compute_capability, ptx_version: None, maximum_shared_memory_bytes, ..target.clone() },
+                Options { launch, native_grid: None, ..options.clone() },
+                schedule,
+            )
+        })
+        .find(|request| attempt(request).is_ok());
+
+    let Some(mut request) = relaxed else {
+        let cause = match failure {
+            Error::Instruction { source, .. } => source.as_ref(),
+            error => error,
+        };
+        let requested = match cause {
+            Error::Unsupported { operation, .. } => (*operation).to_owned(),
+            _ => options.loop_schedule().description(),
+        };
+        let setting = KernelSetting::Rejected { requested, reason: failure.to_string() };
+        return report.with_setting("blocker[kernel]", setting);
+    };
+
+    // Each entry has the requested value of a constraint, if there is one, and restores it in a relaxed request.
+    type Restore = fn(&mut Request, &Request);
+    let constraints: [(&str, Option<String>, Restore); 10] = [
+        ("compute_capability", Some(format!("{}.{}", capability.0, capability.1)), |request, original| {
+            request.0.compute_capability = original.0.compute_capability;
+        }),
+        ("shared_memory", Some(format!("{capacity} bytes")), |request, original| {
+            request.0.maximum_shared_memory_bytes = original.0.maximum_shared_memory_bytes;
+        }),
+        (
+            "maximum_scratch_bytes",
+            schedule.maximum_scratch_bytes().map(|maximum| format!("{maximum} bytes")),
+            |request, original| {
+                request.2 = request.2.with_maximum_scratch_bytes(original.2.maximum_scratch_bytes().unwrap());
+            },
+        ),
+        (
+            "ptx_version",
+            target.ptx_version().map(|(major, minor)| format!("PTX {major}.{minor}")),
+            |request, original| request.0.ptx_version = original.0.ptx_version,
+        ),
+        ("launch", options.launch().map(describe_launch), |request, original| {
+            request.1.launch = original.1.launch;
+        }),
+        ("native_grid", options.native_grid().map(|grid| format!("{grid:?}")), |request, original| {
+            // Without the original launch, the grid has nothing to match.
+            if request.1.launch == original.1.launch {
+                request.1.native_grid = original.1.native_grid;
+            }
+        }),
+        ("buffering_depth", schedule.buffering_depth().map(|depth| depth.to_string()), |request, original| {
+            request.2 = request.2.with_buffering_depth(original.2.buffering_depth().unwrap());
+        }),
+        ("producer_warps", schedule.producer_warps().map(|warps| warps.to_string()), |request, original| {
+            request.2 = request.2.with_producer_warps(original.2.producer_warps().unwrap());
+        }),
+        ("pipeline_stages", schedule.pipeline_stages().map(|stages| stages.to_string()), |request, original| {
+            request.2 = request.2.with_pipeline_stages(original.2.pipeline_stages().unwrap());
+        }),
+        (
+            "persistent_workers",
+            schedule.persistent_workers().map(|workers| workers.to_string()),
+            |request, original| {
+                request.2 = request.2.with_persistent_workers(original.2.persistent_workers().unwrap());
+            },
+        ),
+    ];
+
+    for (name, requested, restore) in constraints {
+        let Some(requested) = requested else { continue };
+        let mut restored = request.clone();
+        restore(&mut restored, &original);
+        if restored == request {
+            continue;
+        }
+
+        match attempt(&restored) {
+            Ok(()) => request = restored,
+            Err(error) => {
+                let setting = KernelSetting::Rejected { requested, reason: error.to_string() };
+                report = report.with_setting(format!("blocker[{name}]"), setting);
+            }
+        }
+    }
+
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -392,7 +667,10 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{ArrayType, DataType};
-    use ryft_kernels::{KernelCompiler, KernelCompilerConfiguration, KernelParameterAccess, KernelSchedule};
+    use ryft_kernels::{
+        Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelCompilerConfiguration, KernelDefinition,
+        KernelParameterAccess, KernelSchedule,
+    };
     use ryft_macros::kernel;
     use ryft_mlir::{Block, Context, Operation, Region, Value};
 
@@ -400,8 +678,10 @@ mod tests {
     use crate::kernels::gpu::scheduling::{
         LoopSchedule, LoopWork, ProductSchedule, Schedule, SharedOffset, TensorColumn, WarpLayout, WarpRole,
     };
-    use crate::kernels::gpu::tests::{copy_definition, named_operations, operations, projection_definition};
-    use crate::kernels::gpu::{Compiler, GpuExtension, Launch, Mma, Options, Target};
+    use crate::kernels::gpu::tests::{
+        copy_definition, named_operations, operations, projection_definition, tmem_definition,
+    };
+    use crate::kernels::gpu::{Compiler, GpuExtension, GpuOperation, Launch, Mma, Options, Target};
 
     use super::*;
 
@@ -419,6 +699,171 @@ mod tests {
     /// Provides the shared memory budget for both the product pipeline and its ordinary fallback.
     fn pipeline_target() -> Target {
         Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap()
+    }
+
+    /// Returns the names of the constraints that reject a kernel and the requested value of each one.
+    fn blockers(report: &KernelCompilerReport) -> Vec<(&str, &str)> {
+        report
+            .settings()
+            .iter()
+            .filter_map(|(name, setting)| {
+                let name = name.strip_prefix("blocker[")?.strip_suffix(']')?;
+                let KernelSetting::Rejected { requested, .. } = setting else { panic!("expected a blocker") };
+                Some((name, requested.as_str()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_report_blockers() {
+        let definition = tmem_definition();
+        let kernel = definition.verify().unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap());
+        let schedule = KernelSchedule::new();
+        let target = Target::new(10, 0).unwrap();
+        assert_eq!(blockers(&Compiler.report(&kernel, &target, &options, &schedule)), []);
+
+        // The smaller allocation rejects the kernel on any target, and the GB10 has no tensor memory.
+        let small = Target::new(12, 1).unwrap().with_maximum_shared_memory_bytes(1024).unwrap();
+        let report = Compiler.report(&kernel, &small, &options, &schedule);
+        assert_eq!(blockers(&report), [("compute_capability", "12.1"), ("shared_memory", "1024 bytes")]);
+        let KernelSetting::Rejected { reason, .. } = &report.settings()["blocker[shared_memory]"] else {
+            unreachable!()
+        };
+        assert!(reason.ends_with("exceeding the limit 1024"));
+        assert_eq!(report.tuning_key(Vec::new()), None);
+
+        // Both the schedule and the device can have a limit that is too small.
+        let small = target.clone().with_maximum_shared_memory_bytes(1024).unwrap();
+        let report = Compiler.report(&kernel, &small, &options, &schedule.with_maximum_scratch_bytes(512));
+        assert_eq!(blockers(&report), [("maximum_scratch_bytes", "512 bytes"), ("shared_memory", "1024 bytes")]);
+
+        // The toolchain, the architecture and the launch each reject the product.
+        let old = Target::new(9, 0).unwrap().with_ptx_version(8, 5);
+        let wide = options.with_launch(Launch::new(64).unwrap());
+        let report = Compiler.report(&kernel, &old, &wide, &schedule);
+        assert_eq!(
+            blockers(&report),
+            [("compute_capability", "9.0"), ("launch", "one block of 64 threads"), ("ptx_version", "PTX 8.5")],
+        );
+    }
+
+    #[test]
+    fn test_report_blockers_launch() {
+        // The block size is the only problem. Another compute capability only fails a different check.
+        let definition = tmem_definition();
+        let kernel = definition.verify().unwrap();
+        let options = Options::default().with_launch(Launch::new(64).unwrap());
+        let schedule = KernelSchedule::new();
+        for (major, minor) in [(10, 0), (10, 3), (11, 0)] {
+            let report = Compiler.report(&kernel, &Target::new(major, minor).unwrap(), &options, &schedule);
+            assert_eq!(blockers(&report), [("launch", "one block of 64 threads")]);
+        }
+
+        // An ordinary product cannot use the two blocks of the pin. The kernel compiles without it.
+        let definition = projection_definition::<1, 32, 1>(32, 32);
+        let kernel = definition.verify().unwrap();
+        let launch = Launch::new(128).unwrap().with_blocks_per_cluster(2).unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        Compiler.admit(&kernel, &pipeline_target(), &options, &schedule).unwrap();
+        let report = Compiler.report(&kernel, &pipeline_target(), &options.with_launch(launch), &schedule);
+        assert_eq!(blockers(&report), [("launch", "two blocks of 128 threads")]);
+    }
+
+    #[test]
+    fn test_report_blockers_schedules() {
+        // The compute capability and the PTX version are checked separately, so a target can fail both checks.
+        let grid = Grid::new(vec![GridAxis::parallel(7)]).unwrap();
+        let definition =
+            KernelDefinition::<GpuOperation>::trace(KernelCallOperation::new(grid, vec![]).unwrap(), |_| Ok(()))
+                .unwrap();
+        let kernel = definition.verify().unwrap();
+        let choice = Schedule::ordinary(&LoopWork::new(&kernel).unwrap()).with_dynamic_grid().unwrap();
+        let options = Options::default().with_loop_schedule(LoopSchedule::Explicit(choice));
+        let schedule = KernelSchedule::new();
+        let target = Target::new(9, 0).unwrap().with_ptx_version(8, 0);
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
+        assert_eq!(blockers(&report), [("compute_capability", "9.0"), ("ptx_version", "PTX 8.0")]);
+        assert!(matches!(
+            &report.settings()["blocker[ptx_version]"],
+            KernelSetting::Rejected { reason, .. } if reason.ends_with("a dynamic grid requires PTX 8.6 or later"),
+        ));
+
+        let definition = copy_definition(ArrayType::new_static(DataType::F32, [256, 1]));
+        let kernel = definition.verify().unwrap();
+        let choice = Schedule::ordinary(&LoopWork::new(&kernel).unwrap());
+        // SAFETY: The report only plans the kernel and never runs it.
+        let choice = unsafe { choice.with_register_limits([24, 232]) }.unwrap();
+        let options = Options::default()
+            .with_launch(Launch::new(256).unwrap())
+            .with_loop_schedule(LoopSchedule::Explicit(choice));
+        for (major, minor, capability) in [(10, 3, "10.3"), (12, 1, "12.1")] {
+            let target = Target::new(major, minor).unwrap().with_ptx_version(7, 8);
+            let report = Compiler.report(&kernel, &target, &options, &schedule);
+            assert_eq!(blockers(&report), [("compute_capability", capability), ("ptx_version", "PTX 7.8")]);
+        }
+    }
+
+    #[test]
+    fn test_report_blockers_kernel() {
+        // No target or launch supports complex arrays, so the search cannot continue.
+        let array = ArrayType::new_static(DataType::C64, [2]);
+        let definition = copy_definition(array);
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(12, 1).unwrap();
+        let report = Compiler.report(&kernel, &target, &Options::default(), &KernelSchedule::new());
+        assert_eq!(blockers(&report), [("kernel", "array")]);
+
+        /// Multiplies two matrices.
+        #[kernel(crate = "ryft_kernels")]
+        fn product(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
+        ) {
+            output.store(left.load().dot::<f32>(right.load()));
+        }
+
+        // `wgmma` needs a multiple of 64 rows on every target, so replacing the missing instruction by another error is
+        // not progress.
+        let matrix = ArrayType::new_static(DataType::BF16, [32, 32]);
+        let definition = product::definition(&matrix, &matrix).unwrap();
+        let kernel = definition.verify().unwrap();
+        let options = Options::default().with_mma(Mma::Wgmma);
+        let report = Compiler.report(&kernel, &Target::new(9, 0).unwrap(), &options, &KernelSchedule::new());
+        let [(name, _)] = blockers(&report)[..] else { panic!("expected a single blocker") };
+        assert_eq!(name, "kernel");
+        assert!(matches!(
+            &report.settings()["blocker[kernel]"],
+            KernelSetting::Rejected { reason, .. } if reason.contains("requires positive `M` divisible by 64"),
+        ));
+    }
+
+    #[test]
+    fn test_plan_report_thread_roles() {
+        let roles = |kernel: &KernelDefinition<GpuOperation>, options: &Options| {
+            let kernel = kernel.verify().unwrap();
+            let report = Compiler.report(&kernel, &pipeline_target(), options, &KernelSchedule::new());
+            let KernelSetting::Applied(roles) = &report.settings()["thread_roles"] else { panic!("expected roles") };
+            roles.clone()
+        };
+
+        let definition = tmem_definition();
+        let options = Options::default().with_launch(Launch::new(128).unwrap());
+        assert_eq!(roles(&definition, &options), "program by threads 0..128, products by thread 0");
+        let options = Options::default().with_launch(Launch::new(192).unwrap());
+        assert_eq!(roles(&definition, &options), "program by threads 0..128, products by thread 128");
+
+        let definition = projection_definition::<1, 32, 1>(32, 32);
+        let kernel = definition.verify().unwrap();
+        let options = options.with_mma(Mma::Tmem);
+        let report = Compiler.report(&kernel, &pipeline_target(), &options, &KernelSchedule::new());
+        assert_eq!(report.settings()["thread_roles"], report.settings()["product_participants"]);
+
+        let scalar = copy_definition(ArrayType::scalar(DataType::I32));
+        let kernel = scalar.verify().unwrap();
+        let report = Compiler.report(&kernel, &pipeline_target(), &Options::default(), &KernelSchedule::new());
+        assert_eq!(report.settings()["thread_roles"], KernelSetting::Applied("program by threads 0..32".into()));
     }
 
     #[test]

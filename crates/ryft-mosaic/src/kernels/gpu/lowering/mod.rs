@@ -157,17 +157,20 @@
 //! # Loop Schedules
 //!
 //! Planning selects one schedule for each loop. The copy pipeline and the product pipeline run in a single block, and
-//! dual products need a cluster. The last two also require [`Mma::Tmem`](crate::kernels::gpu::Mma::Tmem). A product
+//! dual products need a cluster. The last two also require [`Mma::Tmem`](crate::kernels::gpu::Mma::Tmem). The register
+//! pipeline is the counterpart of the product pipeline for [`Mma::Wgmma`](crate::kernels::gpu::Mma::Wgmma). A product
 //! ring runs in one block or in a cluster of two. A product stream extends the product rings of a whole kernel.
 //!
-//!   | Schedule         | Selected When                                                     | Module     |
-//!   | ---------------- | ----------------------------------------------------------------- | ---------- |
-//!   | Ordinary         | No other schedule applies                                         | This one   |
-//!   | Copy Pipeline    | Two or more pipeline stages and tile loads that can run ahead     | `pipeline` |
-//!   | Product Ring     | Two or more pipeline stages and one explicit product of tiles     | `products` |
-//!   | Product Pipeline | 192 or 320 threads and projections that feed an update            | `products` |
-//!   | Product Stream   | 192 threads per block and explicit products in product rings      | `streams`  |
-//!   | Dual Products    | 128 or 448 threads, two projections, two sums and a reduction     | `dual`     |
+//!   | Schedule          | Selected When                                                 | Module      |
+//!   | ----------------- | ------------------------------------------------------------- | ----------- |
+//!   | Ordinary          | No other schedule applies                                     | This one    |
+//!   | Copy Pipeline     | Two or more pipeline stages and tile loads that can run ahead | `pipeline`  |
+//!   | Product Ring      | Two or more pipeline stages and one explicit product of tiles | `products`  |
+//!   | Product Pipeline  | 192 or 320 threads and projections that feed an update        | `products`  |
+//!   | Register Pipeline | One loop with a WGMMA projection, a WGMMA update or both      | `registers` |
+//!   | Fragment Pipeline | One loop of `mma.sync` products and a target of 12.0 or 12.1  | `fragments` |
+//!   | Product Stream    | 192 threads per block and explicit products in product rings  | `streams`   |
+//!   | Dual Products     | 128 or 448 threads, two projections, two sums and a reduction | `dual`      |
 //!
 //! An ordinary loop runs its body as written and omits the predicate when planning proves the counter range. A copy
 //! pipeline keeps one shared slot per stage for each tile and issues the copy for a later iteration while the current
@@ -201,6 +204,7 @@
 //!   | `placement`       | Assigns tensor memory columns to the products that the compiler manages              |
 //!   | `tiles`           | Finds shared tiles that tensor cores can read without packing them again             |
 //!   | `products`        | Plans and emits the product pipeline and product rings                               |
+//!   | `registers`       | Plans and emits the pipeline whose sums stay in the registers of WGMMA products      |
 //!   | `stores`          | Plans the stores of results and overlaps a stored tile with the next product         |
 //!   | `streams`         | Plans and emits the overlap of explicit products with the stores of earlier ones     |
 //!   | `rows`            | Plans and emits the arithmetic of each computation thread on its own row             |
@@ -261,12 +265,14 @@ use ryft_mlir::{
 use crate::kernels::gpu::lowering::allocations::tmem_operation;
 use crate::kernels::gpu::lowering::claims::{InputClaim, Progress};
 use crate::kernels::gpu::lowering::dual::DualProducts;
+use crate::kernels::gpu::lowering::fragments::FragmentPipeline;
 use crate::kernels::gpu::lowering::memory::{BulkStore, CopyRole, CopyToken, TmaCopyPlan};
 use crate::kernels::gpu::lowering::module::{TmaWindow, build, element_type, register_limit};
 use crate::kernels::gpu::lowering::packed_store::PackedStore;
 use crate::kernels::gpu::lowering::pipeline::{MatrixCopy, Pipeline, PipelineLoad};
 use crate::kernels::gpu::lowering::placement::{Placement, ProductOutput, Products};
 use crate::kernels::gpu::lowering::products::{ProductPipeline, ProductRing};
+use crate::kernels::gpu::lowering::registers::RegisterPipeline;
 use crate::kernels::gpu::lowering::streams::{ProductStream, Stream};
 use crate::kernels::gpu::lowering::tiles::TileLayout;
 use crate::kernels::gpu::lowering::tmem::{Accumulate, ProductInput, RowOperation, Tmem, TmemToken, Transport};
@@ -278,9 +284,7 @@ use crate::kernels::gpu::synchronization::{
     ClusterOrder, CtaSynchronization, GlobalAccesses, StoreAction, StoreSynchronization, SynchronizationEvent,
 };
 use crate::kernels::gpu::tmem::{Accumulation, TmemOperation};
-use crate::kernels::gpu::{
-    Error, Exponential, Launch, Options, RowReduction, Target, WGMMA_MAXIMUM_STAGES, tensor_issuer,
-};
+use crate::kernels::gpu::{Error, Exponential, Launch, Options, RowReduction, Target, WGMMA_MAXIMUM_STAGES};
 
 #[cfg(feature = "xla")]
 use crate::kernels::gpu::lowering::peers::PeerSteps;
@@ -295,6 +299,8 @@ pub mod quantization;
 pub mod tmem;
 pub mod validation;
 
+pub(crate) mod report;
+
 #[cfg(feature = "xla")]
 pub(crate) mod peers;
 
@@ -302,6 +308,7 @@ mod allocations;
 mod claims;
 mod dual;
 mod epilogue;
+mod fragments;
 mod packed_store;
 mod packing;
 mod paired_ring;
@@ -309,7 +316,7 @@ mod pairs;
 mod pipeline;
 mod placement;
 mod products;
-mod report;
+mod registers;
 mod rows;
 mod scaled;
 mod stores;
@@ -421,8 +428,12 @@ pub(super) struct Plan {
     /// without an ordinary lowering quote the reason.
     product_fallback: Option<(InstructionId, &'static str)>,
 
-    /// Reason the compiler skipped a higher-ranked implementation. Excluded from the tuning key.
+    /// Reasons the compiler skipped higher-ranked implementations. Excluded from the tuning key.
     rejected_schedule: Option<String>,
+
+    /// Whether every region with products stores all of its arrays except literal masks and fills. The plan only uses
+    /// this for WGMMA products that do not fit in shared memory with deferred arrays.
+    stores_arrays: bool,
 
     /// Index in [`Self::shared_memory`] of the buffer that holds the transaction barriers of bulk copies.
     ///
@@ -563,6 +574,7 @@ impl Plan {
             .pipeline()
             .into_iter()
             .flat_map(|pipeline| pipeline.matrices().iter().copied())
+            .chain(self.registers().into_iter().flat_map(|pipeline| pipeline.matrices().iter().copied()))
             .chain(self.entry.dual().into_iter().flat_map(|products| products.matrices()))
             .chain(self.matrix.transfers.values().flatten().copied())
             .chain(self.matrix.stores.values().copied())
@@ -570,6 +582,7 @@ impl Plan {
                 EntrySchedule::Packed(packed) => Some(packed.store().matrix()),
                 _ => None,
             })
+            .chain(self.entry.fragments().into_iter().flat_map(|products| products.matrices()))
             .chain(pipelines.into_iter().flat_map(|(_, pipeline)| pipeline.loads()).filter_map(PipelineLoad::matrix))
             .filter(move |matrix| descriptors.insert((matrix.input(), matrix.window())))
             .map(|matrix| (matrix.input(), self.buffer_indices[matrix.parameter()], matrix.window()));
@@ -608,15 +621,21 @@ enum EntrySchedule {
     /// Keep the sum in tensor memory across one or more loops in a single block.
     Pipeline(Box<ProductPipeline>),
 
+    /// Keep the sum in the registers of WGMMA products and copy the tiles of later iterations in another warp.
+    Registers(Box<RegisterPipeline>),
+
     /// Share the transformed rows of two projections between two blocks.
     Dual(Box<DualProducts>),
+
+    /// Keep the results of `mma.sync` products in registers while a copy warp loads the next tiles.
+    Fragments(Box<FragmentPipeline>),
 }
 
 impl EntrySchedule {
     /// Returns the single-block pipeline when it owns the entry region.
     fn pipeline(&self) -> Option<&ProductPipeline> {
         match self {
-            Self::Ordinary | Self::Dual(_) | Self::Packed(_) => None,
+            Self::Ordinary | Self::Dual(_) | Self::Packed(_) | Self::Registers(_) | Self::Fragments(_) => None,
             Self::Pipeline(products) => Some(products),
         }
     }
@@ -624,8 +643,16 @@ impl EntrySchedule {
     /// Returns the two-block schedule when it owns the entry region.
     fn dual(&self) -> Option<&DualProducts> {
         match self {
-            Self::Ordinary | Self::Pipeline(_) | Self::Packed(_) => None,
+            Self::Ordinary | Self::Pipeline(_) | Self::Packed(_) | Self::Registers(_) | Self::Fragments(_) => None,
             Self::Dual(products) => Some(products),
+        }
+    }
+
+    /// Returns the pipeline of `mma.sync` products when it owns the entry region.
+    fn fragments(&self) -> Option<&FragmentPipeline> {
+        match self {
+            Self::Ordinary | Self::Pipeline(_) | Self::Registers(_) | Self::Dual(_) | Self::Packed(_) => None,
+            Self::Fragments(products) => Some(products),
         }
     }
 }
@@ -925,10 +952,9 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
             if !plan.pairs_products() {
                 plan.matrix.placement.describe_storage(&mut synchronization_storage);
             }
-            let specialized = plan.specialized();
             let synchronization =
                 CtaSynchronization::new(NonZeroU32::new(launch.threads_per_block()).unwrap(), synchronization_storage)?
-                    .with_specialized_warps(specialized || plan.deferred_store.is_some())
+                    .with_roles(plan.product_roles())
                     .with_independent_programs(launch.shares_tiles());
 
             let mut lowering = Lowering {
@@ -937,27 +963,14 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                 thread,
                 threads,
                 register_path: path.clone(),
-                specialized,
                 warp_layout: plan.warp_layout.clone(),
                 native_grid: options.native_grid(),
                 grid_order: options.grid_order().map(<[usize]>::to_vec),
                 split_registers: false,
                 drain_threads: None,
-                explicit_copy_warp: plan.choices.copy_warp(),
-                native_f32_atomic_add: target.compute_capability() >= (9, 0)
-                    && target.ptx_version().is_some_and(|version| version >= (9, 4)),
-                early_tmem_release: target.compute_capability() == (10, 7)
-                    && target.ptx_version().is_some_and(|version| version >= (9, 4)),
-
-                // Compute capability 10.0 has no `tcgen05.ld.red`. PTX 9.0 renamed capability 10.1 to 11.0, so each
-                // name covers its own versions. The other targets require an assembler that knows the architecture.
-                native_tmem_load_reduce: match target.compute_capability() {
-                    (10, 1) => target.ptx_version() == Some((8, 8)),
-                    (10, 3) => target.ptx_version().is_some_and(|version| version >= (8, 8)),
-                    (10, 7) => target.ptx_version().is_some_and(|version| version >= (9, 4)),
-                    (11, 0) => target.ptx_version().is_some_and(|version| version >= (9, 0)),
-                    _ => false,
-                },
+                native_f32_atomic_add: target.supports_atomic_f32_add(),
+                early_tmem_release: target.supports_early_tmem_release(),
+                native_tmem_load_reduce: target.supports_tmem_load_reduce(),
                 isolated_atomic: call.grid().axes().iter().all(|axis| axis.execution() == GridExecution::Parallel)
                     && memory::sole_atomic(kernel).is_some_and(|id| {
                         id.region() == kernel.definition().body().entry_region_ref().id()
@@ -972,6 +985,7 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                 precise_reciprocal: options.precise_reciprocal() && plan.has_row_reciprocal(),
                 pair_rank: None,
                 warp: None,
+                active_threads: 0..launch.threads_per_block(),
                 cluster_rank: None,
                 pair_base: None,
                 pair_scratch: None,
@@ -1794,8 +1808,8 @@ struct DeferredStore<'c, 't> {
 /// The threads that execute a piece of emitted code, which [`Lowering::with_participants`] turns into a branch.
 ///
 /// Every thread runs the same program, so work for a subset of the threads needs a predicate on the thread index. The
-/// selection depends on whether the block specializes its warps ([`Lowering::specialized`]) and, for the three variants
-/// that act once per pair, on [`Lowering::pair_rank`].
+/// selection depends on the [roles](crate::kernels::gpu::scheduling::roles::ProductRoles) of the block and, for the
+/// three variants that act once per pair, on [`Lowering::pair_rank`].
 ///
 ///   | Variant                 | Ordinary block | Specialized block (192 threads) | Pair of blocks             |
 ///   | ----------------------- | -------------- | ------------------------------- | -------------------------- |
@@ -1885,10 +1899,6 @@ struct Lowering<'c, 't> {
     /// Number of threads in the block, as an MLIR `index` value.
     threads: KernelValue<'c, 't>,
 
-    /// Whether the final two warps of a block with 192 threads are the matrix warp and the copy warp, which leaves the
-    /// first 128 threads for computation. Refer to [`Plan::specialized`].
-    specialized: bool,
-
     /// Physical warp ranges of the selected implementation, if explicitly assigned.
     warp_layout: Option<WarpLayout>,
 
@@ -1906,9 +1916,6 @@ struct Lowering<'c, 't> {
 
     /// Threads still participating after terminal reserve warps leave the block.
     drain_threads: Option<usize>,
-
-    /// Whether the last warp issues explicit copies without a separate matrix warp.
-    explicit_copy_warp: bool,
 
     /// Whether global `F32` atomic addition can preserve subnormals in hardware, which requires compute capability 9.0
     /// and PTX 9.4.
@@ -1946,6 +1953,11 @@ struct Lowering<'c, 't> {
     /// [elected thread](Warp::elected) have it. [`Self::with_participants`] otherwise computes the index of the warp
     /// from the thread.
     warp: Option<Warp<'c, 't>>,
+
+    /// Threads of the block that run the code being emitted. [`Self::with_participants`] and [`Self::elected`] narrow
+    /// this range. A single thread counts as the first one. Every block barrier
+    /// [must reach all threads](CtaSynchronization::validate_block_barrier).
+    active_threads: Range<u32>,
 
     /// Rank of the current block in a cluster whose blocks
     /// [run one program each](Launch::with_blocks_per_program), or `None` for any other launch. Such blocks only meet
@@ -2362,6 +2374,7 @@ impl<'c, 't> Lowering<'c, 't> {
         } else {
             participants
         };
+        let roles = self.synchronization[0].roles();
         let mut thread = self.thread;
         let (limit, comparison) = match participants {
             Participants::Role(role) => {
@@ -2376,19 +2389,14 @@ impl<'c, 't> Lowering<'c, 't> {
                 thread = self.role_thread(block, WarpRole::Rows)?;
                 (128, IntegerComparisonPredicate::UnsignedLessThan)
             }
-            Participants::Compute if !self.specialized && self.deferred_store.is_none() => {
-                return function(self, block);
+            Participants::Compute if !roles.limits_computation() => return function(self, block),
+            Participants::Compute => (roles.computation().len(), IntegerComparisonPredicate::UnsignedLessThan),
+            Participants::TensorIssuer if roles.has_matrix_warp() => {
+                (roles.issuers().start as usize, IntegerComparisonPredicate::Equal)
             }
-            Participants::Compute => (128, IntegerComparisonPredicate::UnsignedLessThan),
-            Participants::TensorIssuer if self.specialized => {
-                let threads = self.synchronization[0].participants().get();
-                (tensor_issuer(threads) as usize, IntegerComparisonPredicate::Equal)
-            }
-            Participants::CopyIssuer => (self.copy_issuer() as usize, IntegerComparisonPredicate::Equal),
+            Participants::CopyIssuer => (roles.copy_issuer() as usize, IntegerComparisonPredicate::Equal),
             Participants::ProductWarp | Participants::CopyWarp => {
-                let threads =
-                    if self.deferred_store.is_some() { 128 } else { self.synchronization[0].participants().get() };
-                let first = if participants == Participants::CopyWarp { threads - 32 } else { tensor_issuer(threads) };
+                let warp = if participants == Participants::CopyWarp { roles.copies() } else { roles.issuers() };
                 thread = match self.warp {
                     Some(warp) => warp.index,
                     None => {
@@ -2396,7 +2404,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         append(block, arith::divui(thread, width, self.location)?)?
                     }
                 };
-                (first as usize / 32, IntegerComparisonPredicate::Equal)
+                (warp.start as usize / 32, IntegerComparisonPredicate::Equal)
             }
             Participants::Thread(index) => (index as usize, IntegerComparisonPredicate::Equal),
             Participants::FirstWarp => (32, IntegerComparisonPredicate::UnsignedLessThan),
@@ -2416,6 +2424,27 @@ impl<'c, 't> Lowering<'c, 't> {
         } else {
             predicate
         };
+
+        let roles = self.synchronization[0].roles();
+        let active = match participants {
+            Participants::Role(role) => {
+                let threads = self.role_threads(role)?;
+                threads.start as u32..threads.end as u32
+            }
+            Participants::Compute if rows => 0..128,
+            Participants::Compute => roles.computation(),
+            Participants::ProductWarp => roles.issuers(),
+            Participants::CopyWarp => roles.copies(),
+            Participants::FirstWarp => 0..32,
+            Participants::Issuer(_)
+            | Participants::TensorIssuer
+            | Participants::CopyIssuer
+            | Participants::Thread(_)
+            | Participants::FirstThread
+            | Participants::PairLeader => 0..1,
+        };
+        let active = if active.len() < self.active_threads.len() { active } else { self.active_threads.clone() };
+        let parent = replace(&mut self.active_threads, active);
 
         // Keep emitting all participants for the synchronization simulator. Fold only predicates whose complete range
         // misses this path. A role may span multiple budgets, even within a warpgroup.
@@ -2437,7 +2466,7 @@ impl<'c, 't> Lowering<'c, 't> {
             predicate
         };
 
-        if rows && participants == Participants::Compute {
+        let result = if rows && participants == Participants::Compute {
             let physical = self.thread;
             self.thread = thread;
             // Nested predicates use row-relative indices. Retain counted joins but discard physical bounds.
@@ -2448,7 +2477,9 @@ impl<'c, 't> Lowering<'c, 't> {
             result
         } else {
             self.when_active(block, predicate, function)
-        }
+        };
+        self.active_threads = parent;
+        result
     }
 
     /// Emits the code of `function` for one thread of the calling warp, which is the same thread every time.
@@ -2465,7 +2496,10 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         let mask = self.integer(block, 32, u32::MAX.into())?;
         let elected = append(block, nvvm::elect_sync(&[mask], &[], &[], true, self.location)?)?;
-        self.when_active(block, elected, function)
+        let parent = replace(&mut self.active_threads, 0..1);
+        let result = self.when_active(block, elected, function);
+        self.active_threads = parent;
+        result
     }
 
     /// Emits a branch for the threads that satisfy `predicate`. The body can change the synchronization state (e.g., to
@@ -2509,8 +2543,9 @@ impl<'c, 't> Lowering<'c, 't> {
         F: FnOnce(&mut Self, &mut DetachedBlock<'c, 't>, KernelValue<'c, 't>) -> Result<(), Error>,
     {
         self.with_participants(block, Participants::Compute, |lowering, body| {
-            let stride = if lowering.specialized || lowering.deferred_store.is_some() {
-                lowering.index(body, 128)?
+            let roles = lowering.synchronization[0].roles();
+            let stride = if roles.limits_computation() {
+                lowering.index(body, roles.computation().len())?
             } else {
                 lowering.threads
             };
@@ -2551,11 +2586,7 @@ impl<'c, 't> Lowering<'c, 't> {
         store: impl Fn(&Self, &mut DetachedBlock<'c, 't>, KernelValue<'c, 't>, Loaded) -> Result<(), Error>,
     ) -> Result<(), Error> {
         self.with_participants(block, Participants::Compute, |lowering, body| {
-            let threads = if lowering.specialized || lowering.deferred_store.is_some() {
-                128
-            } else {
-                lowering.synchronization[0].participants().get() as usize
-            };
+            let threads = lowering.synchronization[0].roles().computation().len();
 
             let elements = if count.is_multiple_of(threads) { count / threads } else { 1 };
             let limit = source.loaded_words().map_or(1, |words| (64 / words.max(1)).clamp(1, 16));
@@ -3337,8 +3368,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         let count = output.r#type.element_count()?.unwrap();
         let threads = self.synchronization[0].participants().get() as usize;
-        if self.specialized
-            || self.deferred_store.is_some()
+        if self.synchronization[0].roles().limits_computation()
             || !matches!(reference.buffer.storage, Storage::Global(_))
             || !matches!(output.storage, Storage::Shared(_))
             || reference.shape.len() != 2
@@ -3768,8 +3798,9 @@ impl<'c, 't> Lowering<'c, 't> {
     ///   1. It binds the inputs and materializes the constants with [`Self::region_values`].
     ///   2. It lowers each instruction in source order with [`Self::instruction`], which preserves the order of
     ///      reference effects. Errors receive the provenance of the instruction.
-    ///   3. If the plan has a product pipeline or dual products, then step 2 only covers their setup instructions. The
-    ///      specialized schedule emits everything else, including all stores, so the region returns no outputs.
+    ///   3. If the plan has a product pipeline, a register pipeline, dual products or fragments, then step 2 only covers
+    ///      their setup instructions. The specialized schedule emits everything else, including all stores, so the
+    ///      region returns no outputs.
     ///
     /// Nested regions of conditions and loops recurse through [`Self::condition`] and [`Self::while_loop`].
     fn region<Extension: GpuExtension>(
@@ -3796,8 +3827,13 @@ impl<'c, 't> Lowering<'c, 't> {
                 EntrySchedule::Ordinary => {}
                 EntrySchedule::Packed(_) => continue,
                 EntrySchedule::Pipeline(products) if !products.setup(index) => continue,
+                EntrySchedule::Registers(products) if !products.setup(index) => continue,
                 EntrySchedule::Dual(products) if !products.setup(index) => continue,
-                EntrySchedule::Pipeline(_) | EntrySchedule::Dual(_) => {}
+                EntrySchedule::Fragments(products) if !products.setup(index) => continue,
+                EntrySchedule::Pipeline(_)
+                | EntrySchedule::Registers(_)
+                | EntrySchedule::Dual(_)
+                | EntrySchedule::Fragments(_) => {}
             }
             let id = InstructionId::new(region.id(), index);
             if plan.leads_product_ring(id) || self.skips_instruction(plan, region, id, &mut values) {
@@ -3853,7 +3889,9 @@ impl<'c, 't> Lowering<'c, 't> {
                 self.store_permutation(block, packed, source, destination, scratch)?;
             }
             EntrySchedule::Pipeline(products) => self.product_pipeline(block, products, region, &values)?,
+            EntrySchedule::Registers(products) => self.register_pipeline(block, products, region, &values)?,
             EntrySchedule::Dual(products) => products.emit(self, block, region, &values)?,
+            EntrySchedule::Fragments(products) => self.fragment_pipeline(block, plan, products, region, &values)?,
         }
 
         Ok(Vec::new())
@@ -5568,12 +5606,14 @@ mod tests {
     use crate::kernels::gpu::lowering::module::build;
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
     use crate::kernels::gpu::quantization::mxfp8_quantize;
+    use crate::kernels::gpu::scheduling::roles::{AccumulatorStorage, ProductRoles};
     use crate::kernels::gpu::scheduling::{LoopSchedule, LoopWork, Schedule, SharedOffset};
+    use crate::kernels::gpu::synchronization::SynchronizationError;
     use crate::kernels::gpu::tests::{copy_definition, named_operations, operations, trace_events};
-    use crate::kernels::gpu::{Compiler, ExplicitKernel, Mma};
+    use crate::kernels::gpu::{Compiler, ExplicitKernel, Exponential, Mma};
 
     #[cfg(feature = "xla")]
-    use crate::kernels::gpu::tests::{gpu_session, run_gpu_kernel};
+    use crate::kernels::gpu::tests::{gpu_session, gpu_target, run_gpu_kernel, run_gpu_kernel_outputs};
     #[cfg(feature = "xla")]
     use crate::xla::MosaicGpuCustomCallAdapter;
 
@@ -5696,6 +5736,541 @@ mod tests {
         .unwrap()
     }
 
+    /// Returns which queries of a query tile attend to which keys of a key tile.
+    #[kernel(crate = "ryft_kernels", inline)]
+    fn tree_mask<const QUERIES: usize, const KEYS: usize>(
+        query_tile: &Array,
+        key_tile: &Array,
+        first_keys: &Array,
+        query_ends: &Array,
+    ) -> Array {
+        let query = (iota::<u32>(QUERIES) + query_tile * scalar::<u32>(QUERIES)).broadcast([QUERIES, KEYS], [0]);
+        let key = (iota::<u32>(KEYS) + key_tile * scalar::<u32>(KEYS)).broadcast([QUERIES, KEYS], [1]);
+        let first = first_keys.broadcast([QUERIES, KEYS], [0]);
+
+        let visible = select(first <= key, select(key <= query, query, 4294967295u32), 4294967295u32);
+        visible < query_ends.broadcast([QUERIES, KEYS], [1])
+    }
+
+    /// Returns the tokens of a tile that is stored in cells of eight tokens and eight channels.
+    #[kernel(crate = "ryft_kernels", inline)]
+    fn token_tile<const TOKENS: usize, const CHANNELS: usize>(cells: &Array) -> Array {
+        cells.reshape([CHANNELS / 8, TOKENS / 8, 8, 8]).transpose([1, 2, 0, 3]).reshape([TOKENS, CHANNELS])
+    }
+
+    /// Computes the outputs of attention for one query tile and one query head in a single pass over its key tiles.
+    /// Atlas calls this kernel `attention_outputs`.
+    ///
+    /// The bodies of this kernel and of the following four are those of `atlas/src/models/attention`, except that the
+    /// number of pipeline stages is a parameter here because not all targets have room for the stages of Atlas.
+    #[allow(clippy::too_many_arguments)]
+    #[kernel(
+        crate = "ryft_kernels",
+        extension = GpuOperation,
+        inline(tree_mask),
+        grid(
+            tile = queries.shape()[0] / QUERIES,
+            group = queries.shape()[1] / (GROUP_SIZE * CHANNELS),
+            member = GROUP_SIZE,
+        ),
+        requires = queries.shape()[0] % QUERIES == 0 && queries.shape()[0] % KEYS == 0
+            && queries.shape()[1] % (GROUP_SIZE * CHANNELS) == 0
+            && keys.shape()[0] == queries.shape()[0] && keys.shape()[1] * GROUP_SIZE == queries.shape()[1]
+            && values.shape()[0] == keys.shape()[0] && values.shape()[1] == keys.shape()[1]
+            && query_ends.shape()[0] == 1 && query_ends.shape()[1] == queries.shape()[0]
+            && first_keys.shape()[0] == queries.shape()[0]
+            && key_tiles.shape()[0] * QUERIES == queries.shape()[0]
+            && key_tile_counts.shape()[0] == key_tiles.shape()[0],
+    )]
+    fn tree_attention<
+        const QUERIES: usize,
+        const KEYS: usize,
+        const CHANNELS: usize,
+        const GROUP_SIZE: usize,
+        const STAGES: usize,
+    >(
+        #[input(data_type = BF16, rank = 2, block = [QUERIES, CHANNELS], index = [tile, group * GROUP_SIZE + member])]
+        queries: &Array,
+        #[input(data_type = BF16, rank = 2)] keys: &Array,
+        #[input(data_type = BF16, rank = 2)] values: &Array,
+        #[input(data_type = U32, rank = 2)] query_ends: &Array,
+        #[input(data_type = U32, rank = 1, block = [QUERIES], index = [tile])] first_keys: &Array,
+        #[input(data_type = U32, rank = 2)] key_tiles: &Array,
+        #[input(data_type = U32, rank = 1, block = [1], index = [tile])] key_tile_counts: &Array,
+        #[output(
+            data_type = BF16,
+            shape = [queries.shape()[0], queries.shape()[1]],
+            block = [QUERIES, CHANNELS],
+            index = [tile, group * GROUP_SIZE + member],
+        )]
+        outputs: &mut Array,
+        #[output(
+            data_type = F32,
+            shape = [queries.shape()[1] / CHANNELS, queries.shape()[0]],
+            block = [1, QUERIES],
+            index = [group * GROUP_SIZE + member, tile],
+        )]
+        maxima: &mut Array,
+        #[output(
+            data_type = F32,
+            shape = [queries.shape()[1] / CHANNELS, queries.shape()[0]],
+            block = [1, QUERIES],
+            index = [group * GROUP_SIZE + member, tile],
+        )]
+        normalizers: &mut Array,
+    ) {
+        let query = queries.load();
+        let keys_by_tile = keys.tiles([KEYS, CHANNELS]).pad(0.0);
+        let values_by_tile = values.tiles([KEYS, CHANNELS]).pad(0.0);
+        let ends_by_tile = query_ends.tiles([1, KEYS]).pad(0);
+        let first = first_keys.load();
+        let visits = key_tiles.tiles([1, 1]).pad(0);
+        let count = key_tile_counts.load().reshape([]);
+        let query_tile = tile as u32;
+
+        let mut maximum = full::<f32>([QUERIES, 1], -3.4028235e38);
+        let mut reference = full::<f32>([QUERIES, 1], -3.4028235e38);
+
+        let mut lead = full::<f32>([QUERIES, 1], 1.0);
+
+        let mut normalizer = zeros::<f32>([QUERIES, 1]);
+        let mut weighted = zeros::<f32>([QUERIES, CHANNELS]);
+
+        let mut visit = 0u32;
+        #[bound(key_tiles.shape()[1])]
+        #[pipeline(stages = STAGES)]
+        while visit < count {
+            let key_tile = visits.load([query_tile, visit]).reshape([]);
+            let key = keys_by_tile.load([key_tile, group as u32]);
+            let value = values_by_tile.load([key_tile, group as u32]);
+            let ends = ends_by_tile.load([0u32, key_tile]).reshape([KEYS]);
+            let allowed = tree_mask::<QUERIES, KEYS>(query_tile, key_tile, first, ends);
+
+            let scores = select(allowed, query.dot::<f32>(key.transpose([1, 0])), -3.4028235e38);
+            let next_maximum = maximum.maximum(scores.max_keep_dims([1]));
+
+            let next_reference = select(next_maximum > reference + 5.5, next_maximum, reference);
+            let weights = select(allowed, (scores - next_reference).exp(), 0.0);
+
+            let decay = (reference - next_reference).exp();
+            normalizer = normalizer * decay + weights.sum_keep_dims([1]);
+            weighted = weighted * decay + (weights as bf16).dot::<f32>(value);
+
+            lead = (next_maximum - next_reference).exp();
+            maximum = next_maximum;
+            reference = next_reference;
+            visit += 1u32;
+        }
+
+        outputs.store((weighted / normalizer) as bf16);
+        maxima.store(maximum.reshape([1, QUERIES]));
+        normalizers.store((normalizer / lead).reshape([1, QUERIES]));
+    }
+
+    /// Stores the attention weights of one segment and computes the statistics that normalize them. No program reads
+    /// `previous`, which only orders this kernel after others.
+    #[allow(clippy::too_many_arguments)]
+    #[kernel(
+        crate = "ryft_kernels",
+        extension = GpuOperation,
+        inline(token_tile, tree_mask),
+        grid(group = queries.shape()[0], segment = segment_key_tiles.shape()[0], member = GROUP_SIZE),
+        requires = queries.shape()[2] == QUERIES * CHANNELS && queries.shape()[1] % GROUP_SIZE == 0
+            && keys.shape()[0] == queries.shape()[0] && keys.shape()[2] == KEYS * CHANNELS
+            && query_ends.shape()[0] == keys.shape()[1] && query_ends.shape()[1] == KEYS
+            && first_keys.shape()[0] == segment_key_tiles.shape()[0] && first_keys.shape()[1] == QUERIES
+            && segment_query_tiles.shape()[0] == segment_key_tiles.shape()[0]
+            && segment_key_tiles.shape()[1] == SEGMENT_SIZE
+            && segment_visit_counts.shape()[0] == segment_key_tiles.shape()[0]
+            && weights.shape()[0] == queries.shape()[0] * GROUP_SIZE
+            && weights.shape()[1] == segment_key_tiles.shape()[0] * SEGMENT_SIZE && weights.shape()[2] == QUERIES * KEYS
+            && running_maxima.shape()[0] == weights.shape()[0] && running_maxima.shape()[1] == weights.shape()[1]
+            && running_maxima.shape()[2] == QUERIES,
+    )]
+    fn attention_weights<
+        const QUERIES: usize,
+        const KEYS: usize,
+        const CHANNELS: usize,
+        const GROUP_SIZE: usize,
+        const SEGMENT_SIZE: usize,
+        const STAGES: usize,
+    >(
+        #[input(data_type = BF16, rank = 3)] queries: &Array,
+        #[input(data_type = BF16, rank = 3)] keys: &Array,
+        #[input(data_type = U32, rank = 2)] query_ends: &Array,
+        #[input(data_type = U32, rank = 2, block = [1, QUERIES], index = [segment, 0])] first_keys: &Array,
+        #[input(data_type = U32, rank = 1, block = [1], index = [segment])] segment_query_tiles: &Array,
+        #[input(data_type = U32, rank = 2, block = [1, SEGMENT_SIZE], index = [segment, 0])] segment_key_tiles: &Array,
+        #[input(data_type = U32, rank = 1, block = [1], index = [segment])] segment_visit_counts: &Array,
+        #[input(data_type = BF16, rank = 1)] previous: &Array,
+        #[inout(
+            data_type = BF16,
+            rank = 3,
+            block = [1, SEGMENT_SIZE, QUERIES * KEYS],
+            index = [group * GROUP_SIZE + member, segment, 0],
+        )]
+        weights: &mut Array,
+        #[inout(
+            data_type = F32,
+            rank = 3,
+            block = [1, SEGMENT_SIZE, QUERIES],
+            index = [group * GROUP_SIZE + member, segment, 0],
+        )]
+        running_maxima: &mut Array,
+        #[output(
+            data_type = F32,
+            shape = [weights.shape()[0], segment_key_tiles.shape()[0] * QUERIES],
+            block = [1, QUERIES],
+            index = [group * GROUP_SIZE + member, segment],
+        )]
+        maxima: &mut Array,
+        #[output(
+            data_type = F32,
+            shape = [weights.shape()[0], segment_key_tiles.shape()[0] * QUERIES],
+            block = [1, QUERIES],
+            index = [group * GROUP_SIZE + member, segment],
+        )]
+        normalizers: &mut Array,
+    ) {
+        let keys_by_tile = keys.tiles([1, 1, KEYS * CHANNELS]).pad(0.0);
+        let ends_by_tile = query_ends.tiles([1, KEYS]).pad(0);
+        let first_keys_by_segment = first_keys.tiles([1, QUERIES]).pad(0);
+        let visits = segment_key_tiles.tiles([1, 1]).pad(0);
+        let weights_by_visit = weights.tiles([1, 1, QUERIES * KEYS]);
+        let running_maxima_by_visit = running_maxima.tiles([1, 1, QUERIES]);
+
+        let count = segment_visit_counts.load().reshape([]);
+        let query_tile = segment_query_tiles.load().reshape([]);
+        let group_index = group as u32;
+        let query_index = (member as u32) * scalar::<u32>(queries.shape()[1] / GROUP_SIZE) + query_tile;
+        let queries_by_tile = queries.tiles([1, 1, QUERIES * CHANNELS]).pad(0.0);
+        let query = token_tile::<QUERIES, CHANNELS>(queries_by_tile.load([group_index, query_index, 0u32]));
+
+        let mut maximum = full::<f32>([QUERIES, 1], -3.4028235e38);
+        let mut normalizer = zeros::<f32>([QUERIES, 1]);
+
+        let mut visit = 0u32;
+        #[bound(SEGMENT_SIZE)]
+        #[pipeline(stages = STAGES)]
+        while visit < count {
+            let key_tile = visits.load([0u32, visit]).reshape([]);
+            let key = token_tile::<KEYS, CHANNELS>(keys_by_tile.load([group_index, key_tile, 0u32]));
+            let first = first_keys_by_segment.load([0u32, 0u32]).reshape([QUERIES]);
+            let ends = ends_by_tile.load([key_tile, 0u32]).reshape([KEYS]);
+            let allowed = tree_mask::<QUERIES, KEYS>(query_tile, key_tile, first, ends);
+
+            let scores = select(allowed, query.dot::<f32>(key.transpose([1, 0])), -3.4028235e38);
+            let next_maximum = maximum.maximum(scores.max_keep_dims([1]));
+            let stored = select(allowed, (scores - next_maximum).exp(), 0.0);
+
+            normalizer = normalizer * (maximum - next_maximum).exp() + stored.sum_keep_dims([1]);
+
+            weights_by_visit.store([0u32, visit, 0u32], (stored as bf16).reshape([1, 1, QUERIES * KEYS]));
+            running_maxima_by_visit.store([0u32, visit, 0u32], next_maximum.reshape([1, 1, QUERIES]));
+            maximum = next_maximum;
+            visit += 1u32;
+        }
+
+        maxima.store(maximum.reshape([1, QUERIES]));
+        normalizers.store(normalizer.reshape([1, QUERIES]));
+    }
+
+    /// Replaces the weights of one segment with the cotangents of its scores.
+    #[allow(clippy::too_many_arguments)]
+    #[kernel(
+        crate = "ryft_kernels",
+        extension = GpuOperation,
+        inline(token_tile),
+        grid(group = cotangents.shape()[0], segment = segment_key_tiles.shape()[0], member = GROUP_SIZE),
+        requires = cotangents.shape()[2] == QUERIES * CHANNELS && cotangents.shape()[1] % GROUP_SIZE == 0
+            && values.shape()[0] == cotangents.shape()[0] && values.shape()[2] == KEYS * CHANNELS
+            && projections.shape()[0] == cotangents.shape()[0] * GROUP_SIZE
+            && projections.shape()[1] == segment_key_tiles.shape()[0] && projections.shape()[2] == QUERIES
+            && segment_query_tiles.shape()[0] == segment_key_tiles.shape()[0]
+            && segment_key_tiles.shape()[1] == SEGMENT_SIZE
+            && segment_visit_counts.shape()[0] == segment_key_tiles.shape()[0]
+            && weights.shape()[0] == projections.shape()[0]
+            && weights.shape()[1] == segment_key_tiles.shape()[0] * SEGMENT_SIZE
+            && weights.shape()[2] == QUERIES * KEYS,
+    )]
+    fn score_cotangents<
+        const QUERIES: usize,
+        const KEYS: usize,
+        const CHANNELS: usize,
+        const GROUP_SIZE: usize,
+        const SEGMENT_SIZE: usize,
+        const STAGES: usize,
+    >(
+        #[input(data_type = BF16, rank = 3)] cotangents: &Array,
+        #[input(data_type = BF16, rank = 3)] values: &Array,
+        #[input(data_type = F32, rank = 3, block = [1, 1, QUERIES], index = [group * GROUP_SIZE + member, segment, 0])]
+        projections: &Array,
+        #[input(data_type = U32, rank = 1, block = [1], index = [segment])] segment_query_tiles: &Array,
+        #[input(data_type = U32, rank = 2, block = [1, SEGMENT_SIZE], index = [segment, 0])] segment_key_tiles: &Array,
+        #[input(data_type = U32, rank = 1, block = [1], index = [segment])] segment_visit_counts: &Array,
+        #[input(data_type = BF16, rank = 1)] previous: &Array,
+        #[inout(
+            data_type = BF16,
+            rank = 3,
+            block = [1, SEGMENT_SIZE, QUERIES * KEYS],
+            index = [group * GROUP_SIZE + member, segment, 0],
+        )]
+        weights: &mut Array,
+    ) {
+        let values_by_tile = values.tiles([1, 1, KEYS * CHANNELS]).pad(0.0);
+        let projections_by_segment = projections.tiles([1, 1, QUERIES]).pad(0.0);
+        let visits = segment_key_tiles.tiles([1, 1]).pad(0);
+        let stored_weights_by_visit = weights.tiles([1, 1, QUERIES * KEYS]);
+        let weights_by_visit = weights.tiles([1, 1, QUERIES * KEYS]).pad(0.0);
+
+        let count = segment_visit_counts.load().reshape([]);
+        let query_tile = segment_query_tiles.load().reshape([]);
+        let group_index = group as u32;
+        let query_index = (member as u32) * scalar::<u32>(cotangents.shape()[1] / GROUP_SIZE) + query_tile;
+        let cotangents_by_tile = cotangents.tiles([1, 1, QUERIES * CHANNELS]).pad(0.0);
+        let cotangent = token_tile::<QUERIES, CHANNELS>(cotangents_by_tile.load([group_index, query_index, 0u32]));
+
+        let mut visit = 0u32;
+        #[bound(SEGMENT_SIZE)]
+        #[pipeline(stages = STAGES)]
+        while visit < count {
+            let key_tile = visits.load([0u32, visit]).reshape([]);
+            let value = token_tile::<KEYS, CHANNELS>(values_by_tile.load([group_index, key_tile, 0u32]));
+            let weight = weights_by_visit.load([0u32, visit, 0u32]).reshape([QUERIES, KEYS]);
+            let projection = projections_by_segment.load([0u32, 0u32, 0u32]).reshape([QUERIES, 1]);
+
+            let products = cotangent.dot::<f32>(value.transpose([1, 0]));
+            let stored = (weight as f32) * (products - projection);
+            stored_weights_by_visit.store([0u32, visit, 0u32], (stored as bf16).reshape([1, 1, QUERIES * KEYS]));
+            visit += 1u32;
+        }
+    }
+
+    /// Adds keys with scaled weights.
+    #[allow(clippy::too_many_arguments)]
+    #[kernel(
+        crate = "ryft_kernels",
+        extension = GpuOperation,
+        inline(token_tile),
+        grid(group = keys.shape()[0], tile = visit_slots.shape()[0], part = keys.shape()[2], member = GROUP_SIZE),
+        requires = weights.shape()[0] == keys.shape()[0] * GROUP_SIZE && weights.shape()[2] == QUERIES * KEYS
+            && scales.shape()[0] == weights.shape()[0] && scales.shape()[1] == weights.shape()[1]
+            && scales.shape()[2] == QUERIES && keys.shape()[3] == KEYS * PART
+            && visit_slots.shape()[1] == VISITS && visit_key_tiles.shape()[0] == visit_slots.shape()[0]
+            && visit_key_tiles.shape()[1] == VISITS && visit_counts.shape()[0] == visit_slots.shape()[0],
+    )]
+    fn weighted_sums<
+        const QUERIES: usize,
+        const KEYS: usize,
+        const PART: usize,
+        const GROUP_SIZE: usize,
+        const VISITS: usize,
+        const STAGES: usize,
+    >(
+        #[input(data_type = BF16, rank = 3)] weights: &Array,
+        #[input(data_type = F32, rank = 3)] scales: &Array,
+        #[input(data_type = BF16, rank = 4)] keys: &Array,
+        #[input(data_type = U32, rank = 2, block = [1, VISITS], index = [tile, 0])] visit_slots: &Array,
+        #[input(data_type = U32, rank = 2, block = [1, VISITS], index = [tile, 0])] visit_key_tiles: &Array,
+        #[input(data_type = U32, rank = 1, block = [1], index = [tile])] visit_counts: &Array,
+        #[output(
+            data_type = BF16,
+            shape = [
+                visit_slots.shape()[0] * QUERIES,
+                weights.shape()[0] * keys.shape()[2] * PART,
+            ],
+            block = [QUERIES, PART],
+            index = [tile, (group * GROUP_SIZE + member) * keys.shape()[2] + part],
+        )]
+        outputs: &mut Array,
+    ) {
+        let weights_by_slot = weights.tiles([1, 1, QUERIES * KEYS]).pad(0.0);
+        let scales_by_slot = scales.tiles([1, 1, QUERIES]).pad(0.0);
+        let keys_by_tile = keys.tiles([1, 1, 1, KEYS * PART]).pad(0.0);
+        let slots = visit_slots.tiles([1, 1]).pad(0);
+        let key_tiles = visit_key_tiles.tiles([1, 1]).pad(0);
+
+        let count = visit_counts.load().reshape([]);
+        let group_index = group as u32;
+        let part_index = part as u32;
+        let head = group_index * scalar::<u32>(GROUP_SIZE) + (member as u32);
+
+        let mut sum = zeros::<f32>([QUERIES, PART]);
+        let mut visit = 0u32;
+        #[bound(VISITS)]
+        #[pipeline(stages = STAGES)]
+        while visit < count {
+            let slot = slots.load([0u32, visit]).reshape([]);
+            let key_tile = key_tiles.load([0u32, visit]).reshape([]);
+            let weight = weights_by_slot.load([head, slot, 0u32]).reshape([QUERIES, KEYS]);
+            let scale = scales_by_slot.load([head, slot, 0u32]).reshape([QUERIES, 1]);
+            let key = token_tile::<KEYS, PART>(keys_by_tile.load([group_index, key_tile, part_index, 0u32]));
+            sum += (((weight as f32) * scale) as bf16).dot::<f32>(key);
+            visit += 1u32;
+        }
+
+        outputs.store(sum as bf16);
+    }
+
+    /// Adds queries with the scaled weights of two key tiles, whose matrices it transposes.
+    #[allow(clippy::too_many_arguments)]
+    #[kernel(
+        crate = "ryft_kernels",
+        extension = GpuOperation,
+        inline(token_tile),
+        grid(group = weights.shape()[0], tile = visit_slots.shape()[0], part = queries.shape()[2]),
+        requires = weights.shape()[2] == 2 * QUERIES * KEYS
+            && scales.shape()[0] == weights.shape()[0] && scales.shape()[1] == weights.shape()[1]
+            && scales.shape()[2] == 2 * QUERIES
+            && queries.shape()[0] == weights.shape()[0] && queries.shape()[3] == QUERIES * PART
+            && visit_slots.shape()[1] == VISITS && visit_query_tiles.shape()[0] == visit_slots.shape()[0]
+            && visit_query_tiles.shape()[1] == VISITS && visit_counts.shape()[0] == visit_slots.shape()[0],
+    )]
+    fn transposed_weighted_sums<
+        const QUERIES: usize,
+        const KEYS: usize,
+        const PART: usize,
+        const VISITS: usize,
+        const STAGES: usize,
+    >(
+        #[input(data_type = BF16, rank = 3)] weights: &Array,
+        #[input(data_type = F32, rank = 3)] scales: &Array,
+        #[input(data_type = BF16, rank = 4)] queries: &Array,
+        #[input(data_type = U32, rank = 2, block = [1, VISITS], index = [tile, 0])] visit_slots: &Array,
+        #[input(data_type = U32, rank = 2, block = [1, VISITS], index = [tile, 0])] visit_query_tiles: &Array,
+        #[input(data_type = U32, rank = 1, block = [1], index = [tile])] visit_counts: &Array,
+        #[output(
+            data_type = BF16,
+            shape = [visit_slots.shape()[0] * 2 * KEYS, weights.shape()[0] * queries.shape()[2] * PART],
+            block = [2 * KEYS, PART],
+            index = [tile, group * queries.shape()[2] + part],
+        )]
+        outputs: &mut Array,
+    ) {
+        let weights_by_slot = weights.tiles([1, 1, 2 * QUERIES * KEYS]).pad(0.0);
+        let scales_by_slot = scales.tiles([1, 1, 2 * QUERIES]).pad(0.0);
+        let queries_by_tile = queries.tiles([1, 1, 1, QUERIES * PART]).pad(0.0);
+        let slots = visit_slots.tiles([1, 1]).pad(0);
+        let query_tiles = visit_query_tiles.tiles([1, 1]).pad(0);
+
+        let count = visit_counts.load().reshape([]);
+        let group_index = group as u32;
+        let part_index = part as u32;
+
+        let mut sum = zeros::<f32>([2 * KEYS, PART]);
+        let mut visit = 0u32;
+        #[bound(VISITS)]
+        #[pipeline(stages = STAGES)]
+        while visit < count {
+            let slot = slots.load([0u32, visit]).reshape([]);
+            let query_tile = query_tiles.load([0u32, visit]).reshape([]);
+
+            let weight = weights_by_slot
+                .load([group_index, slot, 0u32])
+                .reshape([2, QUERIES, KEYS])
+                .transpose([0, 2, 1])
+                .reshape([2 * KEYS, QUERIES]);
+
+            let scale = scales_by_slot
+                .load([group_index, slot, 0u32])
+                .reshape([2, 1, QUERIES])
+                .broadcast([2, KEYS, QUERIES], [0, 1, 2])
+                .reshape([2 * KEYS, QUERIES]);
+            let query = token_tile::<QUERIES, PART>(queries_by_tile.load([group_index, query_tile, part_index, 0u32]));
+            sum += (((weight as f32) * scale) as bf16).dot::<f32>(query);
+            visit += 1u32;
+        }
+
+        outputs.store(sum as bf16);
+    }
+
+    /// Returns the five kernels that compute attention over a prompt tree and its gradients in Atlas, with its head
+    /// sizes and group sizes but few tokens, heads and segments. Atlas uses tiles of 128 queries and 64 keys, three
+    /// pipeline stages for the first two kernels (`STAGES`) and four for `weighted_sums` (`SUM_STAGES`).
+    pub(super) fn attention_definitions<
+        const QUERIES: usize,
+        const KEYS: usize,
+        const STAGES: usize,
+        const SUM_STAGES: usize,
+    >() -> [(&'static str, KernelDefinition<GpuOperation>); 5] {
+        let bf16 = |shape: &[usize]| ArrayType::new(DataType::BF16, Shape::from(shape.to_vec()));
+        let f32 = |shape: &[usize]| ArrayType::new(DataType::F32, Shape::from(shape.to_vec()));
+        let u32 = |shape: &[usize]| ArrayType::new(DataType::U32, Shape::from(shape.to_vec()));
+
+        // The first kernel has heads of 256 channels in groups of two. The others have heads of 512 channels, which the
+        // last two split into two parts, in one group of eight.
+        let (shared, tiles) = (bf16(&[256, 2 * 256]), 256 / QUERIES);
+        let (queries, keys) = (bf16(&[1, 8 * 8, QUERIES * 512]), bf16(&[1, 16, KEYS * 512]));
+        let (segments, visits, previous) = (u32(&[10]), u32(&[10, 32]), bf16(&[2]));
+        let (weights, scales) = (bf16(&[8, 10 * 32, QUERIES * KEYS]), f32(&[8, 10 * 32, QUERIES]));
+
+        let tree_attention = tree_attention::definition::<QUERIES, KEYS, 256, 2, STAGES>(
+            &bf16(&[256, 4 * 256]),
+            &shared,
+            &shared,
+            &u32(&[1, 256]),
+            &u32(&[256]),
+            &u32(&[tiles, 128]),
+            &u32(&[tiles]),
+        );
+        let attention_weights = attention_weights::definition::<QUERIES, KEYS, 512, 8, 32, STAGES>(
+            &queries,
+            &keys,
+            &u32(&[16, KEYS]),
+            &u32(&[10, QUERIES]),
+            &segments,
+            &visits,
+            &segments,
+            &previous,
+            &weights,
+            &scales,
+        );
+        let score_cotangents = score_cotangents::definition::<QUERIES, KEYS, 512, 8, 32, 2>(
+            &queries,
+            &keys,
+            &f32(&[8, 10, QUERIES]),
+            &segments,
+            &visits,
+            &segments,
+            &previous,
+            &weights,
+        );
+        let weighted_sums = weighted_sums::definition::<QUERIES, KEYS, 256, 8, 512, SUM_STAGES>(
+            &weights,
+            &scales,
+            &bf16(&[1, 16, 2, KEYS * 256]),
+            &u32(&[8, 512]),
+            &u32(&[8, 512]),
+            &u32(&[8]),
+        );
+        let transposed_weighted_sums = transposed_weighted_sums::definition::<QUERIES, KEYS, 256, 4096, 2>(
+            &bf16(&[1, 4 * 10 * 32, 2 * QUERIES * KEYS]),
+            &f32(&[1, 4 * 10 * 32, 2 * QUERIES]),
+            &bf16(&[1, 8 * 8, 2, QUERIES * 256]),
+            &u32(&[8, 4096]),
+            &u32(&[8, 4096]),
+            &u32(&[8]),
+        );
+
+        [
+            ("tree_attention", tree_attention.unwrap()),
+            ("attention_weights", attention_weights.unwrap()),
+            ("score_cotangents", score_cotangents.unwrap()),
+            ("weighted_sums", weighted_sums.unwrap()),
+            ("transposed_weighted_sums", transposed_weighted_sums.unwrap()),
+        ]
+    }
+
+    /// Returns the options of Atlas with the matrix products that `target` supports.
+    fn attention_options(target: &Target) -> Options {
+        let options = Options::default().with_exponential(Exponential::Approximate);
+        match target.compute_capability() {
+            (9, _) => options.with_mma(Mma::Wgmma).with_tma(true),
+            (10, _) => options.with_mma(Mma::Tmem).with_launch(Launch::new(192).unwrap()),
+            _ => options.with_mma(Mma::Warp),
+        }
+    }
+
     /// Runs `body` in two parallel programs, each `steps` times. Its first parameter is the input tile of the program
     /// and the second one is the matching tile of another array with the given access.
     pub(super) fn tile_definition(
@@ -5740,14 +6315,12 @@ mod tests {
             location: mlir_context.unknown_location(),
             thread,
             threads,
-            specialized: false,
             register_path: None,
             warp_layout: None,
             split_registers: false,
             native_grid: None,
             grid_order: None,
             drain_threads: None,
-            explicit_copy_warp: false,
             native_f32_atomic_add: false,
             native_tmem_load_reduce: false,
             early_tmem_release: false,
@@ -5774,6 +6347,7 @@ mod tests {
             mma_stages: 1,
             pair_rank: None,
             warp: None,
+            active_threads: 0..u32::MAX,
             cluster_rank: None,
             pair_base: None,
             pair_scratch: None,
@@ -5796,6 +6370,13 @@ mod tests {
             #[cfg(feature = "xla")]
             peers: None,
         }
+    }
+
+    /// Returns an empty record for a block with the given `roles` and no tracked storage.
+    pub(super) fn synchronization(roles: ProductRoles) -> CtaSynchronization {
+        CtaSynchronization::new(NonZeroU32::new(roles.threads()).unwrap(), HashMap::new())
+            .unwrap()
+            .with_roles(roles)
     }
 
     /// One operation of a thread that synchronizes with other threads or starts asynchronous work. A barrier consists
@@ -7799,6 +8380,8 @@ mod tests {
             |block, _, _, _| {
                 let physical = block.argument(3)?.as_ref();
                 let mut lowering = lowering(&context, physical, block.argument(9)?.as_ref());
+                let roles = ProductRoles::shared(AccumulatorStorage::TensorMemory, layout.threads_per_block() as u32);
+                lowering.synchronization = vec![synchronization(roles.with_layout(&layout))];
                 lowering.warp_layout = Some(layout);
                 lowering.with_participants(block, Participants::Compute, |lowering, body| {
                     assert_ne!(lowering.thread, physical);
@@ -8635,6 +9218,52 @@ mod tests {
             .unwrap()
             .into_module();
         assert_eq!(control_snapshot(&module).iter().filter(|name| *name == "gpu.barrier").count(), 68);
+    }
+
+    #[test]
+    fn test_lowering_join_threads_requires_all_threads() {
+        // The replay records a barrier for the whole block, so only the emission can notice that some threads skip it.
+        let context = Context::new();
+        for (participants, threads) in
+            [(Participants::FirstWarp, 32), (Participants::FirstWarp, 64), (Participants::FirstThread, 32)]
+        {
+            let mut result = None;
+            let module = build(
+                &context,
+                &Target::new(12, 0).unwrap(),
+                Launch::new(threads).unwrap(),
+                "join",
+                &[],
+                &SharedMemory::default(),
+                &[],
+                [1, 1, 1],
+                |block, _, _, _| {
+                    let mut lowering = lowering(&context, block.argument(3)?.as_ref(), block.argument(9)?.as_ref());
+                    lowering.active_threads = 0..threads;
+                    let roles = ProductRoles::shared(AccumulatorStorage::Registers, threads);
+                    lowering.synchronization = vec![synchronization(roles)];
+                    lowering.with_participants(block, participants, |lowering, body| {
+                        result = Some(lowering.join_threads(body));
+                        Ok(())
+                    })?;
+                    assert_eq!(lowering.active_threads, 0..threads);
+                    lowering.join_threads(block)
+                },
+            );
+            assert!(module.is_ok());
+            let result = result.unwrap();
+            if participants == Participants::FirstWarp && threads == 32 {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(Error::Synchronization(SynchronizationError::Barrier {
+                        reason: "requires every thread of the block to reach it",
+                        ..
+                    })),
+                ));
+            }
+        }
     }
 
     #[test]
@@ -10632,5 +11261,258 @@ mod tests {
             &[ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic }],
             &[1, 4],
         ));
+    }
+
+    #[test]
+    fn test_module_attention() {
+        let wgmma = |threads| format!("{threads} computation threads, copy warp at thread {threads}");
+        let tcgen05 = |arrivals| {
+            format!(
+                "rows and accumulator readout by threads 0..128, products by thread 128, bulk tile copies by \
+                 thread 160, arrivals for initial, inputs, projections, rows, releases and scales in slot order [[{arrivals}]]",
+            )
+        };
+        let mma = |warps| {
+            format!(
+                "products, array operations and stores by warps 0..{warps}, tile copies by one thread of warp {warps}",
+            )
+        };
+
+        // Each row has the pipeline stages of the five kernels and the peak shared memory and thread roles of each one.
+        // Tiles of 128 queries do not fit on 9.0, and neither do three stages of the first two kernels. Tiles with 32
+        // keys only leave room for two stages of these kernels on 12.0 and 12.1, and for less than two stages of
+        // `score_cotangents` with 32 queries.
+        let stages = [3, 3, 2, 4, 2];
+        let fragments = [
+            (
+                attention_definitions::<32, 32, 2, 4>(),
+                [2, 2, 2, 4, 2],
+                [Ok((84_176, mma(4))), Ok((98_920, mma(2))), Err(102_760), Ok((74_408, mma(4))), Ok((41_576, mma(4)))],
+            ),
+            (
+                attention_definitions::<32, 16, 3, 4>(),
+                stages,
+                [(68_832, 4), (82_632, 2), (67_944, 4), (37_544, 4), (37_480, 4)].map(|(bytes, n)| Ok((bytes, mma(n)))),
+            ),
+            (
+                attention_definitions::<16, 32, 2, 4>(),
+                [2, 2, 2, 4, 2],
+                [(75_920, 4), (82_408, 1), (84_200, 4), (70_056, 4), (20_840, 4)].map(|(bytes, n)| Ok((bytes, mma(n)))),
+            ),
+            (
+                attention_definitions::<16, 16, 3, 4>(),
+                stages,
+                [(60_576, 4), (66_056, 1), (50_408, 2), (35_240, 4), (18_792, 4)].map(|(bytes, n)| Ok((bytes, mma(n)))),
+            ),
+        ];
+        let warpgroups = [(
+            attention_definitions::<64, 64, 2, 4>(),
+            [2, 2, 2, 4, 2],
+            [(174_336, 128), (197_696, 128), (213_568, 128), (173_184, 128), (115_776, 256)]
+                .map(|(bytes, threads)| Ok((bytes, wgmma(threads)))),
+        )];
+        let tensor_memory = [(
+            attention_definitions::<128, 64, 3, 4>(),
+            stages,
+            [
+                (199_012, "4, 1, 1, 1, 1, 1, 4, 4, 1, 1, 1"),
+                (199_056, "4, 1, 1, 1, 1, 1, 4, 4, 1, 1, 1"),
+                (164_976, "4, 1, 1, 1, 1, 4, 4, 1, 1"),
+                (198_832, "4, 1, 1, 1, 1, 1, 1, 4, 4, 1, 1, 1, 1"),
+                (198_768, "4, 1, 1, 1, 1, 4, 4, 1, 1"),
+            ]
+            .map(|(bytes, arrivals)| Ok((bytes, tcgen05(arrivals)))),
+        )];
+
+        for (capability, limit, instruction, accumulator, cases) in [
+            ((9, 0), 232_448, "wgmma", "WGMMA in registers", &warpgroups[..]),
+            ((10, 0), 232_448, "tcgen05", "tcgen05 in tensor memory", &tensor_memory),
+            ((12, 0), 101_376, "mma.sync", "mma.sync in registers", &fragments),
+            ((12, 1), 101_376, "mma.sync", "mma.sync in registers", &fragments),
+        ] {
+            // Declare more shared memory than any device has, so that only the limit of the hardware applies.
+            let target = Target::new(capability.0, capability.1).unwrap();
+            let target = target.with_maximum_shared_memory_bytes(1024 * 1024).unwrap();
+            assert_eq!(target.shared_memory_capacity(), limit);
+
+            let options = attention_options(&target);
+            let schedule = KernelSchedule::new();
+            for (definitions, stages, expected) in cases {
+                for (((name, definition), stages), expected) in definitions.iter().zip(stages).zip(expected) {
+                    let kernel = definition.verify().unwrap();
+                    let report = Compiler.report(&kernel, &target, &options, &schedule);
+                    let settings = report.settings();
+                    let mlir_context = Context::new();
+                    let module = Compiler.module(&mlir_context, &kernel, &target, &options, &schedule);
+                    match expected {
+                        Ok((bytes, roles)) => {
+                            assert!(*bytes <= limit);
+                            assert_serializes(&module.unwrap());
+
+                            let applied = |name: &str| match settings.get(name) {
+                                Some(KernelSetting::Applied(value)) => Some(value.clone()),
+                                _ => None,
+                            };
+                            assert_eq!(applied("product_pipeline").as_deref(), Some(instruction), "{name}");
+                            assert_eq!(applied("shared_bytes"), Some(bytes.to_string()), "{name}");
+                            assert_eq!(applied("thread_roles").as_ref(), Some(roles), "{name}");
+                            assert_eq!(settings.get("schedule_fallback"), None, "{name}");
+
+                            // `tree_attention` has a projection and an update. The others have one product each.
+                            let values = |prefix: &str| {
+                                let settings = settings.keys().filter(|name| name.starts_with(prefix));
+                                settings.map(|name| applied(name).unwrap()).collect::<Vec<_>>()
+                            };
+                            let products = if *name == "tree_attention" { 2 } else { 1 };
+                            assert_eq!(values("accumulator["), vec![accumulator; products], "{name}");
+                            assert_eq!(values("pipeline_stages["), [stages.to_string()], "{name}");
+                        }
+                        Err(bytes) => {
+                            let reason =
+                                format!("Mosaic GPU requires {bytes} shared memory bytes, exceeding the limit {limit}");
+                            assert_eq!(module.err().unwrap().to_string(), reason);
+                            assert_eq!(settings.get("product_pipeline"), None, "{name}");
+                            let requested = format!("{limit} bytes");
+                            let blocker = KernelSetting::Rejected { requested, reason };
+                            assert_eq!(settings.get("blocker[shared_memory]"), Some(&blocker), "{name}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // TODO(eaplatanios): Run this test on devices with compute capabilities 9.0 and 12.0. It has only passed on 10.0
+    //  and 12.1 so far. On 10.0 the host interpreter needs an optimized test profile to finish within minutes.
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a GPU with compute capability 9.0, 10.0, 12.0 or 12.1 and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_module_attention_gpu() {
+        let session = gpu_session();
+        let target = gpu_target(&session).with_maximum_shared_memory_bytes(1024 * 1024).unwrap();
+
+        // The device only accepts kernels whose limit it has, so declare exactly that one.
+        let capacity = target.shared_memory_capacity();
+        let target = target.with_maximum_shared_memory_bytes(capacity).unwrap();
+        let options = attention_options(&target);
+
+        // Most keys belong to branches of 48 tokens after a common prefix. Queries only attend to the last 100 keys.
+        let end = |key: usize, tokens: usize| if key < 48 { tokens } else { (key / 48 + 1) * 48 }.min(tokens) as u32;
+        let first = |query: usize| query.saturating_sub(100) as u32;
+
+        let cases = match target.compute_capability() {
+            (9, _) => vec![(64, 64, attention_definitions::<64, 64, 2, 4>())],
+            (10, _) => vec![(128, 64, attention_definitions::<128, 64, 3, 4>())],
+            _ => vec![
+                (32, 32, attention_definitions::<32, 32, 2, 4>()),
+                (32, 16, attention_definitions::<32, 16, 3, 4>()),
+                (16, 32, attention_definitions::<16, 32, 2, 4>()),
+                (16, 16, attention_definitions::<16, 16, 3, 4>()),
+            ],
+        };
+        for (queries, keys, definitions) in cases {
+            // These are the integer inputs of each kernel. The segments and the sums have different numbers of visits,
+            // including none.
+            let visible = |tile: usize| ((tile + 1) * queries).div_ceil(keys);
+            let table = |rows: usize, columns: usize, element: &dyn Fn(usize, usize) -> usize| {
+                let elements = (0..rows * columns).map(|index| element(index / columns, index % columns) as u32);
+                elements.collect::<Vec<_>>()
+            };
+            let segment_tables = [
+                table(10, 1, &|segment, _| segment % 8),
+                table(10, 32, &|segment, visit| visit % visible(segment % 8)),
+                vec![0, 1, 2, 3, 5, 1, 4, 2, 6, 3],
+            ];
+            let counts = vec![0, 1, 2, 3, 5, 1, 9, 4];
+            let tables = [
+                vec![
+                    (0..256).map(|key| end(key, 256)).collect(),
+                    (0..256).map(first).collect(),
+                    table(256 / queries, 128, &|tile, visit| visit % visible(tile)),
+                    table(256 / queries, 1, &|tile, _| visible(tile)),
+                ],
+                [
+                    (0..16 * keys).map(|key| end(key, 16 * keys)).collect(),
+                    (0..10 * queries).map(|index| first(index % (8 * queries))).collect(),
+                ]
+                .into_iter()
+                .chain(segment_tables.clone())
+                .collect(),
+                segment_tables.to_vec(),
+                vec![
+                    table(8, 512, &|tile, visit| (tile * 37 + visit * 7) % 320),
+                    table(8, 512, &|tile, visit| (tile + visit * 3) % 16),
+                    counts.clone(),
+                ],
+                vec![
+                    table(8, 4096, &|tile, visit| (tile * 37 + visit * 7) % 1280),
+                    table(8, 4096, &|tile, visit| (tile + visit * 3) % 64),
+                    counts,
+                ],
+            ];
+
+            for ((name, definition), tables) in definitions.iter().zip(tables) {
+                // Tiles of 32 queries and 32 keys need too much shared memory on 12.0 and 12.1.
+                if *name == "score_cotangents" && [queries, keys] == [32, 32] {
+                    continue;
+                }
+
+                // The other inputs are pseudorandom numbers between -1 and 1, so most queries have a few large weights.
+                let mut state = 1u32;
+                let mut tables = tables.into_iter();
+                let inputs = definition.operation().input_types().into_iter().map(|r#type| {
+                    let ArrayIrType::Array(r#type) = r#type else { panic!("expected an array") };
+                    if r#type.data_type() == DataType::U32 {
+                        return Array::from_elements(r#type, &tables.next().unwrap()).unwrap();
+                    }
+
+                    let shape = r#type.static_dimensions().unwrap();
+                    let elements = (0..shape.iter().product()).map(|_| {
+                        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                        (state >> 16) as f32 / 32768.0 - 1.0
+                    });
+                    let array = Array::vector(elements.collect::<Vec<_>>()).unwrap();
+                    array.reshape(shape).unwrap().convert_element_type(r#type.data_type()).unwrap()
+                });
+                let inputs = inputs.collect::<Vec<_>>();
+                assert!(tables.next().is_none());
+
+                let kernel = definition.verify().unwrap();
+                let report = Compiler.report(&kernel, &target, &options, &KernelSchedule::new());
+                report.require_applied("product_pipeline").unwrap();
+
+                let expected = definition.interpret(inputs.clone(), 1024).unwrap();
+                let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+                    Compiler,
+                    target.clone(),
+                    options.clone(),
+                    KernelSchedule::new(),
+                    MosaicGpuCustomCallAdapter,
+                    1024,
+                );
+                let outputs = run_gpu_kernel_outputs(&session, definition, binding.unwrap(), &inputs);
+                assert_eq!(outputs.len(), expected.len());
+                for (output, expected) in outputs.iter().zip(expected) {
+                    let r#type = expected.r#type().into_owned();
+                    let data_type = r#type.data_type();
+                    let output = Array::from_logical_bytes(r#type, output).unwrap();
+                    let [output, expected] = [output, expected]
+                        .map(|array| array.convert_element_type(DataType::F32).unwrap().elements::<f32>().unwrap());
+
+                    // A rounded `BF16` weight can move to its neighbor, and so can the results that depend on it.
+                    let (relative, absolute) = match data_type {
+                        DataType::BF16 => (1.0 / 128.0, 1e-3),
+                        _ => (1e-4, 0.0),
+                    };
+                    let largest = expected.iter().fold(0.0f32, |largest, element| largest.max(element.abs()));
+                    for (index, (output, expected)) in output.iter().zip(&expected).enumerate() {
+                        assert!(
+                            (output - expected).abs() <= relative * expected.abs() + absolute * largest,
+                            "element {index} of `{name}` for {queries} by {keys}: {output} differs from {expected}",
+                        );
+                    }
+                }
+            }
+        }
     }
 }

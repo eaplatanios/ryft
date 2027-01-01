@@ -1211,15 +1211,17 @@ pub(super) fn plan_loop<Extension: KernelExtension>(
 ///
 /// A product pipeline must supply every tile in the body from a single contiguous ring. Its producer can fill wholly
 /// invalid tiles and stores the index used by the row computations alongside the tiles. The `entry` bounds come from
-/// [`capture_starts`] and `swizzled` names the loads that must arrive as a [`MatrixCopy`].
+/// [`capture_starts`] and `swizzled` names the loads that must arrive as a [`MatrixCopy`] for the tensor cores. With
+/// `strided`, other matrices can also use a tensor map, which keeps the order of their elements.
 pub(super) fn plan_product_loop<Extension: KernelExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
     id: InstructionId,
     requested: usize,
     entry: &[Option<Start>],
     swizzled: &[ValueId],
+    strided: bool,
 ) -> Option<Pipeline> {
-    let schedule = CopySchedule::Product { swizzled, reducing: false };
+    let schedule = CopySchedule::Product { swizzled, strided, reducing: false };
     plan_copies(kernel, id, kernel.loop_bounds(id)?, requested, entry, schedule)
 }
 
@@ -1235,7 +1237,7 @@ pub(super) fn plan_reducing_loop<Extension: KernelExtension>(
     swizzled: &[ValueId],
 ) -> Option<Pipeline> {
     let entry = capture_starts(kernel.definition().body().entry_region_ref(), None);
-    let schedule = CopySchedule::Product { swizzled, reducing: true };
+    let schedule = CopySchedule::Product { swizzled, strided: false, reducing: true };
     let pipeline = plan_copies(kernel, id, kernel.loop_bounds(id)?, requested, &entry, schedule)?;
     if pipeline.stores.len() != 1 || !pipeline.tables.is_empty() || !pipeline.loads.iter().all(PipelineLoad::is_direct)
     {
@@ -1260,9 +1262,9 @@ fn plan_copies<Extension: KernelExtension>(
 ) -> Option<Pipeline> {
     let program = kernel.definition().body();
 
-    let (product, reducing, bulk_launch, swizzled) = match &schedule {
-        CopySchedule::Product { swizzled, reducing } => (true, *reducing, None, *swizzled),
-        CopySchedule::Ordinary { bulk_launch, .. } => (false, false, *bulk_launch, &[][..]),
+    let (product, strided, reducing, bulk_launch, swizzled) = match &schedule {
+        CopySchedule::Product { swizzled, strided, reducing } => (true, *strided, *reducing, None, *swizzled),
+        CopySchedule::Ordinary { bulk_launch, .. } => (false, false, false, *bulk_launch, &[][..]),
     };
     let paired_blocks = bulk_launch.is_some_and(|launch| launch.blocks_per_cluster() > 1);
 
@@ -1659,6 +1661,10 @@ fn plan_copies<Extension: KernelExtension>(
             }
 
             matrix
+        } else if strided && !contiguous && !updated {
+            let matrix = MatrixCopy::rows(kernel, position, block, &coordinates[last]);
+            matrices_first |= matrix.is_some() && !bulk_bytes?.is_multiple_of(MATRIX_ALIGNMENT);
+            matrix
         } else {
             None
         };
@@ -1883,6 +1889,8 @@ impl<'c, 't> Lowering<'c, 't> {
     ///   - `index`: Source counter value of the iteration whose tiles are copied.
     ///   - `slot`: Shared memory byte address of the slot.
     ///   - `ready`: Transaction barrier of the slot.
+    ///   - `mode`: Instruction for the swizzled matrices, which depends on the products that read them.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn issue_product_copies(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1891,6 +1899,7 @@ impl<'c, 't> Lowering<'c, 't> {
         index: KernelValue<'c, 't>,
         slot: KernelValue<'c, 't>,
         ready: KernelValue<'c, 't>,
+        mode: TmaLoad,
     ) -> Result<(), Error> {
         let carry = |position: usize| carries[position].as_ref().unwrap();
         let rows = self.pipeline_rows(block, pipeline, carry, index)?;
@@ -1908,7 +1917,7 @@ impl<'c, 't> Lowering<'c, 't> {
             offset += load.bytes();
         }
 
-        self.issue_bulk_copies(block, pipeline, carry, index, &rows, &addresses, ready)
+        self.issue_bulk_copies(block, pipeline, carry, index, &rows, &addresses, ready, mode)
     }
 
     /// Issues one transaction with the bulk and matrix copies of one iteration, for ordinary loops and product
@@ -1916,7 +1925,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     /// Invalid tiles are filled before the arrival, and the barrier is charged only for the transfers that will issue.
     /// The `rows` hold the table entries from [`Self::pipeline_rows`] and `addresses` holds one shared memory byte
-    /// address per load.
+    /// address per load. Swizzled matrices use the instruction that `matrix_mode` selects.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn issue_bulk_copies<'o>(
         &'o self,
@@ -1927,6 +1936,7 @@ impl<'c, 't> Lowering<'c, 't> {
         rows: &[KernelValue<'c, 't>],
         addresses: &[KernelValue<'c, 't>],
         ready: KernelValue<'c, 't>,
+        matrix_mode: TmaLoad,
     ) -> Result<(), Error> {
         let mut transfers = Vec::with_capacity(pipeline.loads.len());
         let mut bytes = self.integer(block, 32, pipeline.total_bytes() as u64)?;
@@ -1979,8 +1989,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         if load.channel_stride != 0 {
                             self.shift_channels(body, &mut starts, load.channel_stride)?;
                         }
-                        let mode = TmaLoad::Matrix(CtaGroupKind::Cta1);
-                        self.copy_matrix(body, matrix, &starts, destination, ready, mode)
+                        self.copy_matrix(body, matrix, &starts, destination, ready, matrix_mode)
                     }
                     None => {
                         let source = self.window(body, source, &starts, &dimensions)?;
@@ -2278,9 +2287,10 @@ enum CopySchedule<'a> {
     /// only a bulk copy can transfer. When two blocks share a program, every prefetched tile needs a bulk copy.
     Ordinary { decisions: &'a mut HashMap<InstructionId, LoopLoad>, bulk_launch: Option<Launch>, runtime_start: bool },
 
-    /// Reject the loop unless every tile runs ahead. Only the loads in `swizzled` arrive as swizzled matrices. A
+    /// Reject the loop unless every tile runs ahead. Only the loads in `swizzled` arrive as swizzled matrices. With
+    /// `strided`, a tensor map can copy the rows of any other matrix that is not contiguous in its parameter. A
     /// `reducing` loop uses direct windows and a separate destination for the reduction.
-    Product { swizzled: &'a [ValueId], reducing: bool },
+    Product { swizzled: &'a [ValueId], strided: bool, reducing: bool },
 }
 
 /// A tile that the body of a product loop writes in every iteration, either as a complete store or as a reduction.
@@ -2305,6 +2315,11 @@ impl PipelineStore {
     /// Returns the stored array.
     pub(super) fn value(&self) -> AtomId {
         self.value
+    }
+
+    /// Returns the position of the destination reference in the loop state.
+    pub(super) fn source(&self) -> usize {
+        self.source
     }
 }
 
@@ -3044,7 +3059,8 @@ mod tests {
             .unwrap();
         let matrix = ValueId::new(id.region(), load.outputs()[0]);
         let mut pipeline =
-            plan_product_loop(&kernel, loop_id(&definition), 2, &capture_starts(entry, None), &[matrix]).unwrap();
+            plan_product_loop(&kernel, loop_id(&definition), 2, &capture_starts(entry, None), &[matrix], false)
+                .unwrap();
 
         // The 512-byte load cannot precede a matrix that needs a 1024-byte aligned destination.
         let direct = pipeline.loads()[1].output();
@@ -3749,7 +3765,7 @@ mod tests {
             let kernel = definition.verify().unwrap();
             let entry = definition.body().entry_region_ref();
             let id = loop_id(&definition);
-            plan_product_loop(&kernel, id, 4, &capture_starts(entry, None), &[])
+            plan_product_loop(&kernel, id, 4, &capture_starts(entry, None), &[], false)
         };
 
         // The table must fit, and every input tile must be wholly valid and contiguous or wholly padded.
@@ -3794,7 +3810,7 @@ mod tests {
             .unwrap();
             let kernel = definition.verify().unwrap();
             let entry = definition.body().entry_region_ref();
-            plan_product_loop(&kernel, loop_id(&definition), 2, &capture_starts(entry, None), &[])
+            plan_product_loop(&kernel, loop_id(&definition), 2, &capture_starts(entry, None), &[], false)
         };
 
         // The conversion is observable even though no tile uses its result.
@@ -3832,7 +3848,7 @@ mod tests {
             .unwrap();
             let kernel = definition.verify().unwrap();
             let entry = definition.body().entry_region_ref();
-            plan_product_loop(&kernel, loop_id(&definition), 2, &capture_starts(entry, None), &[])
+            plan_product_loop(&kernel, loop_id(&definition), 2, &capture_starts(entry, None), &[], false)
         };
 
         // Narrow rows must cover a complete contiguous tile. Invalid indices fill each tile with its encoding of one.
@@ -3872,7 +3888,7 @@ mod tests {
             .unwrap();
             let kernel = definition.verify().unwrap();
             let entry = definition.body().entry_region_ref();
-            plan_product_loop(&kernel, loop_id(&definition), 2, &capture_starts(entry, None), &[])
+            plan_product_loop(&kernel, loop_id(&definition), 2, &capture_starts(entry, None), &[], false)
         };
 
         // The second row must still be aligned. Iterations must write disjoint tiles, and prefetching a read
@@ -3974,7 +3990,7 @@ mod tests {
             let id = loop_id(&definition);
             let entry = definition.body().entry_region_ref();
             let starts = capture_starts(entry, None);
-            let pipeline = plan_product_loop(&kernel, id, 3, &starts, &[]).unwrap();
+            let pipeline = plan_product_loop(&kernel, id, 3, &starts, &[], false).unwrap();
             let row = pipeline.loads()[0].starts[0];
             let position = pipeline.limit().unwrap();
             assert_eq!(row.index, Index::Reverse(position));
