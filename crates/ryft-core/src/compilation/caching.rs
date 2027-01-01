@@ -7,7 +7,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use flate2::Compression;
@@ -23,6 +23,7 @@ use crate::compilation::exchange::{
     CompilationArtifactExchangeRequirementError,
 };
 use crate::compilation::functions::accumulate_duration;
+use crate::filesystems::FileSystemPath;
 use crate::programs::ProgramError;
 
 /// Represents errors reported by [`CompilationStep`] outcomes. Each variant classifies a failure during cache access,
@@ -171,8 +172,9 @@ pub enum CompilationStep {
         outcome: CompilationStepOutcome,
     },
 
-    /// Prepared or wrote a program to persistent storage. Preparation includes serialization. Exchange followers never
-    /// write to persistent storage, so they emit no such events.
+    /// Prepared or wrote a program to persistent storage. Preparation includes serialization. A failed upload to the
+    /// remote directory of the [`DiskCache`] adds another event. Exchange followers never write to persistent storage,
+    /// so they emit no such events.
     PersistentStore {
         /// Completion result of preparing or writing the artifact.
         outcome: CompilationStepOutcome,
@@ -639,7 +641,7 @@ const DEFAULT_EVENT_CAPACITY: usize = 0;
 /// ```
 ///
 /// Caches never read the environment on their own. Use [`CompilationCache::with_disk_cache_from_env`] to opt into
-/// the disk cache that the [`DiskCache::ENV_VAR`] and [`DiskCache::MAX_BYTES_ENV_VAR`] environment variables configure.
+/// the disk cache that the environment variables of [`DiskCache::from_env`] configure.
 pub struct CompilationCache<'o, C: CompilationCacheDomain> {
     /// In-memory LRU cache keyed by the structural [`CompilationCacheDomain::CacheKey`] of the domain.
     programs: Mutex<LruCache<C::CacheKey, Arc<C::CompiledProgram>>>,
@@ -1333,7 +1335,8 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
     /// persistent tier is written only by the exchange leader (or by every process when no exchange is active), and
     /// only when the compilation meets the write thresholds of the [`DiskCache`]. A successful write is followed by the
     /// eviction of the least recently used entries when the [`DiskCache`] has a size cap. The exchange leader publishes
-    /// the serialized program, or a terminal failure whenever it cannot, so that followers stop waiting.
+    /// the serialized program, or a terminal failure whenever it cannot, so that followers stop waiting. The upload to
+    /// the remote directory of the [`DiskCache`] comes last.
     fn compile_and_publish(
         &self,
         domain: &C,
@@ -1386,6 +1389,7 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
             return Ok(producer.finish(Arc::new(program)));
         }
 
+        let mut upload = None;
         let serialization_start = Instant::now();
         match domain.serialize_program(&program) {
             Ok(Some(bytes)) => {
@@ -1399,7 +1403,10 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
                         domain: PhantomData,
                     }) {
                         match disk_cache.put(digest, &entry) {
-                            Ok(()) => CompilationStepOutcome::Succeeded,
+                            Ok(entry) => {
+                                upload = Some((*disk_cache, *digest, entry));
+                                CompilationStepOutcome::Succeeded
+                            }
                             Err(error) => {
                                 self.statistics.persistent_errors.fetch_add(1, Ordering::Relaxed);
                                 CompilationStepOutcome::Failed(CompilationStepError::WriteFailed {
@@ -1501,7 +1508,25 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
             }
         }
 
-        Ok(producer.finish(Arc::new(program)))
+        // Upload only once the followers and the other threads have the program, because a slow remote directory would
+        // otherwise delay them.
+        let program = producer.finish(Arc::new(program));
+        if let Some((disk_cache, digest, entry)) = upload {
+            let upload_start = Instant::now();
+            if let Err(error) = disk_cache.upload_entry(&disk_cache.entry_path(&digest), &entry) {
+                self.statistics.persistent_errors.fetch_add(1, Ordering::Relaxed);
+                self.record_event(CompilationEvent {
+                    step: CompilationStep::PersistentStore {
+                        outcome: CompilationStepOutcome::Failed(CompilationStepError::WriteFailed {
+                            message: error.to_string(),
+                        }),
+                    },
+                    duration: upload_start.elapsed(),
+                });
+            }
+        }
+
+        Ok(program)
     }
 
     /// Records an exchange step that could not supply an artifact and then applies the fallback policy.
@@ -1622,20 +1647,57 @@ const DEFAULT_MINIMUM_ENTRY_SIZE: usize = 0;
 /// [`Self::put_auxiliary`] functions to persist data outside the executable lifecycle (e.g., tuning results), stored as
 /// `<directory>/<sha256>.metadata` entries with the same envelope.
 ///
-/// Writes are atomic because they use the standard pattern of writing a temporary file and renaming it. Filesystem and
-/// validation failures are returned to the [`CompilationCache`], which records each failure and degrades it to a cache
-/// miss.
+/// Local writes are atomic because they use the standard pattern of writing a temporary file and renaming it.
+/// Filesystem and validation failures are returned to the [`CompilationCache`], which records each failure and degrades
+/// it to a cache miss.
 ///
 /// When constructed via [`DiskCache::with_max_bytes`] or with the [`DiskCache::MAX_BYTES_ENV_VAR`] environment variable
 /// set, the cache evicts the least recently used entries after each write to keep its footprint on disk under the
 /// configured cap. Every successful read refreshes the modification time of its entry, best effort, so that entries are
 /// evicted by their most recent read or write. Caches opened via [`DiskCache::open`] have no cap.
 ///
+/// # Sharing Entries Between Machines
+///
+/// [`DiskCache::with_remote_directory`] adds a second directory that many machines can share, such as
+/// `s3://bucket/compilations`. It holds the same files as the local directory. If an entry is missing or corrupted
+/// locally, a lookup downloads it from the remote directory and keeps a copy in the local one. Each write also uploads
+/// the entry, replacing any earlier one with the same name. On a shared file system, a lookup during an upload can find
+/// a part of the entry, which fails validation and counts as a failed lookup.
+///
+/// ```no_run
+/// # use ryft_core::{DiskCache, FileSystemPath};
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let remote = FileSystemPath::parse("s3://bucket/compilations")?;
+/// let cache = DiskCache::open("compilations")?.with_remote_directory(remote);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Failures of the remote directory never fail a compilation. The [`CompilationCache`] records them for programs, while
+/// [`DiskCache::get_auxiliary`] and [`DiskCache::put_auxiliary`] ignore them. After a lookup cannot reach the remote
+/// directory, the cache sends no more requests, because each one can take minutes to fail. Later lookups of programs
+/// that are not in the local directory report the same failure. Eviction only applies to the local directory. Use the
+/// lifecycle rules of the store to delete old entries from the remote one.
+///
+/// Everyone who can write to the remote directory can replace its entries. A backend that authenticates its entries
+/// needs the same secret on all machines, which [`DiskCache::with_key_file`] provides. The cache does not notice if
+/// a backend rejects a local entry (e.g., after a change of the secret), so it does not look for a remote one then.
+///
 /// Wire one into a [`CompilationCache`] via [`CompilationCache::with_disk_cache`] or
 /// [`CompilationCache::with_disk_cache_from_env`].
 pub struct DiskCache {
     /// Filesystem directory holding the cached entries.
     directory: PathBuf,
+
+    /// Optional directory with the same entries that several machines share.
+    remote_directory: Option<FileSystemPath>,
+
+    /// Message of the first lookup that could not reach the remote directory. Later lookups and writes then send no
+    /// requests.
+    remote_directory_failure: OnceLock<String>,
+
+    /// Optional file with the secret that authenticates entries.
+    key_file: Option<PathBuf>,
 
     /// Counter that produces candidate suffixes for temporary filenames. Exclusive file creation resolves collisions
     /// with independently opened caches and with stale files left by an earlier process that had the same process
@@ -1661,6 +1723,14 @@ impl DiskCache {
     /// Environment variable that [`Self::from_env`] reads for the optional cap on the size of the cache on disk,
     /// in bytes. It must hold an unsigned 64-bit integer when set, and eviction is disabled when it is absent.
     pub const MAX_BYTES_ENV_VAR: &str = "RYFT_COMPILATION_CACHE_MAX_BYTES";
+
+    /// Environment variable that [`Self::from_env`] reads for the optional
+    /// [remote directory](Self::with_remote_directory). It must hold a location that [`FileSystemPath::parse`] accepts,
+    /// such as `s3://bucket/compilations`, which needs the `s3` feature.
+    pub const REMOTE_DIRECTORY_ENV_VAR: &str = "RYFT_COMPILATION_CACHE_REMOTE_DIR";
+
+    /// Environment variable that [`Self::from_env`] reads for the path of the optional [key file](Self::with_key_file).
+    pub const KEY_FILE_ENV_VAR: &str = "RYFT_COMPILATION_CACHE_KEY_FILE";
 
     /// Opens a [`DiskCache`] rooted at `directory`, creating the directory and any missing parents if necessary.
     /// The resulting cache has no size cap. Use [`Self::with_max_bytes`] to bound its footprint on disk.
@@ -1690,16 +1760,28 @@ impl DiskCache {
     /// Opens the [`DiskCache`] configured by the [`RYFT_COMPILATION_CACHE_DIR`](Self::ENV_VAR) environment
     /// variable. Returns `Ok(Some(cache))` when the variable is set and `Ok(None)` when it is unset. When
     /// [`RYFT_COMPILATION_CACHE_MAX_BYTES`](Self::MAX_BYTES_ENV_VAR) is also set, the resulting cache is
-    /// capped as if it were opened via [`Self::with_max_bytes`].
+    /// capped as if it were opened via [`Self::with_max_bytes`]. The variables
+    /// [`RYFT_COMPILATION_CACHE_REMOTE_DIR`](Self::REMOTE_DIRECTORY_ENV_VAR) and
+    /// [`RYFT_COMPILATION_CACHE_KEY_FILE`](Self::KEY_FILE_ENV_VAR) have the effects
+    /// of [`Self::with_remote_directory`] and [`Self::with_key_file`].
     ///
-    /// # Error
+    /// # Errors
     ///
     /// Returns an [`std::io::ErrorKind::InvalidInput`] error when the size cap variable does not hold an unsigned
-    /// 64-bit integer, and the errors of [`Self::open`] when the directory cannot be opened.
+    /// 64-bit integer, when the variable for the remote directory is empty or does not hold a supported location, or
+    /// when that variable is set without the one for the local directory. Returns the errors of [`Self::open`] when the
+    /// directory cannot be opened.
     pub fn from_env() -> std::io::Result<Option<Self>> {
         let Some(directory) = std::env::var_os(Self::ENV_VAR) else {
+            if std::env::var_os(Self::REMOTE_DIRECTORY_ENV_VAR).is_some() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("`{}` requires `{}`", Self::REMOTE_DIRECTORY_ENV_VAR, Self::ENV_VAR),
+                ));
+            }
             return Ok(None);
         };
+
         let max_bytes = match std::env::var(Self::MAX_BYTES_ENV_VAR) {
             Ok(value) => Some(value.parse::<u64>().map_err(|error| {
                 std::io::Error::new(
@@ -1715,7 +1797,28 @@ impl DiskCache {
                 ));
             }
         };
-        Self::open_with_max_bytes(directory, max_bytes).map(Some)
+
+        let mut cache = Self::open_with_max_bytes(directory, max_bytes)?;
+        if let Some(location) = std::env::var_os(Self::REMOTE_DIRECTORY_ENV_VAR) {
+            let invalid = |message: String| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid `{}` value: {}", Self::REMOTE_DIRECTORY_ENV_VAR, message),
+                )
+            };
+
+            // An empty location would otherwise name the working directory of the process.
+            let location = location.to_str().filter(|location| !location.is_empty());
+            let location = location.ok_or_else(|| invalid("it must be non-empty Unicode text".to_string()))?;
+            let remote_directory = FileSystemPath::parse(location).map_err(|error| invalid(error.to_string()))?;
+            cache = cache.with_remote_directory(remote_directory);
+        }
+
+        if let Some(key_file) = std::env::var_os(Self::KEY_FILE_ENV_VAR) {
+            cache = cache.with_key_file(key_file);
+        }
+
+        Ok(Some(cache))
     }
 
     /// Configures the minimum compilation duration and serialized payload size required before a newly compiled
@@ -1727,10 +1830,42 @@ impl DiskCache {
         self
     }
 
-    /// Returns the directory backing this cache.
+    /// Shares the entries of this cache through `remote_directory`, usually in an object store. Refer to
+    /// [Sharing Entries Between Machines](Self#sharing-entries-between-machines) for how lookups and writes use it.
+    ///
+    /// This function sends no requests. On Amazon S3, the credentials must allow `s3:GetObject`, `s3:PutObject` and
+    /// `s3:ListBucket`. Without `s3:ListBucket`, S3 reports a missing entry as a failure, and the first one ends the
+    /// use of the remote directory. Without `s3:PutObject`, this cache can only download entries.
+    pub fn with_remote_directory(mut self, remote_directory: FileSystemPath) -> Self {
+        self.remote_directory = Some(remote_directory);
+        self.remote_directory_failure = OnceLock::new();
+        self
+    }
+
+    /// Sets the file with the secret that authenticates entries, in place of the default of the backend. Give all
+    /// machines that share entries the same secret. The backend defines the format of the file, reads it and decides
+    /// which entries to authenticate. This cache only stores its path.
+    pub fn with_key_file<P: Into<PathBuf>>(mut self, key_file: P) -> Self {
+        self.key_file = Some(key_file.into());
+        self
+    }
+
+    /// Returns the local directory backing this cache.
     #[inline]
     pub fn directory(&self) -> &Path {
         &self.directory
+    }
+
+    /// Returns the [remote directory](Self::with_remote_directory), if any.
+    #[inline]
+    pub fn remote_directory(&self) -> Option<&FileSystemPath> {
+        self.remote_directory.as_ref()
+    }
+
+    /// Returns the path of the [key file](Self::with_key_file), if any.
+    #[inline]
+    pub fn key_file(&self) -> Option<&Path> {
+        self.key_file.as_deref()
     }
 
     /// Returns the configured size cap, if any.
@@ -1739,7 +1874,7 @@ impl DiskCache {
         self.max_bytes
     }
 
-    /// Returns the total size, in bytes, of every executable and auxiliary entry in the cache directory, which is
+    /// Returns the total size, in bytes, of every executable and auxiliary entry in the local directory, which is
     /// zero for a missing or empty directory.
     ///
     /// # Errors
@@ -1764,17 +1899,28 @@ impl DiskCache {
     /// Reads a checksummed auxiliary payload that a backend associated with `key` in `namespace`. Auxiliary entries
     /// share the directory of this cache but use a different filename extension than executables. Reads are bounded to
     /// 64 MiB of uncompressed payload so that corrupted compressed inputs cannot grow memory without limit. Missing
-    /// entries return `Ok(None)`, while validation and I/O failures are returned explicitly.
+    /// entries return `Ok(None)`, while validation and I/O failures are returned explicitly. An entry that cannot be
+    /// downloaded from the [remote directory](Self::with_remote_directory) counts as missing there.
     pub fn get_auxiliary(&self, namespace: &str, key: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
         let digest = Self::auxiliary_digest(namespace, key);
-        Self::read_entry(&self.auxiliary_entry_path(&digest), &digest, Some(MAXIMUM_AUXILIARY_ENTRY_SIZE))
+        let path = self.auxiliary_entry_path(&digest);
+        let local = Self::read_entry(&path, &digest, Some(MAXIMUM_AUXILIARY_ENTRY_SIZE));
+        if matches!(local, Ok(Some(_))) {
+            return local;
+        }
+
+        match self.download_entry(&path, &digest, AUXILIARY_EXTENSION, Some(MAXIMUM_AUXILIARY_ENTRY_SIZE)) {
+            Ok(Some(data)) => Ok(Some(data)),
+            Ok(None) | Err(_) => local,
+        }
     }
 
     /// Atomically writes a checksummed auxiliary payload that a backend associates with `key` in `namespace`. Payloads
-    /// larger than 64 MiB are rejected. Readers observe either the prior complete entry or the new complete entry
+    /// larger than 64 MiB are rejected. Local readers observe either the prior complete entry or the new complete entry
     /// across crashes and concurrent processes. When a size cap is configured, the least recently used entries are then
-    /// evicted. The write succeeds once the new entry is published, so eviction failures are ignored and leave the
-    /// remaining entries for a later eviction.
+    /// evicted. The write succeeds once the new entry is in the local directory, so failed uploads to the
+    /// [remote directory](Self::with_remote_directory) and eviction failures are ignored. A failed eviction leaves the
+    /// remaining entries for a later one.
     pub fn put_auxiliary(&self, namespace: &str, key: &[u8], data: &[u8]) -> std::io::Result<()> {
         if data.len() > MAXIMUM_AUXILIARY_ENTRY_SIZE {
             return Err(std::io::Error::new(
@@ -1785,9 +1931,11 @@ impl DiskCache {
 
         let digest = Self::auxiliary_digest(namespace, key);
         let path = self.auxiliary_entry_path(&digest);
-        self.write_entry(&path, &digest, AUXILIARY_EXTENSION, data)?;
+        let entry = Self::encode_entry(&digest, data)?;
+        self.write_entry(&path, &digest, AUXILIARY_EXTENSION, &entry)?;
 
-        // Eviction is best effort because the published entry is already visible to readers.
+        // The upload and eviction are best effort because the published entry is already visible to local readers.
+        self.upload_entry(&path, &entry).ok();
         self.evict_to_capacity(&path).ok();
         Ok(())
     }
@@ -1798,6 +1946,9 @@ impl DiskCache {
         fs::create_dir_all(&directory)?;
         Ok(Self {
             directory,
+            remote_directory: None,
+            remote_directory_failure: OnceLock::new(),
+            key_file: None,
             write_counter: AtomicU64::new(0),
             max_bytes,
             minimum_compilation_duration: DEFAULT_MINIMUM_COMPILATION_DURATION,
@@ -1805,18 +1956,31 @@ impl DiskCache {
         })
     }
 
-    /// Reads and validates the cached serialized payload for `digest`. A missing entry is a cache miss, while
-    /// filesystem, decompression, envelope, and checksum failures are returned explicitly.
+    /// Reads and validates the cached serialized payload for `digest`, first from the local directory and then from the
+    /// remote one. An entry that is missing from both is a cache miss, while filesystem, decompression, envelope, and
+    /// checksum failures are returned explicitly. A valid remote entry takes the place of an invalid local one.
     fn get(&self, digest: &DiskCacheDigest) -> std::io::Result<Option<Vec<u8>>> {
-        Self::read_entry(&self.entry_path(digest), digest, None)
+        let path = self.entry_path(digest);
+        let local = Self::read_entry(&path, digest, None);
+        if matches!(local, Ok(Some(_))) {
+            return local;
+        }
+
+        match self.download_entry(&path, digest, EXECUTABLE_EXTENSION, None) {
+            Ok(None) => local,
+            downloaded => downloaded,
+        }
     }
 
-    /// Atomically writes `data` to the cache under `digest`, so that a partial write or process crash can never leave
-    /// a half-written entry visible to other readers. Returns any write, synchronization, rename, or cleanup failure
-    /// explicitly. The compilation cache records such failures before degrading to an in-memory result, and evicts
-    /// entries via [`Self::evict_to_capacity`] after a successful write.
-    fn put(&self, digest: &DiskCacheDigest, data: &[u8]) -> std::io::Result<()> {
-        self.write_entry(&self.entry_path(digest), digest, EXECUTABLE_EXTENSION, data)
+    /// Atomically writes `data` to the local directory under `digest`, so that a partial write or process crash can
+    /// never leave a half-written entry visible to other readers. Returns the encoded entry, which the caller passes
+    /// to [`Self::upload_entry`] once nothing waits for the program. Returns any write, synchronization, rename, or
+    /// cleanup failure explicitly. The compilation cache records such failures before degrading to an in-memory result,
+    /// and evicts entries via [`Self::evict_to_capacity`] after a successful write.
+    fn put(&self, digest: &DiskCacheDigest, data: &[u8]) -> std::io::Result<Vec<u8>> {
+        let entry = Self::encode_entry(digest, data)?;
+        self.write_entry(&self.entry_path(digest), digest, EXECUTABLE_EXTENSION, &entry)?;
+        Ok(entry)
     }
 
     /// Returns whether a compilation that took `compilation_duration` may be persisted, which is checked before backend
@@ -1880,14 +2044,29 @@ impl DiskCache {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
+        let payload = Self::decode_entry(&file, digest, maximum_payload_size)?;
+
+        // A failed refresh only makes this entry an earlier eviction candidate, so it never fails the read.
+        file.set_modified(SystemTime::now()).ok();
+
+        Ok(Some(payload))
+    }
+
+    /// Decompresses and validates the `entry` for `digest`, and returns its payload. Refer to [`Self::read_entry`]
+    /// for information on `maximum_payload_size`.
+    fn decode_entry<R: Read>(
+        entry: R,
+        digest: &DiskCacheDigest,
+        maximum_payload_size: Option<usize>,
+    ) -> std::io::Result<Vec<u8>> {
         let mut envelope = Vec::new();
         match maximum_payload_size {
             None => {
-                GzDecoder::new(&file).read_to_end(&mut envelope)?;
+                GzDecoder::new(entry).read_to_end(&mut envelope)?;
             }
             Some(maximum_payload_size) => {
                 let maximum_envelope_size = ENTRY_HEADER_LENGTH + maximum_payload_size;
-                GzDecoder::new(&file).take(maximum_envelope_size as u64 + 1).read_to_end(&mut envelope)?;
+                GzDecoder::new(entry).take(maximum_envelope_size as u64 + 1).read_to_end(&mut envelope)?;
                 if envelope.len() > maximum_envelope_size {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -1963,45 +2142,105 @@ impl DiskCache {
             ));
         }
 
-        // A failed refresh only makes this entry an earlier eviction candidate, so it never fails the read.
-        file.set_modified(SystemTime::now()).ok();
-
-        Ok(Some(payload.to_vec()))
+        Ok(payload.to_vec())
     }
 
-    /// Atomically writes `data` as the entry at `path` for `digest`. The entry is first written gzip-compressed to an
-    /// exclusively created temporary file, synchronized, and then renamed over `path`, so that readers observe either
-    /// the prior complete entry or the new complete entry. The temporary file is removed when any step before the
-    /// rename fails.
-    fn write_entry(&self, path: &Path, digest: &DiskCacheDigest, extension: &str, data: &[u8]) -> std::io::Result<()> {
-        let (temporary_path, temporary_file) = self.temporary_entry(digest, extension)?;
-        let write_result = (|| -> std::io::Result<()> {
-            // Fast compression bounds the host overhead added after an already expensive compilation.
-            let mut encoder = GzEncoder::new(temporary_file, Compression::fast());
+    /// Returns the gzip-compressed envelope that stores `data` for `digest`.
+    fn encode_entry(digest: &DiskCacheDigest, data: &[u8]) -> std::io::Result<Vec<u8>> {
+        // Fast compression bounds the host overhead added after an already expensive compilation.
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
 
-            // Keep the versioned header in wire order and append the payload. The digest binds the entry to its
-            // requested key, while the checksum detects payload corruption.
-            let payload_checksum = Sha256::digest(data);
-            let payload_length = u64::try_from(data.len()).map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "persistent cache payload length does not fit in `u64`",
-                )
-            })?;
+        // Keep the versioned header in wire order and append the payload. The digest binds the entry to its
+        // requested key, while the checksum detects payload corruption.
+        let payload_checksum = Sha256::digest(data);
+        let payload_length = u64::try_from(data.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "persistent cache payload length does not fit in `u64`",
+            )
+        })?;
 
-            encoder.write_all(ENTRY_MAGIC)?;
-            encoder.write_all(&ENTRY_FORMAT_VERSION.to_le_bytes())?;
-            encoder.write_all(digest.as_bytes())?;
-            encoder.write_all(&payload_length.to_le_bytes())?;
-            encoder.write_all(payload_checksum.as_slice())?;
-            encoder.write_all(data)?;
-            encoder.finish()?.sync_all()
-        })();
+        encoder.write_all(ENTRY_MAGIC)?;
+        encoder.write_all(&ENTRY_FORMAT_VERSION.to_le_bytes())?;
+        encoder.write_all(digest.as_bytes())?;
+        encoder.write_all(&payload_length.to_le_bytes())?;
+        encoder.write_all(payload_checksum.as_slice())?;
+        encoder.write_all(data)?;
+        encoder.finish()
+    }
 
+    /// Atomically writes the encoded `entry` for `digest` to `path`. The entry is first written to an exclusively
+    /// created temporary file, synchronized, and then renamed over `path`, so that readers observe either the prior
+    /// complete entry or the new complete entry. The temporary file is removed when any step before the rename fails.
+    fn write_entry(&self, path: &Path, digest: &DiskCacheDigest, extension: &str, entry: &[u8]) -> std::io::Result<()> {
+        let (temporary_path, mut temporary_file) = self.temporary_entry(digest, extension)?;
+        let write_result = temporary_file.write_all(entry).and_then(|()| temporary_file.sync_all());
         if let Err(error) = write_result.and_then(|()| fs::rename(&temporary_path, path)) {
             return Self::remove_temporary_entry(&temporary_path, error);
         }
         Ok(())
+    }
+
+    /// Downloads the entry for `digest` from the remote directory and returns its payload, or `Ok(None)` if there is no
+    /// such entry. A valid entry is also written to the local `path` before evicting other entries there. Both are best
+    /// effort, because the downloaded payload is usable without a local copy. Refer to [`Self::read_entry`] for
+    /// information on `maximum_payload_size`.
+    fn download_entry(
+        &self,
+        path: &Path,
+        digest: &DiskCacheDigest,
+        extension: &str,
+        maximum_payload_size: Option<usize>,
+    ) -> std::io::Result<Option<Vec<u8>>> {
+        let Some((remote_directory, name)) = self.remote_directory.as_ref().zip(path.file_name()) else {
+            return Ok(None);
+        };
+
+        if let Some(message) = self.remote_directory_failure.get() {
+            return Err(std::io::Error::other(message.as_str()));
+        }
+
+        let remote_path = remote_directory.join(name);
+        let entry = match remote_path.exists() {
+            Ok(true) => remote_path.read(),
+            Ok(false) => return Ok(None),
+            Err(error) => Err(error),
+        };
+        let entry = match entry {
+            Ok(entry) => entry,
+            // Another machine or a lifecycle rule can delete the entry before the read.
+            Err(_) if remote_path.exists() == Ok(false) => return Ok(None),
+            Err(error) => {
+                // The clients of object stores retry for minutes. Do not repeat that wait for every later program.
+                return Err(std::io::Error::other(
+                    self.remote_directory_failure.get_or_init(|| error.to_string()).as_str(),
+                ));
+            }
+        };
+
+        let payload = Self::decode_entry(entry.as_slice(), digest, maximum_payload_size)?;
+        if self.write_entry(path, digest, extension, &entry).is_ok() {
+            self.evict_to_capacity(path).ok();
+        }
+
+        Ok(Some(payload))
+    }
+
+    /// Uploads the encoded `entry` whose local path is `path` to the remote directory. This does nothing without a
+    /// remote directory or after a lookup could not reach it, because later lookups report that failure. A failed
+    /// upload does not stop later lookups, because the credentials may only allow reads.
+    fn upload_entry(&self, path: &Path, entry: &[u8]) -> std::io::Result<()> {
+        let Some((remote_directory, name)) = self.remote_directory.as_ref().zip(path.file_name()) else {
+            return Ok(());
+        };
+
+        if self.remote_directory_failure.get().is_some() {
+            return Ok(());
+        }
+
+        // Object stores have no directories to create, but a shared file system does.
+        remote_directory.create_directory().map_err(std::io::Error::other)?;
+        remote_directory.join(name).write(entry).map_err(std::io::Error::other)
     }
 
     /// Evicts the least recently used entries until the size of the cache on disk is within its cap, always preserving
@@ -2153,12 +2392,16 @@ mod tests {
     use std::borrow::Cow;
     use std::collections::HashMap;
     use std::fs::FileTimes;
+    use std::process::Command;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::{Barrier, Condvar, Mutex, mpsc};
-    use std::thread;
     use std::time::{Duration, SystemTime};
+    use std::{env, thread};
 
     use pretty_assertions::assert_eq;
+
+    #[cfg(feature = "object-store")]
+    use object_store::memory::InMemory;
 
     use crate::arrays::{Array, ArrayOperation, ArrayType, DataType};
     use crate::captures::CaptureReference;
@@ -2166,6 +2409,9 @@ mod tests {
     use crate::compilation::functions::{CompilationTracer, StagedFunction, StagedProgram};
     use crate::contexts::Domain;
     use crate::programs::{ProgramError, TypedProgram};
+
+    #[cfg(feature = "object-store")]
+    use crate::filesystems::ObjectStoreFileSystem;
 
     use super::*;
 
@@ -3271,6 +3517,41 @@ mod tests {
         assert!(event_steps(&context).contains(&CompilationStep::PersistentStore {
             outcome: CompilationStepOutcome::Skipped(CompilationSkipReason::Unsupported),
         }));
+        assert_eq!(state.artifacts.lock().unwrap()[&vec![8]], Ok(53usize.to_le_bytes().to_vec()));
+    }
+
+    #[test]
+    fn test_compilation_cache_with_artifact_exchange_publishes_before_upload() {
+        // The upload fails, which must neither delay the followers nor fail the leader.
+        let (local, remote) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let disk_cache = DiskCache::open(local.path()).unwrap().with_write_thresholds(Duration::ZERO, 0);
+        let remote_path = disk_cache.entry_path(&DiskCacheDigest::from_key(&[8]));
+        let remote_path = remote.path().join(remote_path.file_name().unwrap());
+        let state = Arc::new(TestExchangeState::default());
+        let context = CompilationCache::<TestDomain>::new()
+            .with_event_capacity(8)
+            .with_disk_cache(disk_cache.with_remote_directory(FileSystemPath::local(remote.path())))
+            .with_artifact_exchange(
+                Arc::new(TestExchange::new(0, Arc::clone(&state))),
+                CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(1) },
+            );
+
+        let program = compile_with(&context, &TestDomain::persistent(), 8, move || {
+            fs::create_dir(remote_path).unwrap();
+            Ok(TestCompiledProgram(53))
+        });
+        assert_eq!(program.unwrap().0, 53);
+        assert!(matches!(
+            event_steps(&context).as_slice(),
+            [
+                ..,
+                CompilationStep::PersistentStore { outcome: CompilationStepOutcome::Succeeded },
+                CompilationStep::ExchangePublish { outcome: CompilationStepOutcome::Succeeded },
+                CompilationStep::PersistentStore {
+                    outcome: CompilationStepOutcome::Failed(CompilationStepError::WriteFailed { .. }),
+                },
+            ],
+        ));
         assert_eq!(state.artifacts.lock().unwrap()[&vec![8]], Ok(53usize.to_le_bytes().to_vec()));
     }
 
@@ -4735,6 +5016,63 @@ mod tests {
     }
 
     #[test]
+    fn test_compilation_cache_with_disk_cache_remote_directory() {
+        let remote = tempfile::tempdir().unwrap();
+        let domain = TestDomain::persistent();
+        let machine = |directory: &Path| {
+            let cache = DiskCache::open(directory).unwrap().with_write_thresholds(Duration::ZERO, 0);
+            let cache = cache.with_remote_directory(FileSystemPath::local(remote.path().join("cache")));
+            CompilationCache::<TestDomain>::new().with_disk_cache(cache)
+        };
+
+        // The second cache has its own local directory, so it can only find the program in the remote one.
+        let (first_directory, second_directory) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let first = machine(first_directory.path());
+        compile_with(&first, &domain, 3, move || Ok(TestCompiledProgram(17))).unwrap();
+        let second = machine(second_directory.path());
+        let restored = compile_with(&second, &domain, 3, move || -> Result<TestCompiledProgram, ProgramError> {
+            panic!("remote hit must not invoke producer")
+        });
+        assert_eq!(restored.unwrap().0, 17);
+        assert_eq!(second.statistics().persistent_hits, 1);
+        assert_eq!(second.statistics().compilations, 0);
+    }
+
+    #[test]
+    fn test_compilation_cache_with_disk_cache_upload_failure() {
+        // A lookup in an empty directory succeeds, but an upload cannot replace the directory at the path of the entry.
+        let (local, remote) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let cache = DiskCache::with_max_bytes(local.path(), 1).unwrap().with_write_thresholds(Duration::ZERO, 0);
+        cache.put(&DiskCacheDigest::from_key(&[2]), b"older").unwrap();
+        let cache = cache.with_remote_directory(FileSystemPath::local(remote.path()));
+        let context = CompilationCache::<TestDomain>::new().with_disk_cache(cache).with_event_capacity(8);
+        let digest = DiskCacheDigest::from_key(&[1]);
+        let remote_path = remote.path().join(format!("{}.{}", digest.to_hex(), EXECUTABLE_EXTENSION));
+        let program = compile_with(&context, &TestDomain::persistent(), 1, move || {
+            fs::create_dir(remote_path).unwrap();
+            Ok(TestCompiledProgram(3))
+        });
+        assert_eq!(program.unwrap().0, 3);
+        assert_eq!(context.statistics().persistent_errors, 1);
+
+        // The program is in the local directory, which evicts the older entry before the upload.
+        let steps = event_steps(&context);
+        assert!(matches!(
+            &steps[3..],
+            [
+                CompilationStep::PersistentStore { outcome: CompilationStepOutcome::Succeeded },
+                CompilationStep::PersistentEviction { outcome: CompilationStepOutcome::Succeeded },
+                CompilationStep::PersistentStore {
+                    outcome: CompilationStepOutcome::Failed(CompilationStepError::WriteFailed { .. }),
+                },
+            ],
+        ));
+        let cache = context.disk_cache().unwrap();
+        assert!(cache.entry_path(&digest).is_file());
+        assert!(!cache.entry_path(&DiskCacheDigest::from_key(&[2])).exists());
+    }
+
+    #[test]
     fn test_disk_cache_open() {
         let directory = tempfile::tempdir().unwrap();
         let nested = directory.path().join("nested").join("cache");
@@ -4767,6 +5105,78 @@ mod tests {
     }
 
     #[test]
+    fn test_disk_cache_from_env() {
+        const EXPECTED: &str = "RYFT_TEST_DISK_CACHE_EXPECTED";
+        let settings = |cache: std::io::Result<Option<DiskCache>>| {
+            let cache = cache.map_err(|error| (error.kind(), error.to_string()));
+            let settings = cache.map(|cache| {
+                cache.map(|cache| {
+                    let remote_directory = cache.remote_directory().map(ToString::to_string);
+                    let key_file = cache.key_file().map(Path::to_path_buf);
+                    (cache.directory().to_path_buf(), cache.max_bytes(), remote_directory, key_file)
+                })
+            });
+            format!("{settings:?}")
+        };
+
+        // Each child process reads another environment and compares the result with the one that the parent expects.
+        if let Some(expected) = env::var_os(EXPECTED) {
+            assert_eq!(settings(DiskCache::from_env()), expected.to_string_lossy());
+            return;
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let check = |variables: &[(&str, &str)], expected: std::io::Result<Option<DiskCache>>| {
+            let output = Command::new(env::current_exe().unwrap())
+                .args(["--exact", "compilation::caching::tests::test_disk_cache_from_env"])
+                .env_remove(DiskCache::ENV_VAR)
+                .env_remove(DiskCache::MAX_BYTES_ENV_VAR)
+                .env_remove(DiskCache::REMOTE_DIRECTORY_ENV_VAR)
+                .env_remove(DiskCache::KEY_FILE_ENV_VAR)
+                .envs(variables.iter().copied())
+                .env(EXPECTED, settings(expected))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+
+            // A name that matches no test succeeds as well.
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "{output:?}");
+        };
+        let invalid = |message: String| Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message));
+
+        let local = directory.path().to_str().unwrap();
+        check(&[], Ok(None));
+        check(&[(DiskCache::ENV_VAR, local)], Ok(Some(DiskCache::open(local).unwrap())));
+        check(
+            &[
+                (DiskCache::ENV_VAR, local),
+                (DiskCache::MAX_BYTES_ENV_VAR, "64"),
+                (DiskCache::REMOTE_DIRECTORY_ENV_VAR, "remote/cache"),
+                (DiskCache::KEY_FILE_ENV_VAR, "cache.key"),
+            ],
+            Ok(Some(
+                DiskCache::with_max_bytes(local, 64)
+                    .unwrap()
+                    .with_remote_directory(FileSystemPath::local("remote/cache"))
+                    .with_key_file("cache.key"),
+            )),
+        );
+        check(
+            &[(DiskCache::REMOTE_DIRECTORY_ENV_VAR, "remote/cache")],
+            invalid("`RYFT_COMPILATION_CACHE_REMOTE_DIR` requires `RYFT_COMPILATION_CACHE_DIR`".to_string()),
+        );
+        let error = FileSystemPath::parse("ftp://host/cache").unwrap_err();
+        check(
+            &[(DiskCache::ENV_VAR, local), (DiskCache::REMOTE_DIRECTORY_ENV_VAR, "ftp://host/cache")],
+            invalid(format!("invalid `RYFT_COMPILATION_CACHE_REMOTE_DIR` value: {error}")),
+        );
+        check(
+            &[(DiskCache::ENV_VAR, local), (DiskCache::REMOTE_DIRECTORY_ENV_VAR, "")],
+            invalid("invalid `RYFT_COMPILATION_CACHE_REMOTE_DIR` value: it must be non-empty Unicode text".to_string()),
+        );
+    }
+
+    #[test]
     fn test_disk_cache_with_write_thresholds() {
         let directory = tempfile::tempdir().unwrap();
         let cache = DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::from_secs(2), 128);
@@ -4776,6 +5186,52 @@ mod tests {
         assert!(!cache.should_persist(Duration::from_secs(1), 256));
         assert!(!cache.should_persist(Duration::from_secs(3), 64));
         assert!(cache.should_persist(Duration::from_secs(2), 128));
+    }
+
+    #[test]
+    fn test_disk_cache_with_remote_directory() {
+        let (local, remote) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let cache = DiskCache::open(local.path()).unwrap();
+        assert_eq!(cache.remote_directory(), None);
+        let remote_directory = FileSystemPath::local(remote.path().join("nested"));
+        let cache = cache.with_remote_directory(remote_directory.clone());
+        assert_eq!(cache.remote_directory(), Some(&remote_directory));
+
+        // The directory is only created by the first upload, which stores the same bytes under the same name.
+        let digest = DiskCacheDigest::from_key(b"key");
+        assert_eq!(cache.get(&digest).unwrap(), None);
+        assert_eq!(remote_directory.exists(), Ok(false));
+        let path = cache.entry_path(&digest);
+        cache.upload_entry(&path, &cache.put(&digest, b"compiled").unwrap()).unwrap();
+        assert_eq!(remote_directory.join(path.file_name().unwrap()).read(), Ok(fs::read(path).unwrap()));
+    }
+
+    #[cfg(feature = "object-store")]
+    #[test]
+    fn test_disk_cache_with_remote_directory_object_store() {
+        let filesystem = Arc::new(ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap());
+        let remote_directory = FileSystemPath::new(filesystem, "team/cache");
+        let (first_directory, second_directory) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let first = DiskCache::open(first_directory.path()).unwrap().with_remote_directory(remote_directory.clone());
+        let second = DiskCache::open(second_directory.path()).unwrap().with_remote_directory(remote_directory);
+        let digest = DiskCacheDigest::from_key(b"key");
+        assert_eq!(second.get(&digest).unwrap(), None);
+        let entry = first.put(&digest, b"compiled").unwrap();
+        first.upload_entry(&first.entry_path(&digest), &entry).unwrap();
+        first.put_auxiliary("tuning", b"key", b"schedule").unwrap();
+        assert_eq!(second.get(&digest).unwrap(), Some(b"compiled".to_vec()));
+        assert_eq!(second.get_auxiliary("tuning", b"key").unwrap(), Some(b"schedule".to_vec()));
+    }
+
+    #[test]
+    fn test_disk_cache_with_key_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = DiskCache::open(directory.path()).unwrap();
+        assert_eq!(cache.key_file(), None);
+
+        // The backend reads the file, so the cache accepts a path that does not exist.
+        let cache = cache.with_key_file("missing/cache.key");
+        assert_eq!(cache.key_file(), Some(Path::new("missing/cache.key")));
     }
 
     #[test]
@@ -4860,6 +5316,23 @@ mod tests {
     }
 
     #[test]
+    fn test_disk_cache_get_auxiliary_from_remote_directory() {
+        let (local, remote) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        DiskCache::open(remote.path()).unwrap().put_auxiliary("tuning", b"key", b"schedule").unwrap();
+        let open = |remote: PathBuf| {
+            DiskCache::open(local.path()).unwrap().with_remote_directory(FileSystemPath::local(remote))
+        };
+
+        // A path below a file cannot be read. Such a failure is a miss, just like a missing entry.
+        let file = remote.path().join("file");
+        fs::write(&file, b"not a directory").unwrap();
+        assert_eq!(open(file).get_auxiliary("tuning", b"key").unwrap(), None);
+        let cache = open(remote.path().to_path_buf());
+        assert_eq!(cache.get_auxiliary("tuning", b"missing").unwrap(), None);
+        assert_eq!(cache.get_auxiliary("tuning", b"key").unwrap(), Some(b"schedule".to_vec()));
+    }
+
+    #[test]
     fn test_disk_cache_put_auxiliary() {
         let directory = tempfile::tempdir().unwrap();
         let cache = DiskCache::open(directory.path()).unwrap();
@@ -4926,6 +5399,17 @@ mod tests {
     }
 
     #[test]
+    fn test_disk_cache_put_auxiliary_succeeds_when_upload_fails() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("file");
+        fs::write(&file, b"not a directory").unwrap();
+        let cache = DiskCache::open(directory.path().join("cache")).unwrap();
+        let cache = cache.with_remote_directory(FileSystemPath::local(file));
+        cache.put_auxiliary("tuning", b"key", b"schedule").unwrap();
+        assert_eq!(cache.get_auxiliary("tuning", b"key").unwrap(), Some(b"schedule".to_vec()));
+    }
+
+    #[test]
     fn test_disk_cache_get() {
         let directory = tempfile::tempdir().unwrap();
         let cache = DiskCache::open(directory.path()).unwrap();
@@ -4936,6 +5420,56 @@ mod tests {
         cache.put(&digest, &data).unwrap();
         assert_eq!(cache.get(&digest).unwrap(), Some(data));
         assert_eq!(cache.get(&DiskCacheDigest::from_key(b"missing")).unwrap(), None);
+    }
+
+    #[test]
+    fn test_disk_cache_get_from_remote_directory() {
+        let (local, remote) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let digest = DiskCacheDigest::from_key(b"key");
+        let remote_cache = DiskCache::open(remote.path()).unwrap();
+        remote_cache.put(&digest, b"compiled").unwrap();
+        let cache = DiskCache::with_max_bytes(local.path(), 1).unwrap();
+        cache.put(&DiskCacheDigest::from_key(b"older"), b"older").unwrap();
+
+        // A download replaces an invalid local entry and evicts other entries. Later reads use the local copy.
+        let path = cache.entry_path(&digest);
+        fs::write(&path, b"invalid").unwrap();
+        assert!(cache.get(&digest).is_err());
+        let cache = cache.with_remote_directory(FileSystemPath::local(remote.path()));
+        assert_eq!(cache.get(&digest).unwrap(), Some(b"compiled".to_vec()));
+        let paths = fs::read_dir(local.path()).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
+        assert_eq!(paths, vec![path]);
+        fs::write(remote_cache.entry_path(&digest), b"invalid").unwrap();
+        assert_eq!(cache.get(&digest).unwrap(), Some(b"compiled".to_vec()));
+
+        // An invalid remote entry never reaches the local directory.
+        let other = DiskCacheDigest::from_key(b"other");
+        fs::write(remote_cache.entry_path(&other), b"invalid").unwrap();
+        assert!(cache.get(&other).is_err());
+        assert!(!cache.entry_path(&other).exists());
+    }
+
+    #[test]
+    fn test_disk_cache_get_stops_using_an_unreachable_remote_directory() {
+        let (local, remote) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let remote_directory = remote.path().join("cache");
+        fs::write(&remote_directory, b"not a directory").unwrap();
+        let cache = DiskCache::open(local.path()).unwrap();
+        let cache = cache.with_remote_directory(FileSystemPath::local(&remote_directory));
+        let digest = DiskCacheDigest::from_key(b"key");
+
+        // The lookup of an auxiliary entry hides the failure, so the next one of a program has to report it.
+        assert_eq!(cache.get_auxiliary("tuning", b"key").unwrap(), None);
+        let message = cache.get(&digest).unwrap_err().to_string();
+
+        // Later lookups and writes leave out the remote directory, even once it holds the entry.
+        fs::remove_file(&remote_directory).unwrap();
+        DiskCache::open(&remote_directory).unwrap().put(&digest, b"compiled").unwrap();
+        assert_eq!(cache.get(&digest).unwrap_err().to_string(), message);
+        let other = DiskCacheDigest::from_key(b"other");
+        cache.upload_entry(&cache.entry_path(&other), &cache.put(&other, b"compiled").unwrap()).unwrap();
+        assert_eq!(cache.get(&other).unwrap(), Some(b"compiled".to_vec()));
+        assert_eq!(fs::read_dir(&remote_directory).unwrap().count(), 1);
     }
 
     #[test]

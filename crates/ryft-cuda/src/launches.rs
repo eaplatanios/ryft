@@ -3,6 +3,10 @@
 //! A [`CudaKernelLaunch`] owns its host argument storage through enqueue. The integration supplies the [`CudaStream`]
 //! and [`CudaDevicePointer`] values and keeps the underlying resources live through asynchronous execution. Each
 //! [`CudaKernelArgument`] exposes its native storage directly for the driver to copy during submission.
+//!
+//! Kernels that move tiles with the Tensor Memory Accelerator (TMA) take a [`CudaTensorMap`] by value.
+//! Describe the array and its tiles with a [`CudaTensorMapLayout`] and encode the map with
+//! [`CudaKernelLauncher::encode_tensor_map`](crate::CudaKernelLauncher::encode_tensor_map).
 
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
@@ -296,11 +300,434 @@ impl<'o> CudaDevicePointer<'o> {
     }
 }
 
+/// Pattern that spreads the rows of a tile across shared memory banks. It permutes chunks of 16 bytes within each span,
+/// and the kernel must apply the same permutation when it addresses the tile. [`Self::permute_offset`] describes it.
+/// Every row occupies one whole span in shared memory, even if the tile is narrower.
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(any(feature = "cutile", feature = "xla"), derive(Serialize, Deserialize))]
+pub enum CudaTensorMapSwizzle {
+    /// Consecutive chunks.
+    #[default]
+    None = 0,
+
+    /// Permutation within 32 bytes.
+    Bytes32 = 1,
+
+    /// Permutation within 64 bytes.
+    Bytes64 = 2,
+
+    /// Permutation within 128 bytes.
+    Bytes128 = 3,
+}
+
+impl CudaTensorMapSwizzle {
+    /// Returns where the byte at `offset` of an unswizzled tile is in shared memory.
+    ///
+    /// Both offsets count from an address that is a multiple of eight spans, i.e. 256, 512 or 1,024 bytes for the three
+    /// swizzles. Transfers write and read tiles in this arrangement, and so do matrix products. Ordinary loads and
+    /// stores of such a tile have to apply it themselves. Applying it twice returns the original offset.
+    ///
+    /// The permutation changes every 128 bytes, so rows that are shorter than that share it. This is how
+    /// [`Self::Bytes64`] arranges the four chunks of 16 bytes in each row of 64 bytes:
+    ///
+    /// ```text
+    ///                offset in the row
+    ///                0    16   32   48
+    ///              ┌────┬────┬────┬────┐
+    ///   rows 0, 1  │ 0  │ 1  │ 2  │ 3  │
+    ///   rows 2, 3  │ 1  │ 0  │ 3  │ 2  │
+    ///   rows 4, 5  │ 2  │ 3  │ 0  │ 1  │
+    ///   rows 6, 7  │ 3  │ 2  │ 1  │ 0  │
+    ///              └────┴────┴────┴────┘
+    /// ```
+    ///
+    /// A kernel can compute the position of a chunk from its row. Here `row` is the offset divided by the span, so it
+    /// counts from the aligned address and not from the start of a tile. The two differ for a tile that follows another
+    /// one whose number of rows is not a multiple of eight. With the `ptx` feature, `chunk_position` computes the
+    /// position from device values.
+    ///
+    /// | Swizzle            | Position of Chunk `chunk` in Row `row` |
+    /// | ------------------ | -------------------------------------- |
+    /// | [`Self::None`]     | `chunk`                                |
+    /// | [`Self::Bytes32`]  | `chunk ^ (row / 4 % 2)`                |
+    /// | [`Self::Bytes64`]  | `chunk ^ (row / 2 % 4)`                |
+    /// | [`Self::Bytes128`] | `chunk ^ (row % 8)`                    |
+    pub const fn permute_offset(self, offset: u32) -> u32 {
+        // The index of a chunk in its row starts at bit 4, and the bits from 7 on change it.
+        let chunk_bits = match self {
+            Self::None => 0,
+            Self::Bytes32 => 0x10,
+            Self::Bytes64 => 0x30,
+            Self::Bytes128 => 0x70,
+        };
+        offset ^ (offset >> 3 & chunk_bits)
+    }
+}
+
+/// Granularity at which the L2 cache fetches global memory for a transfer.
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(any(feature = "cutile", feature = "xla"), derive(Serialize, Deserialize))]
+pub enum CudaTensorMapL2Promotion {
+    /// No promotion beyond the bytes that a transfer requests.
+    #[default]
+    None = 0,
+
+    /// Fetches of 64 bytes.
+    Bytes64 = 1,
+
+    /// Fetches of 128 bytes.
+    Bytes128 = 2,
+
+    /// Fetches of 256 bytes.
+    Bytes256 = 3,
+}
+
+/// Value that a load stores for tile elements outside the array.
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(any(feature = "cutile", feature = "xla"), derive(Serialize, Deserialize))]
+pub enum CudaTensorMapFill {
+    /// Zero.
+    #[default]
+    Zero = 0,
+
+    /// The special NaN that CUDA's fused multiply-add instructions can treat as zero. It requires floating-point
+    /// elements.
+    NaN = 1,
+}
+
+/// Array and tile shapes that a [`CudaTensorMap`] encodes for transfers between global and shared memory.
+///
+/// Every list starts with the innermost dimension, which is contiguous in memory. This is the order of the coordinates
+/// in PTX tensor copies and the reverse of a row-major array shape. For example, the following layout describes a dense
+/// row-major `BF16` array of shape `[4096, 128]` that a kernel copies in tiles of 64 rows and 64 columns.
+///
+/// ```
+/// # use ryft_cuda::{CudaScalarType, CudaTensorMapLayout, CudaTensorMapSwizzle};
+/// let layout = CudaTensorMapLayout::new(CudaScalarType::BF16, [128, 4096], [256], [64, 64])
+///     .with_swizzle(CudaTensorMapSwizzle::Bytes128);
+/// ```
+///
+/// The strides may come in any order, so a permuted or partial view of an array is a valid description. CUDA documents
+/// nested strides only for packed element formats, which this type does not support. The launcher checks the documented
+/// constraints when it encodes the layout.
+///
+/// Transfers skip elements beyond the end of the array, but stores and additions round the end of the innermost
+/// dimension up to a multiple of 16 bytes. A store into an array with 13 `F32` elements in that dimension can therefore
+/// overwrite the three elements behind them. Loads are exact.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(any(feature = "cutile", feature = "xla"), derive(Serialize, Deserialize), serde(deny_unknown_fields))]
+pub struct CudaTensorMapLayout {
+    /// Type of the array elements.
+    element_type: CudaScalarType,
+
+    /// Number of array elements in each dimension.
+    dimensions: Box<[u64]>,
+
+    /// Distance in bytes between consecutive indices of each dimension after the innermost one.
+    strides: Box<[u64]>,
+
+    /// Number of array elements that a tile spans in each dimension.
+    tile: Box<[u32]>,
+
+    /// Bank permutation of the tile in shared memory.
+    swizzle: CudaTensorMapSwizzle,
+
+    /// Fetch granularity of the L2 cache.
+    l2_promotion: CudaTensorMapL2Promotion,
+
+    /// Value of tile elements outside the array.
+    fill: CudaTensorMapFill,
+}
+
+impl CudaTensorMapLayout {
+    /// Maximum rank of the array and its tiles.
+    const MAXIMUM_RANK: usize = 5;
+
+    /// Describes tiles of adjacent elements with no swizzling or L2 promotion and with zeros outside the array. This
+    /// constructor accepts every description.
+    /// [`CudaKernelLauncher::encode_tensor_map`](crate::CudaKernelLauncher::encode_tensor_map) validates it, and so
+    /// does an XLA custom call when it is built or restored.
+    ///
+    /// # Parameters
+    ///
+    ///   - `element_type`: Type of the array elements. Transfers copy bits without any conversion.
+    ///   - `dimensions`: Number of elements in each of 1 to 5 dimensions, up to 2³² each.
+    ///   - `strides`: Byte strides of all dimensions except for the innermost one. Each must be a multiple of 16 bytes
+    ///     below 2⁴⁰.
+    ///   - `tile`: Number of elements in each dimension of a tile, up to 256 each. The innermost one must span a
+    ///     multiple of 16 bytes. The driver also rejects a tile that does not fit in shared memory.
+    pub fn new<D: Into<Box<[u64]>>, S: Into<Box<[u64]>>, T: Into<Box<[u32]>>>(
+        element_type: CudaScalarType,
+        dimensions: D,
+        strides: S,
+        tile: T,
+    ) -> Self {
+        Self {
+            element_type,
+            dimensions: dimensions.into(),
+            strides: strides.into(),
+            tile: tile.into(),
+            swizzle: CudaTensorMapSwizzle::default(),
+            l2_promotion: CudaTensorMapL2Promotion::default(),
+            fill: CudaTensorMapFill::default(),
+        }
+    }
+
+    /// Selects the bank permutation in shared memory. The innermost dimension of the tile must fit within the span of
+    /// the permutation.
+    pub fn with_swizzle(self, swizzle: CudaTensorMapSwizzle) -> Self {
+        Self { swizzle, ..self }
+    }
+
+    /// Selects the fetch granularity of the L2 cache.
+    pub fn with_l2_promotion(self, l2_promotion: CudaTensorMapL2Promotion) -> Self {
+        Self { l2_promotion, ..self }
+    }
+
+    /// Selects the value of tile elements outside the array.
+    pub fn with_fill(self, fill: CudaTensorMapFill) -> Self {
+        Self { fill, ..self }
+    }
+
+    /// Checks this layout and that it only addresses elements of a dense array. The hardware clips transfers to the
+    /// dimensions of the layout, except that stores round the end of the innermost one up to 16 bytes. The check
+    /// includes these bytes for every layout, because it does not know whether the kernel stores.
+    ///
+    /// # Parameters
+    ///
+    ///   - `element_type`: Name of the array element type, which must be the one of this layout.
+    ///   - `shape`: Row-major array shape, which must have the rank of this layout. The dimensions can still differ,
+    ///     because a layout can describe a permuted or partial view.
+    #[cfg(feature = "xla")]
+    pub(crate) fn validate_array(&self, element_type: &str, shape: &[usize]) -> Result<(), Error> {
+        // The alignment of the array is only known when a launch supplies its address.
+        self.validate(0)?;
+
+        if self.element_type.to_string() != element_type {
+            return Err(Error::invalid_argument(format!(
+                "a CUDA tensor map of `{}` elements cannot describe an array of `{}` elements",
+                self.element_type, element_type,
+            )));
+        }
+
+        let rank = self.dimensions.len();
+        if rank != shape.len() {
+            return Err(Error::invalid_argument(format!(
+                "a CUDA tensor map of rank {} cannot describe an array of rank {}",
+                rank,
+                shape.len(),
+            )));
+        }
+
+        // Validation bounds the rank, the dimensions and the strides, so only the array size could overflow.
+        let (_, element_bytes, _) = self.element_format()?;
+        let outer_dimensions = self.dimensions[1..].iter().zip(&self.strides);
+        let bytes = (u128::from(self.dimensions[0]) * u128::from(element_bytes)).next_multiple_of(16)
+            + outer_dimensions.map(|(&size, &stride)| u128::from(size - 1) * u128::from(stride)).sum::<u128>();
+        let array_bytes =
+            shape.iter().fold(u128::from(element_bytes), |bytes, &size| bytes.saturating_mul(size as u128));
+        if bytes > array_bytes {
+            return Err(Error::invalid_argument(format!(
+                "a CUDA tensor map covers {bytes} bytes, exceeding the {array_bytes} bytes of its array",
+            )));
+        }
+        Ok(())
+    }
+
+    /// Encodes this layout for the array at `address` in the current context of the calling thread. The driver only
+    /// records the address, so this function never accesses device memory.
+    pub(crate) fn encode(&self, api: &ffi::Api, address: u64) -> Result<ffi::CudaTensorMapDescriptor, Error> {
+        let element_format = self.validate(address)?;
+        let functions = api.tensor_map_api()?;
+        let mut descriptor = ffi::CudaTensorMapDescriptor([0; 16]);
+
+        // Tiles consist of adjacent elements in every dimension, and the array has no interleaved channels.
+        let element_strides = [1; Self::MAXIMUM_RANK];
+        let interleave = 0;
+
+        // SAFETY: The output has the required size and alignment. Validation established that every array has at least
+        // one entry per dimension, or one fewer for the strides, and all of them outlive this synchronous call.
+        let status = unsafe {
+            functions.encode_tiled()(
+                &mut descriptor,
+                element_format,
+                self.dimensions.len() as u32,
+                ptr::without_provenance_mut(address as usize),
+                self.dimensions.as_ptr(),
+                self.strides.as_ptr(),
+                self.tile.as_ptr(),
+                element_strides.as_ptr(),
+                interleave,
+                self.swizzle as u32,
+                self.l2_promotion as u32,
+                self.fill as u32,
+            )
+        };
+
+        api.validate_status(status, "cuTensorMapEncodeTiled")?;
+        Ok(descriptor)
+    }
+
+    /// Checks the documented requirements of `cuTensorMapEncodeTiled`, which reports every violation with the same
+    /// status, and returns the `CUtensorMapDataType` value of the elements.
+    fn validate(&self, address: u64) -> Result<u32, Error> {
+        let (element_format, element_bytes, is_float) = self.element_format()?;
+        let rank = self.dimensions.len();
+        if !(1..=Self::MAXIMUM_RANK).contains(&rank) {
+            return Err(Error::invalid_argument(format!(
+                "CUDA tensor maps support 1 to {} dimensions, got {}",
+                Self::MAXIMUM_RANK,
+                rank,
+            )));
+        }
+
+        for (name, actual, expected) in
+            [("strides", self.strides.len(), rank - 1), ("tile dimensions", self.tile.len(), rank)]
+        {
+            if actual != expected {
+                return Err(Error::invalid_argument(format!(
+                    "the number of {name} of a CUDA tensor map of rank {rank} must be {expected}, got {actual}",
+                )));
+            }
+        }
+
+        if self.fill == CudaTensorMapFill::NaN && !is_float {
+            return Err(Error::invalid_argument(format!(
+                "a CUDA tensor map with NaN fill requires floating-point elements, got `{}`",
+                self.element_type,
+            )));
+        }
+
+        if !address.is_multiple_of(16) {
+            return Err(Error::invalid_argument("a CUDA tensor map requires an array aligned to 16 bytes"));
+        }
+
+        // The CUDA 12 and 13.2 documentation allows 2^32 and so does the driver. Newer documentation states 2^31.
+        for (index, &dimension) in self.dimensions.iter().enumerate() {
+            if !(1..=1 << 32).contains(&dimension) {
+                return Err(Error::invalid_argument(format!(
+                    "CUDA tensor map dimension {index} must be between 1 and 2^32, got {dimension}",
+                )));
+            }
+        }
+
+        for (index, &stride) in self.strides.iter().enumerate() {
+            if !stride.is_multiple_of(16) || stride >= 1 << 40 {
+                return Err(Error::invalid_argument(format!(
+                    "the stride of CUDA tensor map dimension {} must be a multiple of 16 bytes below 2^40, got {}",
+                    index + 1,
+                    stride,
+                )));
+            }
+        }
+
+        for (index, &extent) in self.tile.iter().enumerate() {
+            if !(1..=256).contains(&extent) {
+                return Err(Error::invalid_argument(format!(
+                    "CUDA tensor map tile dimension {index} must be between 1 and 256, got {extent}",
+                )));
+            }
+        }
+
+        let bytes = self.tile[0] * element_bytes;
+        if !bytes.is_multiple_of(16) {
+            return Err(Error::invalid_argument(format!(
+                "the innermost dimension of a CUDA tensor map tile must span a multiple of 16 bytes, got {bytes}",
+            )));
+        }
+
+        let span = match self.swizzle {
+            CudaTensorMapSwizzle::None => u32::MAX,
+            CudaTensorMapSwizzle::Bytes32 => 32,
+            CudaTensorMapSwizzle::Bytes64 => 64,
+            CudaTensorMapSwizzle::Bytes128 => 128,
+        };
+
+        if bytes > span {
+            return Err(Error::invalid_argument(format!(
+                "the innermost dimension of a CUDA tensor map tile spans {bytes} bytes, exceeding its {span}-byte \
+                 swizzle",
+            )));
+        }
+
+        Ok(element_format)
+    }
+
+    /// Returns the `CUtensorMapDataType` value of the elements, their size in bytes and whether they are floating-point
+    /// values.
+    fn element_format(&self) -> Result<(u32, u32, bool), Error> {
+        match self.element_type {
+            CudaScalarType::U8 => Ok((0, 1, false)),
+            CudaScalarType::U16 => Ok((1, 2, false)),
+            CudaScalarType::U32 => Ok((2, 4, false)),
+            CudaScalarType::I32 => Ok((3, 4, false)),
+            CudaScalarType::U64 => Ok((4, 8, false)),
+            CudaScalarType::I64 => Ok((5, 8, false)),
+            CudaScalarType::F16 => Ok((6, 2, true)),
+            CudaScalarType::F32 => Ok((7, 4, true)),
+            CudaScalarType::F64 => Ok((8, 8, true)),
+            CudaScalarType::BF16 => Ok((9, 2, true)),
+            CudaScalarType::Bool
+            | CudaScalarType::I8
+            | CudaScalarType::I16
+            | CudaScalarType::F4E2M1FN
+            | CudaScalarType::F6E2M3FN
+            | CudaScalarType::F6E3M2FN
+            | CudaScalarType::F8E3M4
+            | CudaScalarType::F8E4M3
+            | CudaScalarType::F8E4M3FN
+            | CudaScalarType::F8E4M3FNUZ
+            | CudaScalarType::F8E4M3B11FNUZ
+            | CudaScalarType::F8E5M2
+            | CudaScalarType::F8E5M2FNUZ
+            | CudaScalarType::F8E5M3FNU
+            | CudaScalarType::F8E8M0FNU => Err(Error::invalid_argument(format!(
+                "CUDA tensor maps do not support `{}` elements",
+                self.element_type,
+            ))),
+        }
+    }
+}
+
+/// Encoded TMA descriptor of an array in device memory, passed to a kernel by value.
+///
+/// The descriptor contains the address of the array, so it borrows the array for `'o` in the same way as the
+/// [`CudaDevicePointer`] that it was encoded from. The host copy can be dropped as soon as the launch or graph capture
+/// returns, because CUDA copies its bytes with the other arguments. Create one with
+/// [`CudaKernelLauncher::encode_tensor_map`](crate::CudaKernelLauncher::encode_tensor_map).
+///
+/// A kernel can also read descriptors from device memory. Those are ordinary arrays, and the kernel receives each
+/// address as a [`CudaKernelArgument::DevicePointer`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CudaTensorMap<'o> {
+    /// Start of the array that the descriptor addresses.
+    pointer: CudaDevicePointer<'o>,
+
+    /// Driver-encoded words copied into the kernel parameter. The driver copies them from their natural alignment. Only
+    /// encoding needs the alignment of [`ffi::CudaTensorMapDescriptor`], which would grow every [`CudaKernelArgument`].
+    descriptor: [u64; 16],
+}
+
+impl<'o> CudaTensorMap<'o> {
+    /// Associates an encoded descriptor with the array that it addresses.
+    pub(crate) fn new(pointer: CudaDevicePointer<'o>, descriptor: ffi::CudaTensorMapDescriptor) -> Self {
+        Self { pointer, descriptor: descriptor.0 }
+    }
+
+    /// Returns the start of the array that this map addresses.
+    pub const fn pointer(&self) -> CudaDevicePointer<'o> {
+        self.pointer
+    }
+}
+
 /// One per-execution CUDA kernel argument.
 ///
-/// The launch ABI accepts non-null device addresses and the listed scalar types. By-value aggregates require a separate
-/// ABI. [`From`] implementations convert [`CudaDevicePointer`], [`CudaScalarValue`], and supported scalar primitives
-/// directly into launch arguments.
+/// The launch ABI accepts non-null device addresses, tensor maps and the listed scalar types. Other by-value aggregates
+/// require a separate ABI. [`From`] implementations convert [`CudaDevicePointer`], [`CudaTensorMap`],
+/// [`CudaScalarValue`], and supported scalar primitives directly into launch arguments.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CudaKernelArgument<'o> {
     /// Device address borrowed from an external runtime.
@@ -308,14 +735,28 @@ pub enum CudaKernelArgument<'o> {
 
     /// Host scalar copied into the launch frame.
     Scalar(CudaScalarValue),
+
+    /// TMA descriptor copied into the launch frame, which borrows the array that it addresses.
+    TensorMap(CudaTensorMap<'o>),
 }
 
-impl CudaKernelArgument<'_> {
+impl<'o> CudaKernelArgument<'o> {
     /// Returns the immutable ABI type represented by this argument.
-    pub const fn r#type(self) -> CudaKernelParameterType {
+    pub const fn r#type(&self) -> CudaKernelParameterType {
         match self {
             Self::DevicePointer(_) => CudaKernelParameterType::DevicePointer,
             Self::Scalar(value) => CudaKernelParameterType::Scalar(value.r#type()),
+            Self::TensorMap(_) => CudaKernelParameterType::TensorMap,
+        }
+    }
+
+    /// Returns the device memory that this argument lets the kernel access, whether it holds the address itself or a
+    /// descriptor of the array at that address.
+    pub(crate) const fn device_pointer(&self) -> Option<CudaDevicePointer<'o>> {
+        match self {
+            Self::DevicePointer(pointer) => Some(*pointer),
+            Self::Scalar(_) => None,
+            Self::TensorMap(map) => Some(map.pointer()),
         }
     }
 
@@ -353,6 +794,7 @@ impl CudaKernelArgument<'_> {
                 CudaScalarValue::F32(value) => ptr::from_ref(value).cast(),
                 CudaScalarValue::F64(value) => ptr::from_ref(value).cast(),
             },
+            Self::TensorMap(map) => ptr::from_ref(&map.descriptor).cast(),
         }
         .cast_mut()
     }
@@ -367,6 +809,12 @@ impl<'o> From<CudaDevicePointer<'o>> for CudaKernelArgument<'o> {
 impl From<CudaScalarValue> for CudaKernelArgument<'_> {
     fn from(value: CudaScalarValue) -> Self {
         Self::Scalar(value)
+    }
+}
+
+impl<'o> From<CudaTensorMap<'o>> for CudaKernelArgument<'o> {
+    fn from(map: CudaTensorMap<'o>) -> Self {
+        Self::TensorMap(map)
     }
 }
 
@@ -501,7 +949,7 @@ pub struct CudaKernelLaunch<'o> {
     /// Externally owned CUDA stream on which the launch must be enqueued.
     stream: CudaStream<'o>,
 
-    /// Per-execution device pointers and scalars in flattened ABI order.
+    /// Per-execution device pointers, scalars and tensor maps in flattened ABI order.
     arguments: Box<[CudaKernelArgument<'o>]>,
 }
 
@@ -522,7 +970,8 @@ impl<'o> CudaKernelLaunch<'o> {
     }
 
     /// Validates the number, types, and bit encodings of the frame's arguments against the artifact ABI, and the
-    /// addresses of device pointers against its [alignment](CudaKernelArtifact::pointer_alignment).
+    /// addresses of device pointers against its [alignment](CudaKernelArtifact::pointer_alignment). Encoding a tensor
+    /// map has already checked the requirements on the address of its array.
     pub(crate) fn validate(&self, artifact: &CudaKernelArtifact) -> Result<(), Error> {
         let expected = artifact.abi().parameters();
         if expected.len() != self.arguments.len() {
@@ -559,6 +1008,7 @@ impl<'o> CudaKernelLaunch<'o> {
                     }
                 }
                 CudaKernelArgument::Scalar(value) => value.validate()?,
+                CudaKernelArgument::TensorMap(_) => {}
             }
         }
 
@@ -830,11 +1280,15 @@ pub(crate) mod tests {
 
     use pretty_assertions::assert_eq;
 
+    #[cfg(any(feature = "cutile", feature = "xla"))]
+    use serde_json::json;
+
     #[cfg(feature = "cutile")]
     use ryft_core::{Add, ArrayType, DataType, ReferenceRead, ReferenceWrite};
     #[cfg(feature = "cutile")]
     use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
 
+    use crate::ffi::CudaTensorMapDescriptor;
     use crate::tests::test_artifact;
 
     #[cfg(feature = "cutile")]
@@ -857,6 +1311,25 @@ pub(crate) mod tests {
         assert!(address > 2);
         let handle = NonNull::new(ptr::without_provenance_mut(address)).unwrap();
         CudaStream { handle, owner: PhantomData }
+    }
+
+    /// Supplies a tensor map with recognizable contents for metadata comparisons and mock driver calls.
+    pub(crate) fn test_tensor_map(address: usize) -> CudaTensorMap<'static> {
+        CudaTensorMap::new(
+            test_device_pointer(address),
+            CudaTensorMapDescriptor(std::array::from_fn(|index| index as u64)),
+        )
+    }
+
+    /// Supplies layouts that reach every documented limit.
+    pub(crate) fn largest_layouts() -> [CudaTensorMapLayout; 2] {
+        let extents = CudaTensorMapLayout::new(CudaScalarType::F32, [1 << 32; 5], [(1 << 40) - 16; 4], [8, 1, 1, 1, 1])
+            .with_swizzle(CudaTensorMapSwizzle::Bytes32)
+            .with_l2_promotion(CudaTensorMapL2Promotion::Bytes256)
+            .with_fill(CudaTensorMapFill::NaN);
+
+        // The driver rejects tiles beyond the size of shared memory, so only one dimension can have the largest extent.
+        [extents, CudaTensorMapLayout::new(CudaScalarType::F32, [256, 256], [1024], [4, 256])]
     }
 
     /// Binds the dense vectors of [`split_copy`] to two synthetic device addresses.
@@ -1112,6 +1585,269 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_cuda_tensor_map_swizzle_permute_offset() {
+        // Each entry is the position of the first chunks of successive groups of 128 bytes in units of 16 bytes.
+        let chunks = |swizzle: CudaTensorMapSwizzle, count: u32| {
+            let offsets = (0..8).map(|group| (0..count).map(|chunk| group * 128 + 16 * chunk).collect::<Vec<_>>());
+            let chunk = |offset: u32| swizzle.permute_offset(offset) % 128 / 16;
+            offsets.map(|offsets| offsets.into_iter().map(chunk).collect::<Vec<_>>()).collect::<Vec<_>>()
+        };
+        assert_eq!(chunks(CudaTensorMapSwizzle::None, 2), [[0, 1]; 8]);
+        assert_eq!(
+            chunks(CudaTensorMapSwizzle::Bytes32, 2),
+            [[0, 1], [1, 0], [0, 1], [1, 0], [0, 1], [1, 0], [0, 1], [1, 0]],
+        );
+        assert_eq!(
+            chunks(CudaTensorMapSwizzle::Bytes64, 4),
+            [
+                [0, 1, 2, 3],
+                [1, 0, 3, 2],
+                [2, 3, 0, 1],
+                [3, 2, 1, 0],
+                [0, 1, 2, 3],
+                [1, 0, 3, 2],
+                [2, 3, 0, 1],
+                [3, 2, 1, 0],
+            ],
+        );
+        assert_eq!(chunks(CudaTensorMapSwizzle::Bytes128, 8)[3], [3, 2, 1, 0, 7, 6, 5, 4]);
+
+        // The other bits do not change, and the documented formulas for rows agree.
+        for offset in 0..2_048u32 {
+            for (swizzle, span, divisor) in [
+                (CudaTensorMapSwizzle::Bytes32, 32, 4),
+                (CudaTensorMapSwizzle::Bytes64, 64, 2),
+                (CudaTensorMapSwizzle::Bytes128, 128, 1),
+            ] {
+                let (row, chunk) = (offset / span, offset % span / 16);
+                let expected = row * span + (chunk ^ (row / divisor % (span / 16))) * 16 + offset % 16;
+                assert_eq!(swizzle.permute_offset(offset), expected);
+                assert_eq!(swizzle.permute_offset(expected), offset);
+            }
+        }
+    }
+
+    #[test]
+    fn test_cuda_tensor_map_layout_new() {
+        assert_eq!(
+            CudaTensorMapLayout::new(CudaScalarType::F32, [64, 32], [256], [16, 8]),
+            CudaTensorMapLayout {
+                element_type: CudaScalarType::F32,
+                dimensions: [64, 32].into(),
+                strides: [256].into(),
+                tile: [16, 8].into(),
+                swizzle: CudaTensorMapSwizzle::None,
+                l2_promotion: CudaTensorMapL2Promotion::None,
+                fill: CudaTensorMapFill::Zero,
+            },
+        );
+    }
+
+    #[cfg(any(feature = "cutile", feature = "xla"))]
+    #[test]
+    fn test_cuda_tensor_map_layout_serde() {
+        let layout = CudaTensorMapLayout::new(CudaScalarType::BF16, [128, 32], [256], [64, 8])
+            .with_swizzle(CudaTensorMapSwizzle::Bytes128)
+            .with_l2_promotion(CudaTensorMapL2Promotion::Bytes64)
+            .with_fill(CudaTensorMapFill::NaN);
+        let encoded = json!({
+            "element_type": "BF16",
+            "dimensions": [128, 32],
+            "strides": [256],
+            "tile": [64, 8],
+            "swizzle": "Bytes128",
+            "l2_promotion": "Bytes64",
+            "fill": "NaN",
+        });
+        assert_eq!(serde_json::to_value(&layout).unwrap(), encoded);
+        assert_eq!(serde_json::from_value::<CudaTensorMapLayout>(encoded.clone()).unwrap(), layout);
+
+        let mut unknown = encoded;
+        unknown["address"] = 16.into();
+        assert!(serde_json::from_value::<CudaTensorMapLayout>(unknown).unwrap_err().is_data());
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    fn test_cuda_tensor_map_layout_validate_array() {
+        let layout = |dimensions: &[u64], strides: &[u64]| {
+            CudaTensorMapLayout::new(CudaScalarType::F32, dimensions, strides, vec![4; dimensions.len()])
+        };
+
+        // A dense array of shape `[4, 8, 16]` has row-major strides of 512 and 64 bytes and a size of 2,048 bytes.
+        let shape = [4, 8, 16];
+        for layout in [
+            layout(&[16, 8, 4], &[64, 512]),
+            layout(&[16, 4, 8], &[512, 64]),
+            layout(&[8, 4, 2], &[64, 512]),
+            layout(&[13, 8, 4], &[64, 512]),
+            layout(&[16, 1, 1], &[(1 << 40) - 16, (1 << 40) - 16]),
+        ] {
+            assert_eq!(layout.validate_array("f32", &shape), Ok(()));
+        }
+
+        for (layout, element_type, shape, expected) in [
+            (
+                layout(&[16, 8, 4], &[64]),
+                "f32",
+                &shape[..],
+                "the number of strides of a CUDA tensor map of rank 3 must be 2, got 1",
+            ),
+            (
+                layout(&[16, 8, 4], &[64, 512]),
+                "i32",
+                &shape[..],
+                "a CUDA tensor map of `f32` elements cannot describe an array of `i32` elements",
+            ),
+            (
+                layout(&[16, 32], &[64]),
+                "f32",
+                &shape[..],
+                "a CUDA tensor map of rank 2 cannot describe an array of rank 3",
+            ),
+            (
+                layout(&[17, 8, 4], &[64, 512]),
+                "f32",
+                &shape[..],
+                "a CUDA tensor map covers 2064 bytes, exceeding the 2048 bytes of its array",
+            ),
+            (
+                // A store of the last tile also writes the 12 bytes after the array.
+                layout(&[13], &[]),
+                "f32",
+                &[13],
+                "a CUDA tensor map covers 64 bytes, exceeding the 52 bytes of its array",
+            ),
+            (
+                layout(&[16, 8, 5], &[64, 512]),
+                "f32",
+                &shape[..],
+                "a CUDA tensor map covers 2560 bytes, exceeding the 2048 bytes of its array",
+            ),
+            (
+                layout(&[16, 8, 4], &[64, 528]),
+                "f32",
+                &shape[..],
+                "a CUDA tensor map covers 2096 bytes, exceeding the 2048 bytes of its array",
+            ),
+            (
+                layout(&[1 << 32; 5], &[(1 << 40) - 16; 4]),
+                "f32",
+                &[1; 5][..],
+                "a CUDA tensor map covers 18889465926822836305984 bytes, exceeding the 4 bytes of its array",
+            ),
+        ] {
+            assert!(
+                matches!(
+                    layout.validate_array(element_type, shape),
+                    Err(Error::InvalidArgument { ref message, .. }) if message == expected,
+                ),
+                "{:?}",
+                layout.validate_array(element_type, shape),
+            );
+        }
+    }
+
+    #[test]
+    fn test_cuda_tensor_map_layout_validate() {
+        let layout = |element_type| CudaTensorMapLayout::new(element_type, [64, 32], [256], [16, 8]);
+        for (element_type, format) in [
+            (CudaScalarType::U16, 1),
+            (CudaScalarType::U32, 2),
+            (CudaScalarType::I32, 3),
+            (CudaScalarType::U64, 4),
+            (CudaScalarType::I64, 5),
+            (CudaScalarType::F16, 6),
+            (CudaScalarType::F32, 7),
+            (CudaScalarType::F64, 8),
+            (CudaScalarType::BF16, 9),
+            (CudaScalarType::U8, 0),
+        ] {
+            assert_eq!(layout(element_type).validate(16), Ok(format));
+        }
+
+        for layout in largest_layouts() {
+            assert_eq!(layout.validate(16), Ok(7));
+        }
+
+        let matrix = |dimensions: [u64; 2], stride: u64, tile: [u32; 2]| {
+            CudaTensorMapLayout::new(CudaScalarType::F32, dimensions, [stride], tile)
+        };
+        let valid = matrix([64, 32], 256, [16, 8]);
+        for (layout, address, expected) in [
+            (layout(CudaScalarType::I8), 16, "CUDA tensor maps do not support `i8` elements"),
+            (
+                CudaTensorMapLayout::new(CudaScalarType::F32, [], [], []),
+                16,
+                "CUDA tensor maps support 1 to 5 dimensions, got 0",
+            ),
+            (
+                CudaTensorMapLayout::new(CudaScalarType::F32, [4; 6], [16; 5], [4; 6]),
+                16,
+                "CUDA tensor maps support 1 to 5 dimensions, got 6",
+            ),
+            (
+                CudaTensorMapLayout::new(CudaScalarType::F32, [64, 32], [4, 256], [16, 8]),
+                16,
+                "the number of strides of a CUDA tensor map of rank 2 must be 1, got 2",
+            ),
+            (
+                CudaTensorMapLayout::new(CudaScalarType::F32, [64, 32], [256], [16]),
+                16,
+                "the number of tile dimensions of a CUDA tensor map of rank 2 must be 2, got 1",
+            ),
+            (
+                layout(CudaScalarType::U32).with_fill(CudaTensorMapFill::NaN),
+                16,
+                "a CUDA tensor map with NaN fill requires floating-point elements, got `u32`",
+            ),
+            (valid.clone(), 8, "a CUDA tensor map requires an array aligned to 16 bytes"),
+            (matrix([64, 0], 256, [16, 8]), 16, "CUDA tensor map dimension 1 must be between 1 and 2^32, got 0"),
+            (
+                matrix([(1 << 32) + 1, 32], 256, [16, 8]),
+                16,
+                "CUDA tensor map dimension 0 must be between 1 and 2^32, got 4294967297",
+            ),
+            (
+                matrix([64, 32], 260, [16, 8]),
+                16,
+                "the stride of CUDA tensor map dimension 1 must be a multiple of 16 bytes below 2^40, got 260",
+            ),
+            (
+                matrix([64, 32], 1 << 40, [16, 8]),
+                16,
+                "the stride of CUDA tensor map dimension 1 must be a multiple of 16 bytes below 2^40, got \
+                 1099511627776",
+            ),
+            (
+                matrix([64, 32], 256, [16, 257]),
+                16,
+                "CUDA tensor map tile dimension 1 must be between 1 and 256, got 257",
+            ),
+            (
+                matrix([64, 32], 256, [3, 8]),
+                16,
+                "the innermost dimension of a CUDA tensor map tile must span a multiple of 16 bytes, got 12",
+            ),
+            (
+                valid.with_swizzle(CudaTensorMapSwizzle::Bytes32),
+                16,
+                "the innermost dimension of a CUDA tensor map tile spans 64 bytes, exceeding its 32-byte swizzle",
+            ),
+        ] {
+            assert!(
+                matches!(layout.validate(address), Err(Error::InvalidArgument { message, .. }) if message == expected),
+                "{expected}",
+            );
+        }
+    }
+
+    #[test]
+    fn test_cuda_tensor_map_pointer() {
+        assert_eq!(test_tensor_map(32).pointer(), test_device_pointer(32));
+    }
+
+    #[test]
     fn test_cuda_kernel_argument_type() {
         let pointer = test_device_pointer(32);
         assert_eq!(CudaKernelArgument::DevicePointer(pointer).r#type(), CudaKernelParameterType::DevicePointer);
@@ -1119,6 +1855,15 @@ pub(crate) mod tests {
             CudaKernelArgument::Scalar(CudaScalarValue::I32(-1)).r#type(),
             CudaKernelParameterType::Scalar(CudaScalarType::I32),
         );
+        assert_eq!(CudaKernelArgument::TensorMap(test_tensor_map(32)).r#type(), CudaKernelParameterType::TensorMap);
+    }
+
+    #[test]
+    fn test_cuda_kernel_argument_device_pointer() {
+        let pointer = test_device_pointer(32);
+        assert_eq!(CudaKernelArgument::DevicePointer(pointer).device_pointer(), Some(pointer));
+        assert_eq!(CudaKernelArgument::Scalar(CudaScalarValue::U64(32)).device_pointer(), None);
+        assert_eq!(CudaKernelArgument::TensorMap(test_tensor_map(32)).device_pointer(), Some(pointer));
     }
 
     #[test]
@@ -1180,6 +1925,12 @@ pub(crate) mod tests {
             CudaKernelArgument::Scalar(CudaScalarValue::F64(f64::from_bits(0x7ff8_1234_5678_9abc))),
             0x7ff8_1234_5678_9abcu64,
         );
+
+        let map = test_tensor_map(32);
+        check_argument(CudaKernelArgument::TensorMap(map), map.descriptor);
+
+        // Launches without tensor maps also pay for this size.
+        assert_eq!(size_of::<CudaKernelArgument>(), 144);
     }
 
     #[test]
@@ -1190,6 +1941,8 @@ pub(crate) mod tests {
             CudaKernelArgument::from(CudaScalarValue::U8(9)),
             CudaKernelArgument::Scalar(CudaScalarValue::U8(9)),
         );
+        let map = test_tensor_map(32);
+        assert_eq!(CudaKernelArgument::from(map), CudaKernelArgument::TensorMap(map));
         assert_eq!(CudaKernelArgument::from(true), CudaKernelArgument::Scalar(CudaScalarValue::Bool(true)));
         assert_eq!(CudaKernelArgument::from(-8i8), CudaKernelArgument::Scalar(CudaScalarValue::I8(-8)));
         assert_eq!(CudaKernelArgument::from(-16i16), CudaKernelArgument::Scalar(CudaScalarValue::I16(-16)));
@@ -1324,6 +2077,16 @@ pub(crate) mod tests {
             launch.validate(&artifact),
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA kernel `test_kernel` parameter 0 expects `f16` but received `bf16`",
+        ));
+
+        // A descriptor in device memory is an ordinary array and cannot replace one passed by value.
+        let artifact = test_artifact(vec![CudaKernelParameterType::TensorMap]);
+        assert_eq!(CudaKernelLaunch::new(test_stream(16), [test_tensor_map(32).into()]).validate(&artifact), Ok(()));
+        assert!(matches!(
+            CudaKernelLaunch::new(test_stream(16), [test_device_pointer(32).into()]).validate(&artifact),
+            Err(Error::InvalidArgument { message, .. })
+                if message ==
+                    "CUDA kernel `test_kernel` parameter 0 expects `tensor_map` but received `device_pointer`",
         ));
     }
 

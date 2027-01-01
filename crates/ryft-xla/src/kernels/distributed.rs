@@ -9,9 +9,9 @@
 //! caller's inputs. [`DistributedKernel::execute_async`] returns an [`Execution`] whose await returns the output arrays
 //! once every participant completes the collective readiness barrier. [`DistributedKernelOptions`] bounds the byte
 //! budget, chunk size, coordination timeout, and round count for each coordinator. Before native submission,
-//! [`ClientKernelExtension::validate_kernel_participants`] checks that every device in the local mesh belongs to
-//! the submitting process and is addressable by its client. [`DistributedKernelError`] reports configuration,
-//! coordination, transfer, and execution failures.
+//! [`ClientKernelExtension::validate_kernel_participants`] checks that the device of the local mesh belongs to the
+//! submitting process and is addressable by its client. [`DistributedKernelError`] reports configuration, coordination,
+//! transfer, and execution failures.
 
 use std::fmt::{Debug, Formatter};
 use std::hash::{Hash, Hasher};

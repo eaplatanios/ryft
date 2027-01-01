@@ -50,12 +50,14 @@ denied-lints = [
 #  selects and loads its actual plugin, including after a documentation build in the same target directory.
 
 # The facade re-exports whole crates, which rustdoc lists on its index page instead of giving them pages of their own.
-# `cutile` enables `cuda`, so the index must link to `ryft_cuda`.
+# Both `cutile` and `ptx` enable `cuda`, so the index must link to `ryft_cuda`.
+# Document `ryft-sequences` directly. Enabling it on the facade would pull in blanket implementations from
+# the dependencies of `tokenizers` and exceed the site budget.
 [[packages]]
 name = "ryft"
 features = [
-  "checkpoints", "datasets", "optimizers", "cutile", "mosaic", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal",
-  "mps",
+  "checkpoints", "datasets", "optimizers", "cutile", "ptx", "mosaic", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron",
+  "metal", "mps",
 ]
 pages = true
 gated-texts = [
@@ -76,15 +78,15 @@ gated-pages = [
 
 [[packages]]
 name = "ryft-core"
-features = ["hugging-face", "object-store"]
+features = ["hugging-face", "object-store", "s3"]
 pages = true
 gated-pages = ["ryft_core/filesystems/hugging_face/index.html", "ryft_core/filesystems/objects/index.html"]
 
 [[packages]]
 name = "ryft-cuda"
-features = ["xla", "cutile", "cuda-12", "cuda-13"]
+features = ["xla", "cutile", "ptx", "cuda-12", "cuda-13"]
 pages = true
-gated-pages = ["ryft_cuda/xla/index.html", "ryft_cuda/kernels/cutile/index.html"]
+gated-pages = ["ryft_cuda/xla/index.html", "ryft_cuda/kernels/cutile/index.html", "ryft_cuda/kernels/ptx/index.html"]
 
 [[packages]]
 name = "ryft-datasets"

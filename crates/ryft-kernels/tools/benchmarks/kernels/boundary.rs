@@ -111,7 +111,7 @@ fn samples() -> [Sample; 3] {
 }
 
 /// The ordinary XLA and scores-only callers share all operations surrounding the score dot.
-fn decode<T>(inputs: &[T], score: impl FnOnce(T, T) -> Result<T, ProgramError>) -> Result<T, ProgramError>
+pub(super) fn decode<T>(inputs: &[T], score: impl FnOnce(T, T) -> Result<T, ProgramError>) -> Result<T, ProgramError>
 where
     T: Typed<Type = ArrayType>
         + Gather
@@ -163,7 +163,7 @@ where
 }
 
 /// Batched ordinary dot with the same accumulation and scale as the explicit call.
-fn ordinary_scores<T: Dot + Mul + FillLike>(query: T, key: T) -> Result<T, ProgramError> {
+pub(super) fn ordinary_scores<T: Dot + Mul + FillLike>(query: T, key: T) -> Result<T, ProgramError> {
     let dimensions = DotDimensionNumbers::new(vec![3], vec![3], vec![0, 1], vec![0, 1]);
     let dot = query.dot_with_accumulation_type(&key, &dimensions, DataType::F32)?;
     dot.mul(&dot.fill_like(128.0f32.sqrt().recip())?)

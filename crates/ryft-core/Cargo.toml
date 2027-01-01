@@ -16,7 +16,7 @@ license.workspace = true
 include.workspace = true
 
 [package.metadata.docs.rs]
-features = ["hugging-face", "object-store"]
+features = ["hugging-face", "object-store", "s3"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [package.metadata.release]
@@ -75,3 +75,4 @@ hugging-face = [
     "tokio/time",
 ]
 object-store = ["dep:futures-util", "dep:object_store", "dep:tokio"]
+s3 = ["object-store", "object_store/aws"]

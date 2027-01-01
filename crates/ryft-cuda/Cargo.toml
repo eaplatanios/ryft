@@ -25,7 +25,7 @@ include = [
 ]
 
 [package.metadata.docs.rs]
-features = ["xla", "cutile", "cuda-12", "cuda-13"]
+features = ["xla", "cutile", "ptx", "cuda-12", "cuda-13"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [package.metadata.release]
@@ -37,7 +37,7 @@ pre-release-replacements = [
 
 [features]
 default = []
-collectives = ["dep:ryft-core", "dep:ryft-kernels"]
+collectives = ["kernels"]
 cutile = [
     "collectives",
     "dep:ryft-macros",
@@ -49,6 +49,8 @@ cutile = [
     "dep:serde_json",
     "dep:tempfile",
 ]
+kernels = ["dep:ryft-core", "dep:ryft-kernels", "dep:ryft-macros"]
+ptx = ["dep:hex", "dep:libc", "dep:process-wrap", "dep:tempfile"]
 xla = ["collectives", "dep:ryft-pjrt", "dep:ryft-xla", "dep:hex", "dep:serde", "dep:serde_json"]
 cuda-12 = ["xla", "ryft-xla/cuda-12"]
 cuda-13 = ["xla", "ryft-xla/cuda-13"]

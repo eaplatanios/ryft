@@ -32,20 +32,20 @@ use ryft_core::{
     Cast, CollectiveOptions, Compare, CompositeJvpRule, CompositeOperation, ConstantOperation, Context,
     CotangentAccumulator, CustomCallOperation, CustomRuleSource, DataType, DeviceMesh, DifferentiableOperation,
     DifferentiableType, DifferentiationContext, DifferentiationDriver, DifferentiationDual, DifferentiationError,
-    DifferentiationPolicy, DifferentiationRule, DimensionValue, DimensionVariable, DiskCache, Domain,
-    DynamicUpdateSlice, EffectClass, EffectClasses, Effects, ElementwiseDerivativeAlignment, Fill, FlatProgram,
-    InputRegionProvenance, Instruction, InterpretableOperation, InterpretationDriver, LogicalMesh, MaybeZero,
-    MeshAxisType, MeshContext, NamedAxes, NamedAxis, Operation as CoreOperation, OperationBoundaryPruning,
-    OperationFoldOutput, OperationProvider, OutputRegionProvenance, ParallelAllGather, ParallelAllGatherOutputVariance,
-    ParallelPermute, ParallelReduce, ParallelReduceOperation, PartialEvaluationContext, PartialEvaluationDriver,
-    PartialEvaluationValue, PartialValue, PartiallyEvaluatableOperation, Placeholder, Program, ProgramBuilder,
-    ProgramError, Provenance, RecursiveBatchingDriver, ReductionKind, ReferenceAccessDescriptor, ReferenceAccessMode,
-    ReferenceAccessOperation, ReferenceDischargeContext, ReferenceDischargeDriver, ReferenceDischargePolicy,
-    ReferenceDischargeValue, ReferenceDischargeableOperation, ReferencePlacement, Region, RegionArena, RegionDataFlow,
-    RegionId, RegionInterface, RegionLiveness, RegionRef, RegionRole, RegionSlot, Reshape, Select, ShardMapBoundary,
-    ShardMapOperation, Sharding, ShardingDimension, Slice, StagingContext, Tracer, TracingContext,
-    TransposableOperation, TranspositionContext, TranspositionDriver, Type as CoreType, TypeError,
-    TypeIdentityRenaming, Typed, TypedProgram, Value, ValueProjection, ZeroOperation,
+    DifferentiationPolicy, DimensionValue, DimensionVariable, DiskCache, Domain, DynamicUpdateSlice, EffectClass,
+    Effects, ElementwiseDerivativeAlignment, Fill, FlatProgram, InputRegionProvenance, Instruction,
+    InterpretableOperation, InterpretationDriver, LogicalMesh, MaybeZero, MeshAxisType, MeshContext, NamedAxes,
+    NamedAxis, Operation as CoreOperation, OperationBoundaryPruning, OperationFoldOutput, OperationProvider,
+    OutputRegionProvenance, ParallelAllGather, ParallelAllGatherOutputVariance, ParallelPermute, ParallelReduce,
+    PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartialValue,
+    PartiallyEvaluatableOperation, Placeholder, Program, ProgramBuilder, ProgramError, Provenance,
+    RecursiveBatchingDriver, ReductionKind, ReferenceAccessDescriptor, ReferenceAccessMode, ReferenceAccessOperation,
+    ReferenceDischargeContext, ReferenceDischargeDriver, ReferenceDischargePolicy, ReferenceDischargeValue,
+    ReferenceDischargeableOperation, Region, RegionArena, RegionDataFlow, RegionId, RegionInterface, RegionLiveness,
+    RegionRef, RegionRole, RegionSlot, Reshape, Select, ShardMapBoundary, ShardMapOperation, Sharding,
+    ShardingDimension, Slice, StagingContext, Tracer, TracingContext, TransposableOperation, TranspositionContext,
+    TranspositionDriver, Type as CoreType, TypeError, TypeIdentityRenaming, Typed, TypedProgram, Value,
+    ValueProjection, ZeroOperation,
 };
 use ryft_kernels::{
     KernelBatch, KernelCall, KernelCallContext, KernelCallOperation, KernelCallOperationFamily, KernelCompiler,
@@ -621,33 +621,13 @@ where
                 });
             }
 
-            // The effects of a verified body stay in the arrays of its own call, so a known call can also run ahead
-            // of ordered work that is already residual (e.g., the pushforward of an earlier kernel). The default rule
-            // orders all effects, so fold such a call here and leave every other reason for deferring it to that rule.
-            let effects = call.effects().summary().union(driver.region(0)?.effects());
-            let is_specialization =
-                context.reference_placement() == ReferencePlacement::Stage && context.parent().is_eager();
-            if self.peers.is_none()
-                && KernelEffects::from(effects) == KernelEffects::Local
-                && context.can_fold_effects(EffectClasses::NONE)
-                && context.allow_effect_folding()
-                && context.allow_copy_folding()
-                && !is_specialization
-                && let Some(known) = inputs.iter().map(|input| input.as_known().cloned()).collect::<Option<Vec<_>>>()
-            {
-                let outputs = context.parent().bind(self.clone(), driver.region_programs(), &known)?;
-                let outputs = outputs.into_iter().map(|output| context.known_value(output)).collect();
-                return if inputs.iter().any(|input| input.declared_type().is_some()) {
-                    PartialEvaluationValue::with_declared_output_types(outputs, &output_types)
-                } else {
-                    Ok(outputs)
-                };
+            if self.peers.is_none() {
+                let regions = driver.region_programs();
+                return call.fold_or_residualize_in_family(self.clone(), regions, context, inputs, &output_types);
             }
         }
 
-        // A call whose inputs are all known runs on the known side. A staging known side records the call in its outer
-        // program, and an eager one executes it through its compiler binding. Linearization relies on this, because the
-        // primal outputs of a composite whose forward rule calls a kernel must be known.
+        // A kernel with peers exchanges data with other devices, so it keeps its order with respect to all effects.
         context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
     }
 }
@@ -981,87 +961,7 @@ impl<
         inputs: &[DifferentiationDual<C::Value>],
     ) -> Result<Vec<DifferentiationDual<C::Value>>, DifferentiationError> {
         let call = self.differentiable_call()?;
-        call.validate_region_count(driver.region_count())?;
-
-        // A structural zero needs no buffer. The body differentiates reads of an unselected input as constants.
-        let primals = inputs.iter().map(|input| input.primal().clone()).collect::<Vec<_>>();
-        let (indices, tangents): (Vec<_>, Vec<_>) = inputs
-            .iter()
-            .enumerate()
-            .filter_map(|(index, input)| Some((index, input.tangent().as_value()?.clone())))
-            .unzip();
-
-        // One fused launch computes the primal outputs and their tangents together. That call cannot be divided later,
-        // so tangents that wait for their own inputs or for transposition need a launch of their own. Rematerialization
-        // is why the contexts alone do not decide this, because it derives its body in one context before dividing it.
-        let is_fused = context.rule() == DifferentiationRule::Jvp && std::ptr::eq(context.primal(), context.tangent());
-        let live = call
-            .parameter_output_types()
-            .map(|r#type| Ok(!r#type.tangent()?.is_zero_space()))
-            .collect::<Result<Vec<_>, DifferentiationError>>()?;
-        if indices.is_empty() || !live.contains(&true) {
-            let outputs = context.primal().bind(self.clone(), driver.region_programs(), &primals)?;
-            return outputs.into_iter().map(DifferentiationDual::new_with_zero_tangent).collect();
-        }
-
-        // Staging can defer verification to the consumer of the call, whose ordered assertion then keeps a failure
-        // observable. A derivative accepts only effects on the kernel's own arrays, so the proof must exist here.
-        let definition = definition_from_body(call, driver.region(0)?).map_err(ProgramError::custom)?;
-        let verified = definition.verify().map_err(unsupported_derivative)?;
-
-        // Some bodies only support separate launches (e.g., a tile load with a runtime bounds check). Any other error
-        // does not depend on the number of launches.
-        let jvp = match is_fused.then(|| verified.jvp(&indices)) {
-            Some(Ok(jvp)) => Some(jvp),
-            None
-            | Some(Err(
-                KernelTransformError::Unsupported { .. }
-                | KernelTransformError::Kernel(
-                    KernelError::UnsupportedOperation { .. }
-                    | KernelError::Program(ProgramError::UnsupportedOperation { .. }),
-                )
-                | KernelTransformError::Differentiation(DifferentiationError::Program(
-                    ProgramError::UnsupportedOperation { .. },
-                )),
-            )) => None,
-            Some(Err(error)) => return Err(unsupported_derivative(error)),
-        };
-
-        let (outputs, tangents) = if let Some(jvp) = jvp {
-            let mut outputs = context.primal().call_kernel(&jvp, &[primals, tangents].concat())?;
-            check_count!("output", outputs, jvp.operation().parameter_output_types().count(), ProgramError);
-
-            let tangents = outputs.split_off(live.len());
-            (outputs, tangents)
-        } else {
-            // An eager context executes the primal call immediately, so report an unsupported derivative first.
-            let pushforward = verified.pushforward(&indices).map_err(unsupported_derivative)?;
-            pushforward.verify().map_err(unsupported_derivative)?;
-            let outputs = context.primal().bind(self.clone(), driver.region_programs(), &primals)?;
-
-            // The pushforward recomputes the intermediate values that it needs, so only the primal inputs are saved.
-            let mut arguments =
-                primals.into_iter().map(|primal| context.primal_to_tangent(primal)).collect::<Result<Vec<_>, _>>()?;
-            arguments.extend(tangents);
-            let tangents = context.tangent().call_kernel(&pushforward, &arguments)?;
-
-            // An eager primal output has the placement of its session, which the staged tangent call does not know.
-            let tangents = outputs
-                .iter()
-                .zip(&live)
-                .filter_map(|(output, live)| live.then_some(output))
-                .zip(tangents)
-                .map(|(output, tangent)| {
-                    let target = output.r#type().tangent()?;
-                    let tangent = tangent.into_projected()?;
-                    Ok(C::Value::from_projected(tangent.align_tangent(<&ArrayType>::try_from(&target)?, &tangent)?))
-                })
-                .collect::<Result<Vec<_>, DifferentiationError>>()?;
-
-            (outputs, tangents)
-        };
-
-        DifferentiationDual::from_live_tangents(outputs, tangents, &live)
+        call.jvp_in_family(self.clone().into(), context, driver, inputs, definition_from_body)
     }
 }
 
@@ -1075,68 +975,7 @@ impl TransposableOperation<Constant, Operation> for KernelOperation {
         accumulators: &[CotangentAccumulator],
     ) -> Result<(), DifferentiationError> {
         let call = self.differentiable_call()?;
-        call.validate_region_count(driver.region_count())?;
-        check_count!("input", inputs, call.input_types().len(), ProgramError);
-        check_count!("output", outputs, call.parameter_output_types().count(), ProgramError);
-        check_count!("accumulator", accumulators, inputs.len(), DifferentiationError);
-
-        // With no destination, only the checks of the call and its body matter. They need no output cotangents.
-        let body = driver.region(0)?;
-        let outputs = if accumulators.iter().any(CotangentAccumulator::is_needed) { outputs } else { &[] };
-        let (output_indices, seeds): (Vec<_>, Vec<_>) = outputs
-            .iter()
-            .enumerate()
-            .filter_map(|(index, output)| Some((index, output.as_value()?.clone())))
-            .unzip();
-        if seeds.is_empty()
-            && KernelEffects::from(call.effects().summary().union(body.effects())) == KernelEffects::Local
-        {
-            return Ok(());
-        }
-
-        // Select every unknown input, even one whose cotangent is ignored. The call only has to be linear in all of
-        // them together, and an unknown input has no value that the transposed call could take in its place.
-        let mut input_indices = Vec::new();
-        let mut arguments = Vec::new();
-        for (index, input) in inputs.iter().enumerate() {
-            match input {
-                PartialValue::Known(value) => arguments.push(value.clone()),
-                PartialValue::Unknown(r#type) if r#type.cotangent()?.is_zero_space() => {
-                    return Err(ProgramError::UnsupportedOperation {
-                        message: format!(
-                            "kernel call cannot be transposed because input {index} of type `{type}` is unknown and \
-                             has no cotangent, so transpose the program only with respect to inputs that this value \
-                             does not depend on",
-                        ),
-                    }
-                    .into());
-                }
-                PartialValue::Unknown(_) => input_indices.push(index),
-            }
-        }
-        arguments.extend(seeds);
-
-        let definition = definition_from_body(call, body).map_err(ProgramError::custom)?;
-        let verified = definition.verify().map_err(unsupported_derivative)?;
-        let transposed = verified.transpose(&input_indices, &output_indices).map_err(unsupported_derivative)?;
-        let cotangents =
-            transposed.apply(&**context, &arguments, |definition, inputs| context.call_kernel(definition, inputs))?;
-        check_count!("output", cotangents, input_indices.len(), ProgramError);
-
-        // The checks have been staged. Keep the input cotangents structural zeros so earlier rules can skip them.
-        if output_indices.is_empty() {
-            return Ok(());
-        }
-
-        for (index, cotangent) in input_indices.into_iter().zip(cotangents) {
-            if accumulators[index].is_needed() {
-                let target = inputs[index].r#type().cotangent()?;
-                let cotangent = place_cotangent(context, cotangent, &target)?;
-                accumulators[index].accumulate(context, MaybeZero::Value(cotangent))?;
-            }
-        }
-
-        Ok(())
+        call.transpose_in_family(context, driver, inputs, outputs, accumulators, definition_from_body)
     }
 }
 
@@ -1838,6 +1677,10 @@ impl<Extension: PortableKernelExtension + Into<KernelExtension>> PeerKernelBindi
     /// a signal. No device may return from the call while another one can still access its buffers. If the protocol
     /// does not ensure this by itself, it [requires a final rendezvous](PeerProtocol::requires_final_rendezvous).
     ///
+    /// If the devices of the mesh belong to several processes, one device cannot use the ordinary address of a buffer
+    /// on another one. The custom call must then only access outputs of other devices, which `collective_outputs`
+    /// lists together with the counters, and must return an error if a device cannot map the memory of another one.
+    ///
     /// # Parameters
     ///
     ///   - `protocol`: Verified protocol that the native compiler implements.
@@ -1850,8 +1693,7 @@ impl<Extension: PortableKernelExtension + Into<KernelExtension>> PeerKernelBindi
     /// # Errors
     ///
     /// Rejects unchecked protocols, unsupported bindings, empty counter allocations, collective outputs that are
-    /// repeated, unordered or out of range, and meshes other than a single manual axis in contiguous device order
-    /// on process zero.
+    /// repeated, unordered or out of range, and meshes other than a single manual axis in contiguous device order.
     pub unsafe fn new<const N: usize>(
         protocol: &PeerProtocol<'_, N, Extension>,
         mut binding: KernelCompilerBinding,
@@ -1867,14 +1709,10 @@ impl<Extension: PortableKernelExtension + Into<KernelExtension>> PeerKernelBindi
         }
 
         if !matches!(mesh.logical_mesh().axes(), [axis] if axis.r#type() == MeshAxisType::Manual)
-            || mesh
-                .devices()
-                .iter()
-                .enumerate()
-                .any(|(index, device)| device.id() != index || device.process_index() != 0)
+            || mesh.devices().iter().enumerate().any(|(index, device)| device.id() != index)
         {
             return Err(KernelCallError::Invalid {
-                message: "native peers require one manual axis in contiguous device order on process zero".into(),
+                message: "native peers require one manual axis in contiguous device order".into(),
             });
         }
 
@@ -1996,9 +1834,9 @@ impl PeerKernelCall {
     ) -> Result<(), KernelCallError> {
         let logical = self.mesh.logical_mesh();
         let axis = logical.axes()[0].name();
-        if facts.local_mesh.as_ref() != Some(&self.mesh) || definition.semantic_key()? != self.definition {
+        if facts.participating_mesh.as_ref() != Some(&self.mesh) || definition.semantic_key()? != self.definition {
             return Err(KernelCallError::Invalid {
-                message: "native peer call requires its original kernel and addressable device mesh".into(),
+                message: "native peer call requires its original kernel and participating device mesh".into(),
             });
         }
 
@@ -2095,9 +1933,9 @@ pub struct KernelExecutionFacts {
     /// Actual selected devices, preserving mesh order and multiplicity.
     devices: Vec<KernelDeviceFacts>,
 
-    /// Selected mesh when a live session owns all of its devices, or `None` for facts that were supplied by hand or
-    /// span processes.
-    local_mesh: Option<DeviceMesh>,
+    /// Selected mesh if the process of a live session [participates](Target::is_participating_mesh) in it, or `None`
+    /// otherwise and for facts that were supplied by hand.
+    participating_mesh: Option<DeviceMesh>,
 }
 
 impl KernelExecutionFacts {
@@ -2129,7 +1967,7 @@ impl KernelExecutionFacts {
             has_ffi_extension,
             attributes,
             devices,
-            local_mesh: None,
+            participating_mesh: None,
         }
     }
 
@@ -2157,7 +1995,7 @@ impl KernelExecutionFacts {
             has_ffi_extension: target.has_ffi_extension(),
             attributes: target.attributes().clone(),
             devices,
-            local_mesh: target.is_fully_addressable_single_process_mesh(mesh).then(|| mesh.clone()),
+            participating_mesh: target.is_participating_mesh(mesh).then(|| mesh.clone()),
         })
     }
 
@@ -3692,46 +3530,6 @@ pub(super) fn definition_from_body(
     KernelDefinition::new(operation.clone(), body)
 }
 
-/// Returns the error for a kernel call that has no automatic derivative because of `error`.
-fn unsupported_derivative<E: Into<KernelTransformError>>(error: E) -> DifferentiationError {
-    let reason = match error.into() {
-        KernelTransformError::Unsupported { message } => message,
-        error => error.to_string(),
-    };
-
-    ProgramError::UnsupportedOperation {
-        message: format!("{reason} (use an explicit kernel derivative or a pure fallback instead)"),
-    }
-    .into()
-}
-
-/// Converts a `cotangent` that a transposed kernel call returned to `target`, which is the cotangent type of the input
-/// that it belongs to. All outputs of a kernel call vary over every manual axis that any of its inputs varies over, and
-/// they carry no other placement.
-fn place_cotangent(
-    context: &TracingContext<Constant, Operation>,
-    mut cotangent: Tracer<TracingContext<Constant, Operation>>,
-    target: &Type,
-) -> Result<Tracer<TracingContext<Constant, Operation>>, DifferentiationError> {
-    let target = <&ArrayType>::try_from(target)?;
-
-    // Each shard along an axis over which the input does not vary holds one contribution to its cotangent. The
-    // transposition rule of `CallOperation` sums the cotangents of its inputs in the same way.
-    let sharding = <&ArrayType>::try_from(cotangent.r#type().as_ref())?.sharding().cloned();
-    if let Some(sharding) = sharding {
-        for axis in sharding.varying_manual_axes() {
-            if !target.sharding().is_some_and(|target| target.varying_manual_axes().contains(axis)) {
-                let sum =
-                    ParallelReduceOperation::new(ReductionKind::Sum, axis.clone()).with_mesh(sharding.mesh().clone());
-                cotangent = context.bind(ArrayOperation::from(sum), vec![], &[cotangent])?.remove(0);
-            }
-        }
-    }
-
-    let cotangent = ValueProjection::<ArrayType>::into_projected(cotangent)?;
-    Ok(cotangent.unalign_cotangent(target)?.into_value())
-}
-
 /// Encodes a pair of binary key components with little-endian 64-bit length prefixes so that distinct partitions
 /// never collide.
 fn encode_length_prefixed_pair(first: &[u8], second: &[u8]) -> Vec<u8> {
@@ -3797,6 +3595,7 @@ pub(super) mod tests {
     use crate::lowering::rules::tests::DefaultLoweringRule;
     use crate::lowering::tests::test_manual_mesh;
     use crate::operations::composites::tests::SquareLoweringRule;
+    use crate::sessions::targets::tests::target;
     use crate::tests::{
         ADD_ONE_CUSTOM_CALL_TARGET, cpu_client, ensure_add_one_handler_registered, execution_client, hash_of,
     };
@@ -9222,11 +9021,16 @@ pub(super) mod tests {
         let unverified = unsafe { kernel.unverified_protocol(options.mesh(), [&steps, &steps]) }?;
         check(&unverified, compiler, 3, message);
 
-        // The handler maps ranks to consecutive local devices.
+        // The devices can belong to several processes, but the handler requires consecutive identifiers.
+        let devices = vec![Device::new(0, 0), Device::new(1, 1)];
+        let shared = DeviceMesh::new(options.mesh().logical_mesh().clone(), devices)?;
+        let protocol = kernel.verify_protocol(&shared, [&steps, &steps])?;
+        // SAFETY: Nothing submits this protocol for execution.
+        assert!(unsafe { PeerKernelBinding::new(&protocol, compiler.clone(), 3, &[0, 1]) }.is_ok());
         let devices = options.mesh().devices().iter().rev().cloned().collect();
         let reversed = DeviceMesh::new(options.mesh().logical_mesh().clone(), devices)?;
         let protocol = kernel.verify_protocol(&reversed, [&steps, &steps])?;
-        let message = "native peers require one manual axis in contiguous device order on process zero";
+        let message = "native peers require one manual axis in contiguous device order";
         check(&protocol, compiler, 3, message);
 
         #[kernel(crate = "ryft_kernels")]
@@ -9338,7 +9142,7 @@ pub(super) mod tests {
         let devices = options.mesh().devices().iter().rev().cloned().collect();
         let reversed = DeviceMesh::new(options.mesh().logical_mesh().clone(), devices)?;
         let reversed = CompilationOptions::new(reversed).with_kernel_compiler_binding(native.binding().clone());
-        check(&program, &reversed, "native peer call requires its original kernel and addressable device mesh");
+        check(&program, &reversed, "native peer call requires its original kernel and participating device mesh");
 
         // Two calls in one executable could rendezvous in different orders.
         let twice = trace_peer_call(&kernel, |context, inputs| {
@@ -10541,7 +10345,7 @@ pub(super) mod tests {
                 has_ffi_extension: true,
                 attributes: BTreeMap::from([("driver".to_owned(), PjrtValue::I64(570))]),
                 devices: vec![gpu_device(), KernelDeviceFacts::new("other", BTreeMap::new())],
-                local_mesh: None,
+                participating_mesh: None,
             },
         );
     }
@@ -10578,6 +10382,22 @@ pub(super) mod tests {
                 message: format!("kernel execution device {} is not visible to the live client", usize::MAX),
             },
         );
+    }
+
+    #[test]
+    fn test_kernel_execution_facts_from_target_several_processes() {
+        let target = target(&[(0, 0, "cpu"), (1, 0, "cpu"), (2, 1, "cpu"), (3, 1, "cpu")]);
+        let participating_mesh = |devices: [Device; 2]| {
+            let mesh = DeviceMesh::new(test_manual_mesh("device", 2), devices.to_vec()).unwrap();
+            let facts = KernelExecutionFacts::from_target(&target, &mesh).unwrap();
+            assert!(facts.participating_mesh.as_ref().is_none_or(|participating| participating == &mesh));
+            facts.participating_mesh.is_some()
+        };
+        let [first, second, third, fourth] =
+            [(0, 0), (1, 0), (2, 1), (3, 1)].map(|(id, process)| Device::new(id, process));
+        assert!(participating_mesh([first, second]));
+        assert!(participating_mesh([second, third]));
+        assert!(!participating_mesh([third, fourth]));
     }
 
     #[test]

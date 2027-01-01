@@ -90,8 +90,9 @@
 //! elects its issuing thread. In a pair, the thread that issues tensor memory products belongs to the first block.
 //! With 256 threads, the first 128 run the product ring and the other 128 store the preceding tile. With 192 threads
 //! per block, one block or a pair can run a separate copy of the program for each of the three roles, as `streams`
-//! describes. The split-product schedule of `dual` uses 448 threads per block and divides them among pointwise work, a
-//! reduction and the issuing warps.
+//! describes. The split-product schedule of `dual` defaults to 448 threads per block. A verified
+//! [warp layout](WarpLayout) locates the pointwise work, reduction and issuing warps. Contiguous
+//! groups of warps with equal register limits can execute their roles on separate control paths.
 //!
 //! # Where Values Live
 //!
@@ -235,6 +236,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::mem::replace;
 use std::num::NonZeroU32;
 use std::ops::Range;
 use std::rc::Rc;
@@ -248,6 +250,7 @@ use ryft_core::{
 use ryft_kernels::{
     GridExecution, KernelExtension, KernelOperation, KernelParameterAccess, KernelSchedule, VerifiedKernel,
 };
+use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
 use ryft_mlir::dialects::builtin::VectorTypeDimension;
 use ryft_mlir::dialects::{arith, llvm, memref, nvvm, scf};
 use ryft_mlir::{
@@ -256,22 +259,29 @@ use ryft_mlir::{
 };
 
 use crate::kernels::gpu::lowering::allocations::tmem_operation;
+use crate::kernels::gpu::lowering::claims::{InputClaim, Progress};
 use crate::kernels::gpu::lowering::dual::DualProducts;
 use crate::kernels::gpu::lowering::memory::{BulkStore, CopyRole, CopyToken, TmaCopyPlan};
-use crate::kernels::gpu::lowering::module::{TmaWindow, element_type};
+use crate::kernels::gpu::lowering::module::{TmaWindow, build, element_type, register_limit};
+use crate::kernels::gpu::lowering::packed_store::PackedStore;
+use crate::kernels::gpu::lowering::peers::PeerSteps;
 use crate::kernels::gpu::lowering::pipeline::{MatrixCopy, Pipeline, PipelineLoad};
 use crate::kernels::gpu::lowering::placement::{Placement, ProductOutput, Products};
 use crate::kernels::gpu::lowering::products::{ProductPipeline, ProductRing};
 use crate::kernels::gpu::lowering::streams::{ProductStream, Stream};
 use crate::kernels::gpu::lowering::tiles::TileLayout;
 use crate::kernels::gpu::lowering::tmem::{Accumulate, ProductInput, RowOperation, Tmem, TmemToken, Transport};
+use crate::kernels::gpu::lowering::transfers::Transfers;
 use crate::kernels::gpu::operations::{AtomicOperation, GpuExtension, GpuOperation};
 use crate::kernels::gpu::scheduling::explicit::{OrdinaryChoices, RowRole, ordered};
+use crate::kernels::gpu::scheduling::{WarpLayout, WarpRole};
 use crate::kernels::gpu::synchronization::{
     ClusterOrder, CtaSynchronization, GlobalAccesses, StoreAction, StoreSynchronization, SynchronizationEvent,
 };
 use crate::kernels::gpu::tmem::{Accumulation, TmemOperation};
-use crate::kernels::gpu::{Error, Launch, Options, Target, WGMMA_MAXIMUM_STAGES, tensor_issuer};
+use crate::kernels::gpu::{
+    Error, Exponential, Launch, Options, RowReduction, Target, WGMMA_MAXIMUM_STAGES, tensor_issuer,
+};
 
 pub mod arrays;
 pub mod dimensions;
@@ -287,9 +297,12 @@ pub mod validation;
 pub(crate) mod peers;
 
 mod allocations;
+mod claims;
 mod dual;
 mod epilogue;
+mod packed_store;
 mod packing;
+mod paired_ring;
 mod pairs;
 mod pipeline;
 mod placement;
@@ -322,6 +335,9 @@ pub(super) struct Plan {
     /// Physical dimensions chosen for this kernel, shared by admission, reporting and code generation.
     launch: Launch,
 
+    /// Physical roles accepted by the selected implementation after checking all its participants.
+    warp_layout: Option<WarpLayout>,
+
     /// Owner and type of every value with its own shared buffer, sorted by [`ValueId`] (i.e., by region and then by
     /// atom).
     ///
@@ -349,7 +365,7 @@ pub(super) struct Plan {
     scalar_loads: HashSet<ValueId>,
 
     /// Image reads and indexed row transfers that use a native tensor map.
-    transfers: transfers::Transfers,
+    transfers: Transfers,
 
     /// Global half-precision updates whose mapped rows start and end on complete, aligned pairs.
     paired_atomics: HashSet<InstructionId>,
@@ -471,8 +487,15 @@ pub(super) struct Plan {
     /// Final store whose two blocks can each compute and write half the window from their own copies.
     partitioned_store: Option<InstructionId>,
 
+    /// Every ordinary copy and every deferred expression has the same row partition as the final store.
+    partitioned_copies: bool,
+
     /// Stores without a join of their own, because the next instruction is an independent store that ends with one.
     unjoined_stores: HashSet<InstructionId>,
+
+    /// In an ordinary warp program with private, immutable tiles, lists the array writes that a later
+    /// instruction publishes. A condition can also publish all its result copies with one barrier.
+    unjoined_arrays: Option<HashSet<InstructionId>>,
 
     /// Stores of complete global windows that can transfer directly from shared memory instead of writing one element
     /// at a time. [`Lowering::region`] can pair adjacent stores. Each source needs a shared allocation.
@@ -541,6 +564,10 @@ impl Plan {
             .chain(self.entry.dual().into_iter().flat_map(|products| products.matrices()))
             .chain(self.matrix.transfers.values().flatten().copied())
             .chain(self.matrix.stores.values().copied())
+            .chain(match &self.entry {
+                EntrySchedule::Packed(packed) => Some(packed.store().matrix()),
+                _ => None,
+            })
             .chain(pipelines.into_iter().flat_map(|(_, pipeline)| pipeline.loads()).filter_map(PipelineLoad::matrix))
             .filter(move |matrix| descriptors.insert((matrix.input(), matrix.window())))
             .map(|matrix| (matrix.input(), self.buffer_indices[matrix.parameter()], matrix.window()));
@@ -552,7 +579,7 @@ impl Plan {
                 BulkStore::Add(reduction) => Some(reduction),
                 BulkStore::Copy(_) => None,
             })
-            .or_else(|| self.entry.dual().map(|products| products.reduction()))
+            .or_else(|| self.entry.dual().and_then(|products| products.reduction()))
             .map(|reduction| {
                 let (index, window) = reduction.descriptor();
                 let entry = kernel.definition().body().entry_region_ref();
@@ -573,6 +600,9 @@ enum EntrySchedule {
     /// Walk each instruction in program order, optionally pipelining ordinary tile loads.
     Ordinary,
 
+    /// Read a permuted tile, pack it into shared storage and publish the complete output once.
+    Packed(Box<PackedStore>),
+
     /// Keep the sum in tensor memory across one or more loops in a single block.
     Pipeline(Box<ProductPipeline>),
 
@@ -584,7 +614,7 @@ impl EntrySchedule {
     /// Returns the single-block pipeline when it owns the entry region.
     fn pipeline(&self) -> Option<&ProductPipeline> {
         match self {
-            Self::Ordinary | Self::Dual(_) => None,
+            Self::Ordinary | Self::Dual(_) | Self::Packed(_) => None,
             Self::Pipeline(products) => Some(products),
         }
     }
@@ -592,7 +622,7 @@ impl EntrySchedule {
     /// Returns the two-block schedule when it owns the entry region.
     fn dual(&self) -> Option<&DualProducts> {
         match self {
-            Self::Ordinary | Self::Pipeline(_) => None,
+            Self::Ordinary | Self::Pipeline(_) | Self::Packed(_) => None,
             Self::Dual(products) => Some(products),
         }
     }
@@ -664,6 +694,12 @@ struct SharedMemory {
     /// [`Self::buffers`], although stricter alignments are usually placed first.
     offsets: Vec<usize>,
 
+    /// Region whose drain releases each buffer, or `None` for storage reserved across regions.
+    regions: Vec<Option<usize>>,
+
+    /// Index of the buffer whose bytes this view reuses. Trailing private buffers have no entries.
+    slots: Vec<Option<usize>>,
+
     /// Byte alignment of the base, which is the strictest alignment of any buffer and at least 16.
     alignment: usize,
 
@@ -725,7 +761,7 @@ impl<'c, 't> LoweredKernel<'c, 't> {
 ///
 /// # Launch Arguments
 ///
-/// Only the X coordinate of each launch dimension varies. The launch block supplies the following values.
+/// The block and cluster vary along X. A multidimensional grid linearizes block or cluster IDs with X fastest.
 ///
 ///   | Argument | Native value   | Use                                                          |
 ///   | -------- | -------------- | ------------------------------------------------------------ |
@@ -740,8 +776,8 @@ impl<'c, 't> LoweredKernel<'c, 't> {
 /// ```text
 /// pair rank       = block_id.x % 2             only for paired blocks
 /// pair index      = (block_id.x % blocks_per_cluster) / 2
-/// worker          = cluster_id.x * pairs_per_cluster + pair index
-///                  or block_id.x for a single block
+/// worker          = linear_cluster * pairs_per_cluster + pair index
+///                  or linear_block for a single block
 /// remaining       = worker                    plus the iteration offset for persistent workers
 ///
 /// channel group   = remaining % groups         only with `Plan::channel_groups`
@@ -813,21 +849,42 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
     let (owners, sources): (Vec<_>, Vec<_>) =
         plan.tensor_maps(kernel).map(|(owner, buffer, window)| ((owner, window), (buffer, window))).unzip();
 
-    let module = module::build(
-        mlir_context,
-        target,
-        launch,
-        "ryft_kernel",
-        &buffer_layout,
-        &plan.shared_memory,
-        &sources,
-        [blocks, 1, 1],
-        |block, globals, shared, descriptors| {
-            if parallel_count == 0 {
-                return Ok(());
-            }
+    let body = |block: &mut DetachedBlock<'c, 't>,
+                globals: &[KernelValue<'c, 't>],
+                shared: &[KernelValue<'c, 't>],
+                descriptors: &[KernelValue<'c, 't>]| {
+        if parallel_count == 0 {
+            return Ok(());
+        }
 
-            let location = mlir_context.unknown_location();
+        let location = mlir_context.unknown_location();
+        // `gpu.launch` supplies triples of block IDs, thread IDs, grid sizes and block sizes, followed by cluster IDs
+        // when present. Cluster ranks always use the physical X coordinate.
+        let thread = block.argument(3)?.as_ref();
+        let threads = block.argument(9)?.as_ref();
+        let block_id = block.argument(0)?.as_ref();
+        let paired = launch.blocks_per_program() == 2;
+        let base = if paired { 12 } else { 0 };
+        let mut worker = block.argument(base)?.as_ref();
+        if let Some([x, y, z]) = options.native_grid()
+            && (y > 1 || z > 1)
+        {
+            let width = if paired { x / launch.blocks_per_cluster() as usize } else { x };
+            let constant = |size: usize| {
+                arith::constant(mlir_context.integer_attribute(mlir_context.index_type(), size as i64), location)
+            };
+            let mut row = block.argument(base + 1)?.as_ref();
+            if z > 1 {
+                let plane = block.argument(base + 2)?.as_ref();
+                let height = append(block, constant(y)?)?;
+                let offset = append(block, arith::muli(plane, height, location)?)?;
+                row = append(block, arith::addi(row, offset, location)?)?;
+            }
+            let width = append(block, constant(width)?)?;
+            let offset = append(block, arith::muli(row, width, location)?)?;
+            worker = append(block, arith::addi(worker, offset, location)?)?;
+        }
+        let emit = |block: &mut DetachedBlock<'c, 't>, path: Option<Range<usize>>| -> Result<(), Error> {
             let mut synchronization_storage = plan.storage.iter().cloned().collect::<HashMap<_, _>>();
             let region = kernel.definition().body().entry_region_ref();
 
@@ -872,14 +929,18 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                     .with_specialized_warps(specialized || plan.deferred_store.is_some())
                     .with_independent_programs(launch.shares_tiles());
 
-            // `gpu.launch` supplies triples of block IDs, thread IDs, grid sizes and block sizes, followed by
-            // cluster IDs when present. All work and cluster ranks use the X coordinate of each triple.
             let mut lowering = Lowering {
                 mlir_context,
                 location,
-                thread: block.argument(3)?.as_ref(),
-                threads: block.argument(9)?.as_ref(),
+                thread,
+                threads,
+                register_path: path.clone(),
                 specialized,
+                warp_layout: plan.warp_layout.clone(),
+                native_grid: options.native_grid(),
+                grid_order: options.grid_order().map(<[usize]>::to_vec),
+                split_registers: false,
+                drain_threads: None,
                 explicit_copy_warp: plan.choices.copy_warp(),
                 native_f32_atomic_add: target.compute_capability() >= (9, 0)
                     && target.ptx_version().is_some_and(|version| version >= (9, 4)),
@@ -900,14 +961,20 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                         id.region() == kernel.definition().body().entry_region_ref().id()
                             && !plan.choices.rows().contains_key(&id)
                     }),
-                approximate_exp: options.approximate_exp(),
+                exponential: options.exponential(),
+                fused_log_add: options.fused_log_add() && plan.can_fuse_log_add(),
+                row_reduction: match options.row_reduction() {
+                    RowReduction::Four if !plan.can_reassociate_rows(RowReduction::Four) => RowReduction::Ordered,
+                    order => order,
+                },
+                precise_reciprocal: options.precise_reciprocal() && plan.has_row_reciprocal(),
                 pair_rank: None,
                 warp: None,
                 cluster_rank: None,
                 pair_base: None,
                 pair_scratch: None,
                 first_channel: None,
-                tma_descriptors: owners.into_iter().zip(descriptors.iter().copied()).collect(),
+                tma_descriptors: owners.iter().cloned().zip(descriptors.iter().copied()).collect(),
                 instruction_scratch: {
                     let mut offset = plan.storage.len();
                     plan.instruction_scratch
@@ -919,6 +986,7 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                         })
                         .collect()
                 },
+                prefetched_product: None,
                 packed_product: None,
                 copy_depth: plan.copy_depth(schedule).get(),
                 copy_groups: Vec::new(),
@@ -950,6 +1018,8 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                 local_pipeline: false,
                 last_barrier: None,
                 last_allocation: None,
+                input_claim: None,
+                progress: None,
                 stream: None,
                 #[cfg(feature = "xla")]
                 one_sided_fences: target.supports_one_sided_fences(),
@@ -965,8 +1035,33 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                     .collect(),
             };
 
-            if let Some(limits) = plan.choices.register_limits() {
-                lowering.redistribute_registers(block, limits)?;
+            if let Some(layout) = &plan.warp_layout
+                && let Some(limits) = layout.register_limits()
+            {
+                let threads = if layout.has_per_warp_limits() { 32 } else { 128 };
+
+                // Only a single, unconditional visit can move a request past the setup rendezvous. Keep the entry
+                // transfer when a role would have to span two budget paths.
+                let aligned = path.is_none()
+                    && layout.assignments().all(|(_, warps)| {
+                        let range = warps.start * 32 / threads..=(warps.end * 32 - 1) / threads;
+                        limits[range].iter().all(|&limit| limit == limits[warps.start * 32 / threads])
+                    });
+                if aligned
+                    && limits.iter().any(|&limit| limit != limits[0])
+                    && plan.entry.dual().is_some_and(DualProducts::is_split_products)
+                    && launch.blocks_per_cluster() == 2
+                    && launch.programs_per_cluster() == 1
+                    && plan.grid_claim.is_none()
+                    && plan.persistent_workers(schedule).is_none()
+                    && call.grid().axes().iter().all(|axis| axis.execution() == GridExecution::Parallel)
+                {
+                    lowering.split_registers = true;
+                } else if path.is_none() {
+                    lowering.register_groups(block, 0, limits, layout.initial_registers().unwrap(), threads)?;
+                }
+            } else if let Some(limits) = plan.choices.register_limits() {
+                lowering.redistribute_registers(block, &limits)?;
             }
 
             // The warp of the elected thread fences each bulk refill together. If two blocks share tiles, all threads
@@ -999,8 +1094,7 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                 lowering.barrier(block)?;
             }
 
-            let block_id = block.argument(0)?.as_ref();
-            let remaining = if launch.blocks_per_program() == 2 {
+            if paired {
                 let size = lowering.index(block, launch.blocks_per_program() as usize)?;
                 let rank = append(block, arith::remui(block_id, size, location)?)?;
                 lowering.pair_rank = Some(rank);
@@ -1026,15 +1120,11 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                 {
                     lowering.rendezvous(block)?;
                 }
-
-                block.argument(12)?.as_ref()
-            } else {
-                if launch.shares_tiles() {
-                    let blocks = lowering.index(block, launch.blocks_per_cluster() as usize)?;
-                    lowering.cluster_rank = Some(append(block, arith::remui(block_id, blocks, location)?)?);
-                }
-                block_id
-            };
+            } else if launch.shares_tiles() {
+                let blocks = lowering.index(block, launch.blocks_per_cluster() as usize)?;
+                lowering.cluster_rank = Some(append(block, arith::remui(block_id, blocks, location)?)?);
+            }
+            let remaining = worker;
 
             let run = |lowering: &mut Lowering<'c, 't>, block: &mut DetachedBlock<'c, 't>, first| {
                 #[cfg(feature = "xla")]
@@ -1046,7 +1136,9 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                     return peers.emit(lowering, block, &plan, globals, input_count, (first, blocks), program);
                 }
 
-                if workers == parallel_count {
+                if workers == parallel_count
+                    || plan.stream.as_ref().is_some_and(|stream| stream.shared_workers().is_some())
+                {
                     return lowering.program(block, kernel, &plan, globals, first);
                 }
 
@@ -1086,7 +1178,7 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
                 // Compare with the number of workers. An extra worker in a persistent grid would duplicate
                 // the programs that an earlier worker visits on its next stride.
                 let limit = lowering.index(block, workers)?;
-                let active = arith::cmpi(worker, limit, arith::IntegerComparisonPredicate::UnsignedLessThan, location)?;
+                let active = arith::cmpi(worker, limit, IntegerComparisonPredicate::UnsignedLessThan, location)?;
                 let active = append(block, active)?;
                 lowering.when_active(block, active, |lowering, body| run(lowering, body, worker))
             };
@@ -1116,9 +1208,19 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
             if let Some(slot) = plan.stream_storage {
                 lowering.product_stream(block, &plan, region, shared[slot], remaining, run)?;
             } else if let Some(slot) = plan.grid_claim {
-                lowering.dynamic_grid(block, launch, remaining, shared[slot], run)?;
+                if options.loop_schedule().independent_progress() {
+                    let continuous = options.loop_schedule().continuous_inputs();
+                    lowering.independent_grid(block, &plan, remaining, shared[slot], continuous, run)?;
+                } else {
+                    let after_inputs = plan.entry.pipeline().is_some();
+                    lowering.dynamic_grid(block, launch, remaining, shared[slot], after_inputs, run)?;
+                }
             } else {
                 run(&mut lowering, block, remaining)?;
+            }
+
+            if lowering.split_registers {
+                return Err(Error::Invalid { message: "split role register transfer was never emitted".into() });
             }
 
             if shares_products {
@@ -1184,14 +1286,59 @@ pub(super) fn module<'c, 't, Extension: GpuExtension>(
             })?;
 
             Ok(())
-        },
+        };
+
+        let Some(layout) = plan.warp_layout.as_ref().filter(|layout| {
+            layout.warps(WarpRole::Correction).is_some()
+                && plan.entry.pipeline().is_some()
+                && launch.blocks_per_cluster() == 1
+                && plan.stream_storage.is_none()
+        }) else {
+            return emit(block, None);
+        };
+
+        let Some(limits) = layout.register_limits() else { return emit(block, None) };
+        let width = if layout.has_per_warp_limits() { 32 } else { 128 };
+        let paths = register_paths(limits, width);
+        if paths.len() < 2 {
+            return emit(block, None);
+        }
+
+        emit_register_paths(mlir_context, block, thread, &paths, &|block, path| {
+            let path = path.unwrap();
+            let limit = limits[path.start / width];
+
+            register_limit(mlir_context, block, limit, layout.initial_registers().unwrap())?;
+
+            if !options.loop_schedule().independent_progress() {
+                return emit(block, Some(path));
+            }
+
+            // Separate the work loops only after the warpgroup has released its registers. The matrix descriptors then
+            // stay local to the issuer across grid claims.
+            let roles = role_paths(layout, path);
+
+            emit_register_paths(mlir_context, block, thread, &roles, &emit)
+        })
+    };
+
+    let module = build(
+        mlir_context,
+        target,
+        launch,
+        "ryft_kernel",
+        &buffer_layout,
+        &plan.shared_memory,
+        &sources,
+        options.native_grid().unwrap_or([blocks, 1, 1]),
+        body,
     )?;
 
     arrays::declare_remainder_functions(&module, kernel)?;
 
     // The runtime checks multicast support before loading a module that uses symmetric addresses.
     #[cfg(feature = "xla")]
-    if options.peers.as_ref().is_some_and(|peers| !peers.symmetric_outputs().is_empty()) {
+    if options.peers.as_ref().is_some_and(|peers| peers.symmetric_counters()) {
         module.as_operation()?.set_attribute("mosaic_gpu.multimem_used", mlir_context.unit_attribute());
     }
 
@@ -1220,6 +1367,22 @@ enum StoreWindow {
 
     /// Write the rounded values to a second complete window after widening them to `F32`.
     Widened(AtomId),
+}
+
+/// The immutable operands of two consecutive products on one tensor allocation. Each entry
+/// records the parameter to read and the shared snapshot that the product will consume.
+struct CellPair {
+    allocation: ValueId,
+    first_issue: ValueId,
+    operands: [[(AtomId, ValueId); 2]; 2],
+}
+
+impl MatrixPlan {
+    fn uses_cells(&self, value: ValueId) -> bool {
+        self.cell_pair
+            .as_ref()
+            .is_some_and(|pair| pair.operands.iter().flatten().any(|&(_, id)| id == value))
+    }
 }
 
 /// The part of a [`Plan`] that describes matrix products, where their inputs and results live and which buffers they
@@ -1301,6 +1464,9 @@ struct MatrixPlan {
     /// Shared snapshots of the next two matrix inputs that are copied while the preceding product runs, between its
     /// commit and its wait. [`Lowering::instruction`] lowers their reads to `cp.async` copies.
     prefetches: HashSet<ValueId>,
+
+    /// Inputs copied directly into eight-row cells before allocating the accumulator.
+    cell_pair: Option<CellPair>,
 
     /// Tokens of explicit products that the next product issues together with its own. The first product of such a
     /// joint pair only packs its inputs. Its commit and wait emit nothing because those of the second one cover it.
@@ -1653,7 +1819,14 @@ struct DeferredStore<'c, 't> {
 /// [module documentation of rings](products) explains.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Participants {
-    /// The threads computing array elements and transferring tensor memory rows.
+    /// Every thread assigned to this role in the current block.
+    Role(WarpRole),
+
+    /// Only the first thread of the assigned range.
+    Issuer(WarpRole),
+
+    /// The threads computing array elements and transferring tensor memory rows. A single-block product layout uses the
+    /// first four row warps for operations with a fixed 128-thread stride.
     Compute,
 
     /// The thread that issues and commits tensor memory products. In a cluster, one issue covers both blocks of a pair.
@@ -1714,6 +1887,24 @@ struct Lowering<'c, 't> {
     /// first 128 threads for computation. Refer to [`Plan::specialized`].
     specialized: bool,
 
+    /// Physical warp ranges of the selected implementation, if explicitly assigned.
+    warp_layout: Option<WarpLayout>,
+
+    /// Thread indices reaching this copy of the grid loop. Unsplit launches use the whole block.
+    register_path: Option<Range<usize>>,
+
+    /// Emit register transfers after the common setup of one verified split product.
+    split_registers: bool,
+
+    /// Physical block extents for decoding successful grid claims.
+    native_grid: Option<[usize; 3]>,
+
+    /// Parallel grid axes from fastest to slowest, or `None` for automatic traversal.
+    grid_order: Option<Vec<usize>>,
+
+    /// Threads still participating after terminal reserve warps leave the block.
+    drain_threads: Option<usize>,
+
     /// Whether the last warp issues explicit copies without a separate matrix warp.
     explicit_copy_warp: bool,
 
@@ -1730,8 +1921,17 @@ struct Lowering<'c, 't> {
     /// Whether a program executes just one atomic instruction outside a role, with no loop or sequential grid step.
     isolated_atomic: bool,
 
-    /// Whether default-accuracy `F32` exponentials use the hardware approximation.
-    approximate_exp: bool,
+    /// Policy for default-accuracy `F32` exponentials, including paired row differences.
+    exponential: Exponential,
+
+    /// Order of eligible row reductions.
+    row_reduction: RowReduction,
+
+    /// Whether to round the normalization reciprocal to nearest.
+    precise_reciprocal: bool,
+
+    /// Combine final row additions with the logarithm of their second operand in base two.
+    fused_log_add: bool,
 
     /// Rank of the current block in its cooperating pair, or `None` for a single block.
     ///
@@ -1798,6 +1998,10 @@ struct Lowering<'c, 't> {
     /// Shared buffers for packed inputs, keyed by the instruction that owns them in [`Plan::instruction_scratch`].
     instruction_scratch: HashMap<InstructionId, Vec<KernelValue<'c, 't>>>,
 
+    /// Joint pair whose operand copies start before its adjacent explicit allocation. Its
+    /// allocation will publish the inputs and completion slot in its own block join.
+    prefetched_product: Option<ValueId>,
+
     /// First product of a [joint pair](MatrixPlan::joint_products) after its packing, until the second one issues both.
     /// It consists of both native inputs and the choice whether to accumulate.
     packed_product: Option<(ProductInput<'c, 't>, KernelValue<'c, 't>, Accumulate<'c, 't>)>,
@@ -1861,6 +2065,13 @@ struct Lowering<'c, 't> {
     /// memory. [`Self::tmem_relinquish`] places the end of the allocation permit after it.
     last_allocation: Option<OperationRef<'c, 'c, 't>>,
 
+    /// While emitting a single-block program that claims its next grid point from the copy issuer, tracks the one
+    /// branch allowed to issue the request.
+    input_claim: Option<InputClaim<'c, 't>>,
+
+    /// Per-thread state of a pipeline that can start another program before the other roles finish.
+    progress: Option<Progress<'c, 't>>,
+
     /// Role of a [product stream](streams) whose program is being emitted. It is [`None`] for code that all threads of
     /// the block execute.
     ///
@@ -1874,7 +2085,7 @@ struct Lowering<'c, 't> {
 
     /// Steps of the peer protocol that remain to be emitted, or `None` for a kernel on a single device.
     #[cfg(feature = "xla")]
-    peers: Option<peers::PeerSteps<'c, 't>>,
+    peers: Option<PeerSteps<'c, 't>>,
 }
 
 impl<'c, 't> Lowering<'c, 't> {
@@ -2102,6 +2313,24 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
+    /// Computes a lane's position within one role. Threads outside its range must discard the value.
+    fn role_thread(&self, block: &mut DetachedBlock<'c, 't>, role: WarpRole) -> Result<KernelValue<'c, 't>, Error> {
+        let start = self.role_threads(role)?.start;
+        if start == 0 {
+            return Ok(self.thread);
+        }
+        let first = self.index(block, start)?;
+        append(block, arith::subi(self.thread, first, self.location)?)
+    }
+
+    /// Returns the validated thread indices used to build the role predicate and rebase its lanes.
+    fn role_threads(&self, role: WarpRole) -> Result<Range<usize>, Error> {
+        self.warp_layout
+            .as_ref()
+            .and_then(|layout| layout.threads(role))
+            .ok_or_else(|| Error::Invalid { message: format!("no warps assigned to {role:?}") })
+    }
+
     /// Emits the code of `function` for the selected threads only. Refer to [`Participants`] for the threads of each
     /// variant.
     ///
@@ -2116,17 +2345,44 @@ impl<'c, 't> Lowering<'c, 't> {
     where
         F: FnOnce(&mut Self, &mut DetachedBlock<'c, 't>) -> Result<(), Error>,
     {
+        // The subtraction is unsigned. Both lanes before the range and lanes past it fail the same comparison. The
+        // issuer is the first lane of the selected role.
+        let rows = self.pair_rank.is_none()
+            && self.warp_layout.as_ref().is_some_and(|layout| layout.warps(WarpRole::Rows).is_some());
+        let participants = if rows {
+            match participants {
+                Participants::ProductWarp => Participants::Role(WarpRole::Matrix),
+                Participants::TensorIssuer => Participants::Issuer(WarpRole::Matrix),
+                Participants::CopyWarp => Participants::Role(WarpRole::Copy),
+                Participants::CopyIssuer => Participants::Issuer(WarpRole::Copy),
+                other => other,
+            }
+        } else {
+            participants
+        };
         let mut thread = self.thread;
         let (limit, comparison) = match participants {
+            Participants::Role(role) => {
+                thread = self.role_thread(block, role)?;
+                (self.role_threads(role)?.len(), IntegerComparisonPredicate::UnsignedLessThan)
+            }
+            Participants::Issuer(role) => (self.role_threads(role)?.start, IntegerComparisonPredicate::Equal),
+            Participants::Compute if rows => {
+                if self.role_threads(WarpRole::Rows)?.len() < 128 {
+                    return Err(Error::Invalid { message: "packing a matrix needs four row warps".into() });
+                }
+                thread = self.role_thread(block, WarpRole::Rows)?;
+                (128, IntegerComparisonPredicate::UnsignedLessThan)
+            }
             Participants::Compute if !self.specialized && self.deferred_store.is_none() => {
                 return function(self, block);
             }
-            Participants::Compute => (128, arith::IntegerComparisonPredicate::UnsignedLessThan),
+            Participants::Compute => (128, IntegerComparisonPredicate::UnsignedLessThan),
             Participants::TensorIssuer if self.specialized => {
                 let threads = self.synchronization[0].participants().get();
-                (tensor_issuer(threads) as usize, arith::IntegerComparisonPredicate::Equal)
+                (tensor_issuer(threads) as usize, IntegerComparisonPredicate::Equal)
             }
-            Participants::CopyIssuer => (self.copy_issuer() as usize, arith::IntegerComparisonPredicate::Equal),
+            Participants::CopyIssuer => (self.copy_issuer() as usize, IntegerComparisonPredicate::Equal),
             Participants::ProductWarp | Participants::CopyWarp => {
                 let threads =
                     if self.deferred_store.is_some() { 128 } else { self.synchronization[0].participants().get() };
@@ -2138,12 +2394,12 @@ impl<'c, 't> Lowering<'c, 't> {
                         append(block, arith::divui(thread, width, self.location)?)?
                     }
                 };
-                (first as usize / 32, arith::IntegerComparisonPredicate::Equal)
+                (first as usize / 32, IntegerComparisonPredicate::Equal)
             }
-            Participants::Thread(index) => (index as usize, arith::IntegerComparisonPredicate::Equal),
-            Participants::FirstWarp => (32, arith::IntegerComparisonPredicate::UnsignedLessThan),
+            Participants::Thread(index) => (index as usize, IntegerComparisonPredicate::Equal),
+            Participants::FirstWarp => (32, IntegerComparisonPredicate::UnsignedLessThan),
             Participants::FirstThread | Participants::PairLeader | Participants::TensorIssuer => {
-                (1, arith::IntegerComparisonPredicate::UnsignedLessThan)
+                (1, IntegerComparisonPredicate::UnsignedLessThan)
             }
         };
 
@@ -2153,14 +2409,44 @@ impl<'c, 't> Lowering<'c, 't> {
             && matches!(participants, Participants::PairLeader | Participants::TensorIssuer | Participants::ProductWarp)
         {
             let zero = self.index(block, 0)?;
-            let elected =
-                append(block, arith::cmpi(rank, zero, arith::IntegerComparisonPredicate::Equal, self.location)?)?;
+            let elected = append(block, arith::cmpi(rank, zero, IntegerComparisonPredicate::Equal, self.location)?)?;
             append(block, arith::andi(predicate, elected, self.location)?)?
         } else {
             predicate
         };
 
-        self.when_active(block, predicate, function)
+        // Keep emitting all participants for the synchronization simulator. Fold only predicates whose complete range
+        // misses this path. A role may span multiple budgets, even within a warpgroup.
+        let predicate = if let Some(path) = &self.register_path {
+            let range = match participants {
+                Participants::Role(role) => self.role_threads(role)?,
+                Participants::Issuer(role) => {
+                    let start = self.role_threads(role)?.start;
+                    start..start + 1
+                }
+                Participants::Compute if rows => {
+                    let start = self.role_threads(WarpRole::Rows)?.start;
+                    start..start + 128
+                }
+                _ => 0..usize::MAX,
+            };
+            if range.end <= path.start || path.end <= range.start { self.integer(block, 1, 0)? } else { predicate }
+        } else {
+            predicate
+        };
+
+        if rows && participants == Participants::Compute {
+            let physical = self.thread;
+            self.thread = thread;
+            // Nested predicates use row-relative indices. Retain counted joins but discard physical bounds.
+            let path = self.register_path.as_mut().map(|range| replace(range, 0..128));
+            let result = self.when_active(block, predicate, function);
+            self.register_path = path;
+            self.thread = physical;
+            result
+        } else {
+            self.when_active(block, predicate, function)
+        }
     }
 
     /// Emits the code of `function` for one thread of the calling warp, which is the same thread every time.
@@ -2345,10 +2631,8 @@ impl<'c, 't> Lowering<'c, 't> {
         let start = self.index(block, 32 * role.warps().start as usize)?;
         let stride = self.index(block, 32 * role.warps().len())?;
         let first = append(block, arith::subi(self.thread, start, self.location)?)?;
-        let active = append(
-            block,
-            arith::cmpi(first, stride, arith::IntegerComparisonPredicate::UnsignedLessThan, self.location)?,
-        )?;
+        let active =
+            append(block, arith::cmpi(first, stride, IntegerComparisonPredicate::UnsignedLessThan, self.location)?)?;
         self.when_active(block, active, |lowering, block| {
             lowering.strided(block, first, count / role.columns(), stride, |lowering, block, strip| {
                 let start = if role.columns() == 1 {
@@ -2613,6 +2897,11 @@ impl<'c, 't> Lowering<'c, 't> {
     /// Records an event for the first thread of each block. Unlike [`Self::record_synchronization`], this also works
     /// for steps of the launch itself, which have no source instruction. The caller emits the native operation.
     fn record_first_thread(&mut self, event: SynchronizationEvent) -> Result<(), Error> {
+        self.record_leader(0, event)
+    }
+
+    /// Records a launch operation on the selected thread of each block.
+    fn record_leader(&mut self, thread: u32, event: SynchronizationEvent) -> Result<(), Error> {
         if self.stream.is_some() {
             return Ok(());
         }
@@ -2621,18 +2910,29 @@ impl<'c, 't> Lowering<'c, 't> {
 
         let instruction = self.event_instruction();
         for plan in &mut self.synchronization {
-            plan.record(0, instruction, event.clone())?;
+            plan.record(thread, instruction, event.clone())?;
         }
 
         Ok(())
     }
 
-    /// Records a step that the two blocks of a pair take together, in the first thread of each block. It does nothing
-    /// for a single block, while the blocks compute separate products and in the program of a [role](Self::stream).
+    /// Records a step taken by both blocks on the leading lane of the issuing warp. It does nothing for a single block,
+    /// while the blocks compute separate products and in the program of a [role](Self::stream).
     ///
     /// As in [`Self::record_synchronization`], the caller emits the native operations.
     fn record_pair_event(&mut self, event: SynchronizationEvent) -> Result<(), Error> {
-        if self.pair_rank.is_some() { self.record_first_thread(event) } else { Ok(()) }
+        if self.pair_rank.is_none() {
+            return Ok(());
+        }
+
+        let thread = match event {
+            SynchronizationEvent::AllocateTensorColumns | SynchronizationEvent::DeallocateTensorColumns => {
+                self.allocation_warp().map_or(0, |range| range.start as u32)
+            }
+            _ => 0,
+        };
+
+        self.record_leader(thread, event)
     }
 
     /// Returns the instruction that identifies an event in the simulator. Events of the launch itself have no source
@@ -2815,7 +3115,10 @@ impl<'c, 't> Lowering<'c, 't> {
         // claim, since the response and the product have separate storage. The roles of a stream only meet at its
         // signals.
         let joins_after_claim = plan.grid_claim.is_some() && plan.deferred_store.is_some();
-        if self.pair_rank.is_some() && !joins_after_claim && self.stream.is_none() {
+
+        // A single partitioned program has private scratch and disjoint outputs. Neither block accesses the other
+        // block's storage, and no later program reuses the scratch.
+        if self.pair_rank.is_some() && !joins_after_claim && self.stream.is_none() && !plan.partitioned_copies {
             let ordinary = !plan.uses_tmem && self.pair_base.is_none() && matches!(plan.entry, EntrySchedule::Ordinary);
             let ordered = (ordinary || !plan.matrix.stores.is_empty() || plan.partitioned_store.is_some())
                 && self.ends_with_barrier(block)?;
@@ -2946,7 +3249,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 arith::cmpi(
                     coordinate,
                     reference.valid_extents[axis],
-                    arith::IntegerComparisonPredicate::UnsignedLessThan,
+                    IntegerComparisonPredicate::UnsignedLessThan,
                     self.location,
                 )?,
             )?;
@@ -3075,8 +3378,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let width = self.index(block, 8)?;
         let remainder = append(block, arith::remui(reference.offset, width, self.location)?)?;
         let zero = self.index(block, 0)?;
-        let aligned =
-            append(block, arith::cmpi(remainder, zero, arith::IntegerComparisonPredicate::Equal, self.location)?)?;
+        let aligned = append(block, arith::cmpi(remainder, zero, IntegerComparisonPredicate::Equal, self.location)?)?;
         let wide = append(block, arith::andi(complete, aligned, self.location)?)?;
 
         let mut selected = self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
@@ -3178,7 +3480,7 @@ impl<'c, 't> Lowering<'c, 't> {
         };
 
         let zero = self.index(block, 0)?;
-        append(block, arith::cmpi(rank, zero, arith::IntegerComparisonPredicate::Equal, self.location)?).map(Some)
+        append(block, arith::cmpi(rank, zero, IntegerComparisonPredicate::Equal, self.location)?).map(Some)
     }
 
     /// Writes the elements of `input` that are valid in the view and selected by `mask`, followed by a
@@ -3238,14 +3540,15 @@ impl<'c, 't> Lowering<'c, 't> {
         self.store_barrier(block)
     }
 
-    /// Writes one half of a complete window per block. Both blocks have the same immutable inputs. Assigning
-    /// disjoint indices to the two blocks lets both write to global memory without the leader check in
-    /// [`Self::write_address`].
+    /// Writes one half of a complete window per block. A partitioned copy has already selected that half in the source,
+    /// so `local` starts its shared reads at zero. Assigning disjoint indices to the two blocks lets both write to
+    /// global memory without the leader check in [`Self::write_address`].
     fn write_partition(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         reference: &Reference<'c, 't>,
         input: &Buffer<'c, 't>,
+        local: bool,
     ) -> Result<(), Error> {
         let count = input.r#type.element_count()?.unwrap() / 2;
         let half = self.index(block, count)?;
@@ -3256,8 +3559,8 @@ impl<'c, 't> Lowering<'c, 't> {
             count,
             input,
             |lowering, body, index| {
-                let index = append(body, arith::addi(start, index, lowering.location)?)?;
-                Ok((index, lowering.load(body, input, index)?))
+                let output = append(body, arith::addi(start, index, lowering.location)?)?;
+                Ok((output, lowering.load(body, input, if local { index } else { output })?))
             },
             |lowering, body, _, (index, value)| {
                 let (offset, valid) = lowering.address(body, reference, index)?;
@@ -3265,7 +3568,7 @@ impl<'c, 't> Lowering<'c, 't> {
             },
         )?;
 
-        self.store_barrier(block)
+        if local { Ok(()) } else { self.store_barrier(block) }
     }
 
     /// Loads both expressions before either write, so their common inputs can stay in registers.
@@ -3339,7 +3642,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 let time = lowering.inline_assembly(body, "mov.u64 $0, %globaltimer;", "=l,~{memory}", &[], word)?;
                 let count = lowering.load(body, &window.buffer, window.offset)?;
                 let capacity = lowering.integer(body, 64, (window.shape[0] / 2) as u64)?;
-                let less = arith::IntegerComparisonPredicate::UnsignedLessThan;
+                let less = IntegerComparisonPredicate::UnsignedLessThan;
                 let room = append(body, arith::cmpi(count, capacity, less, location)?)?;
                 lowering.when(body, room, |body| {
                     let index =
@@ -3428,8 +3731,8 @@ impl<'c, 't> Lowering<'c, 't> {
         self.barrier(block)
     }
 
-    /// Copies a complete array into `destination` and publishes it with a block barrier. This also evaluates a deferred
-    /// source.
+    /// Copies a complete array into `destination`, evaluating any deferred source. When `publish` is false,
+    /// the caller must publish all independent copies with one block barrier.
     ///
     /// Nothing is emitted if both already share the same buffer, which is the case for a sum that overwrote its own
     /// loop input.
@@ -3438,6 +3741,7 @@ impl<'c, 't> Lowering<'c, 't> {
         block: &mut DetachedBlock<'c, 't>,
         source: &Buffer<'c, 't>,
         destination: &Buffer<'c, 't>,
+        publish: bool,
     ) -> Result<(), Error> {
         if matches!(source.storage, Storage::Shared(_)) && source.memref() == destination.memref() {
             return Ok(());
@@ -3452,7 +3756,7 @@ impl<'c, 't> Lowering<'c, 't> {
             |lowering, body, index, value| lowering.store(body, destination, index, value),
         )?;
 
-        self.barrier(block)
+        if publish { self.barrier(block) } else { Ok(()) }
     }
 
     /// Emits one region of the kernel into `block` and returns its outputs. This is the main walk of the emission.
@@ -3488,6 +3792,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
             match &plan.entry {
                 EntrySchedule::Ordinary => {}
+                EntrySchedule::Packed(_) => continue,
                 EntrySchedule::Pipeline(products) if !products.setup(index) => continue,
                 EntrySchedule::Dual(products) if !products.setup(index) => continue,
                 EntrySchedule::Pipeline(_) | EntrySchedule::Dual(_) => {}
@@ -3536,6 +3841,14 @@ impl<'c, 't> Lowering<'c, 't> {
                     return Ok(Vec::new());
                 }
                 return Ok(region.output_ids().iter().map(|id| values[id.index()].clone().unwrap()).collect());
+            }
+            EntrySchedule::Packed(packed) => {
+                let store = InstructionId::new(region.id(), region.instructions().len() - 1);
+                let [source, destination] = packed.references();
+                let source = values[source.index()].as_ref().unwrap().reference();
+                let destination = values[destination.index()].as_ref().unwrap().reference();
+                let scratch = self.instruction_scratch[&store][0];
+                self.store_permutation(block, packed, source, destination, scratch)?;
             }
             EntrySchedule::Pipeline(products) => self.product_pipeline(block, products, region, &values)?,
             EntrySchedule::Dual(products) => products.emit(self, block, region, &values)?,
@@ -3906,6 +4219,7 @@ impl<'c, 't> Lowering<'c, 't> {
             KernelOperation::Portable(ArrayIrOperation::Array(operation)) => {
                 let output = output.unwrap();
                 let arrays = inputs.iter().map(|input| input.array().clone()).collect::<Vec<_>>();
+                let publish = !plan.unjoined_arrays.as_ref().is_some_and(|arrays| arrays.contains(&id));
                 if plan.channel_groups.is_some() && matches!(operation, ArrayOperation::Zero(_)) {
                     let zero = ArrayOperation::Zero(ZeroOperation::new(output.r#type.clone()));
                     self.array(block, &zero, &[], output)?;
@@ -3914,11 +4228,17 @@ impl<'c, 't> Lowering<'c, 't> {
                     && let ArrayOperation::Dot(operation) = operation
                 {
                     self.warp_matmul(block, &arrays, mma::matrix_axes(operation).unwrap(), None, output)?;
+                    if publish {
+                        self.barrier(block)?;
+                    }
                 } else if plan.matrix.warp
                     && matches!(operation, ArrayOperation::Add(_))
                     && let Some((product, axes, sum)) = Buffer::accumulated_product(&arrays)
                 {
                     self.warp_matmul(block, product, axes, Some(sum), output)?;
+                    if publish {
+                        self.barrier(block)?;
+                    }
                 } else if self.instruction_scratch.contains_key(&self.current_instruction.unwrap()) {
                     let scales = if let ArrayOperation::ScaledDot(operation) = operation {
                         [
@@ -3936,7 +4256,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     *independent = Some(IndependentArray { operation, inputs: arrays, output: output.clone() });
                 } else {
                     self.array(block, operation, &arrays, output)?;
-                    if !validation::overlaps_tensor_memory(region.instructions(), instruction_index) {
+                    if publish && !validation::overlaps_tensor_memory(region.instructions(), instruction_index) {
                         self.barrier(block)?;
                     }
                 }
@@ -3997,6 +4317,8 @@ impl<'c, 't> Lowering<'c, 't> {
                     self.block_barrier(block)?;
                     self.retire_copies(block)?;
                     self.barrier(block)?;
+                } else if plan.matrix.uses_cells(output_ids[0]) {
+                    // The accumulator allocation stages all four immutable operands together.
                 } else if plan.matrix.prefetches.contains(&output_ids[0]) {
                     let source = self.copy_source(block, inputs[0].reference(), &[], &[])?;
                     let destination = self.reference(block, output.clone())?;
@@ -4027,7 +4349,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         let mut window = destination.clone();
                         window.predicate = Some(append(
                             block,
-                            arith::cmpi(first, zero, arith::IntegerComparisonPredicate::Equal, self.location)?,
+                            arith::cmpi(first, zero, IntegerComparisonPredicate::Equal, self.location)?,
                         )?);
                         window
                     } else {
@@ -4035,7 +4357,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     };
                     self.write(block, &window, input, None, None, role)?;
                 } else if plan.partitioned_store == Some(id) {
-                    self.write_partition(block, inputs[0].reference(), inputs[1].array())?;
+                    self.write_partition(block, inputs[0].reference(), inputs[1].array(), plan.partitioned_copies)?;
                 } else if let Some(&store) = plan.bulk_stores.get(&id)
                     && matches!(inputs[1].array().storage, Storage::Shared(_))
                 {
@@ -4174,7 +4496,12 @@ impl<'c, 't> Lowering<'c, 't> {
 
                 let source =
                     self.copy_source(block, inputs[0].reference(), operation.source_transforms(), &inputs[2..])?;
-                let role = plan.transfer_threads(id).map(CopyRole::Threads);
+                let role = if plan.partitioned_copies {
+                    Some(CopyRole::Partitioned)
+                } else {
+                    plan.transfer_threads(id).map(CopyRole::Threads)
+                };
+
                 let token = self.issue_copy(block, &source, inputs[1].reference(), output_ids[0], role)?;
                 vec![Lowered::Token(token)]
             }
@@ -4235,6 +4562,21 @@ impl<'c, 't> Lowering<'c, 't> {
                         } else {
                             None
                         };
+
+                        if let Some(pair) = &plan.matrix.cell_pair
+                            && pair.allocation == output_ids[0]
+                        {
+                            for operands in pair.operands {
+                                for (parameter, snapshot) in operands {
+                                    let input = values[parameter.index()].as_ref().unwrap().reference();
+                                    let source = self.copy_source(block, input, &[], &[])?;
+                                    let target = self.reference(block, self.storage[&snapshot].clone())?;
+                                    self.stage_cell_input(block, &source, &target, plan.producers)?;
+                                }
+                                self.commit_copy_group(block, operands[0].1)?;
+                            }
+                            self.prefetched_product = Some(pair.first_issue);
+                        }
 
                         vec![Lowered::Tmem(self.tmem_allocate_explicit(
                             block,
@@ -4305,6 +4647,7 @@ impl<'c, 't> Lowering<'c, 't> {
                             }
                         };
                         let transport = Transport::new(transport)
+                            .with_cells(plan.matrix.uses_cells(right.buffer.owner))
                             .with_tile(plan.matrix.tiles.get(&id).copied())
                             .with_transfers(plan.matrix.transfers.get(&transport).copied());
                         vec![Lowered::TmemToken(self.tmem_mma(
@@ -4504,6 +4847,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     let output = output.unwrap();
                     let arrays = inputs.iter().map(|input| input.array().clone()).collect::<Vec<_>>();
                     self.warp_matmul(block, &arrays, [1, 0], None, output)?;
+                    self.barrier(block)?;
                     vec![Lowered::Array(output.clone())]
                 }
                 GpuOperation::Wgmma { accumulate } => {
@@ -4587,9 +4931,18 @@ impl<'c, 't> Lowering<'c, 't> {
         for id in instruction.regions() {
             let mut branch = self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
             let results = self.region(&mut branch, plan, region.with_id(*id)?, &inputs[1..])?;
+
+            // With fresh allocations the destinations are distinct from each other and all branch inputs.
+            let together = plan.unjoined_arrays.is_some();
+
             for (result, destination) in results.iter().zip(&output_buffers) {
-                self.copy(&mut branch, result.array(), destination.as_ref().unwrap())?;
+                self.copy(&mut branch, result.array(), destination.as_ref().unwrap(), !together)?;
             }
+
+            if together && !results.is_empty() {
+                self.barrier(&mut branch)?;
+            }
+
             branch.append_operation(scf::r#yield(&[], self.location)?)?;
             branches.push(branch.try_into()?);
         }
@@ -4666,7 +5019,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 && self.stream.is_none()
                 && let (Lowered::Array(source), Some(destination)) = (carry, destination)
             {
-                self.copy(block, source, destination)?;
+                self.copy(block, source, destination, true)?;
                 *source = destination.clone();
             }
         }
@@ -4834,7 +5187,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let counter = condition.argument(0)?.as_ref();
             let within_bound = append(
                 &mut condition,
-                arith::cmpi(counter, bound, arith::IntegerComparisonPredicate::UnsignedLessThan, self.location)?,
+                arith::cmpi(counter, bound, IntegerComparisonPredicate::UnsignedLessThan, self.location)?,
             )?;
 
             // Reaching the bound skips the source condition and all its reference effects.
@@ -4918,7 +5271,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let results = self.region(block, plan, body, carries)?;
         for (&input, carry) in body.input_ids().iter().zip(carries) {
             if let Some(snapshot) = self.storage.get(&ValueId::new(body.id(), input)).cloned() {
-                self.copy(block, carry.array(), &snapshot)?;
+                self.copy(block, carry.array(), &snapshot, true)?;
             }
         }
 
@@ -4933,7 +5286,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 } else {
                     result.array().clone()
                 };
-                self.copy(block, &source, carry.array())?;
+                self.copy(block, &source, carry.array(), true)?;
             }
         }
 
@@ -5020,12 +5373,7 @@ impl<'c, 't> Lowering<'c, 't> {
                             let extent = self.literal(block, DataType::I64, extent)?;
                             let negative = append(
                                 block,
-                                arith::cmpi(
-                                    value,
-                                    zero,
-                                    arith::IntegerComparisonPredicate::SignedLessThan,
-                                    self.location,
-                                )?,
+                                arith::cmpi(value, zero, IntegerComparisonPredicate::SignedLessThan, self.location)?,
                             )?;
                             let offset = append(block, arith::select(negative, extent, zero, self.location)?)?;
                             let value = append(block, arith::addi(value, offset, self.location)?)?;
@@ -5053,7 +5401,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 let zero = self.index(block, 0)?;
                 let selected = append(
                     block,
-                    arith::cmpi(selected_valid, zero, arith::IntegerComparisonPredicate::NotEqual, self.location)?,
+                    arith::cmpi(selected_valid, zero, IntegerComparisonPredicate::NotEqual, self.location)?,
                 )?;
 
                 result.predicate = Some(if let Some(predicate) = result.predicate {
@@ -5120,9 +5468,64 @@ fn is_whole_reference_transforms(transforms: &[ArrayReferenceTransform], shape: 
     true
 }
 
+/// Partitions physical threads into maximal contiguous runs of equal register limits. A run at the initial allocation
+/// still executes the grid loop even though it emits no register request.
+fn register_paths(limits: &[u16], width: usize) -> Vec<Range<usize>> {
+    let mut start = 0;
+    limits
+        .chunk_by(|a, b| a == b)
+        .map(|run| {
+            let end = start + width * run.len();
+            let path = start..end;
+            start = end;
+            path
+        })
+        .collect()
+}
+
+/// Intersect the verified role partition with one register path. A role may span several budgets. Every lane must still
+/// execute exactly one claim loop and acknowledge each response.
+fn role_paths(layout: &WarpLayout, budget: Range<usize>) -> Vec<Range<usize>> {
+    layout
+        .assignments()
+        .filter_map(|(_, warps)| {
+            let threads = budget.start.max(32 * warps.start)..budget.end.min(32 * warps.end);
+            (!threads.is_empty()).then_some(threads)
+        })
+        .collect()
+}
+
+/// Keeps register budgets separate until all grid visits finish. The preceding comparisons already exclude threads
+/// below the first remaining range, so each branch needs only an upper bound.
+fn emit_register_paths<'c, 't>(
+    context: &'c Context<'t>,
+    block: &mut DetachedBlock<'c, 't>,
+    thread: KernelValue<'c, 't>,
+    paths: &[Range<usize>],
+    emit: &impl Fn(&mut DetachedBlock<'c, 't>, Option<Range<usize>>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let (path, rest) = paths.split_first().unwrap();
+    if rest.is_empty() {
+        return emit(block, Some(path.clone()));
+    }
+    let location = context.unknown_location();
+    let limit = context.integer_attribute(context.index_type(), path.end as i64);
+    let limit = append(block, arith::constant(limit, location)?)?;
+    let first = IntegerComparisonPredicate::UnsignedLessThan;
+    let test = append(block, arith::cmpi(thread, limit, first, location)?)?;
+    let mut body = context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
+    emit(&mut body, Some(path.clone()))?;
+    body.append_operation(scf::r#yield(&[], location)?)?;
+    let mut other = context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
+    emit_register_paths(context, &mut other, thread, rest, emit)?;
+    other.append_operation(scf::r#yield(&[], location)?)?;
+    block.append_operation(scf::r#if(test, &[], body.try_into()?, Some(other.try_into()?), location)?)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use std::iter::successors;
+    use std::iter::{once, successors};
     use std::num::NonZeroUsize;
 
     use indoc::indoc;
@@ -5145,9 +5548,10 @@ mod tests {
     use ryft_macros::kernel;
     use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
     use ryft_mlir::dialects::mosaic::gpu::{mosaic_gpu_serde_pass_manager, mosaic_gpu_serde_version};
-    use ryft_mlir::dialects::nvgpu;
+    use ryft_mlir::dialects::nvgpu::{DST_ELEMENTS_ATTRIBUTE, NUM_GROUPS_ATTRIBUTE};
     use ryft_mlir::dialects::nvvm::{
-        SharedSpace, SharedSpaceAttributeRef, Tcgen05FenceKind, Tcgen05FenceKindAttributeRef,
+        CtaGroupKind, SharedSpace, SharedSpaceAttributeRef, Tcgen05FenceKind, Tcgen05FenceKindAttributeRef,
+        Tcgen05WaitKind, Tcgen05WaitKindAttributeRef,
     };
     use ryft_mlir::{
         Attribute, BlockArgumentRef, BlockRef, DialectHandle, IntegerAttributeRef, MemRefTypeRef, OperationRef,
@@ -5159,6 +5563,7 @@ mod tests {
     use ryft_xla::KernelCompilerBinding;
 
     use crate::kernels::gpu::authoring::{tmem_matmul, tmem_scaled_matmul, trace_event};
+    use crate::kernels::gpu::lowering::module::build;
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
     use crate::kernels::gpu::quantization::mxfp8_quantize;
     use crate::kernels::gpu::scheduling::{LoopSchedule, LoopWork, Schedule, SharedOffset};
@@ -5334,15 +5739,25 @@ mod tests {
             thread,
             threads,
             specialized: false,
+            register_path: None,
+            warp_layout: None,
+            split_registers: false,
+            native_grid: None,
+            grid_order: None,
+            drain_threads: None,
             explicit_copy_warp: false,
             native_f32_atomic_add: false,
             native_tmem_load_reduce: false,
             early_tmem_release: false,
             isolated_atomic: false,
-            approximate_exp: false,
+            exponential: Exponential::Default,
+            fused_log_add: false,
+            row_reduction: RowReduction::Ordered,
+            precise_reciprocal: false,
             storage: HashMap::new(),
             tma_descriptors: HashMap::new(),
             instruction_scratch: HashMap::new(),
+            prefetched_product: None,
             packed_product: None,
             copy_depth: 1,
             copy_groups: Vec::new(),
@@ -5371,6 +5786,8 @@ mod tests {
             local_pipeline: false,
             last_barrier: None,
             last_allocation: None,
+            input_claim: None,
+            progress: None,
             stream: None,
             #[cfg(feature = "xla")]
             one_sided_fences: true,
@@ -5384,33 +5801,89 @@ mod tests {
     /// consecutive scale copies.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub(super) enum Site {
+        /// Stop following this thread after it exits.
+        Exit,
+
+        /// Set the arrival count for a new barrier.
         Initialize { barrier: [usize; 2], arrivals: usize },
+
+        /// Wait for a barrier phase using block or cluster scope.
         Wait { barrier: [usize; 2], parity: usize, cluster: bool },
+
+        /// Register the bytes that asynchronous transfers must deliver to a barrier.
         Expect { barrier: [usize; 2], bytes: usize },
-        Arrive { barrier: [usize; 2] },
+
+        /// Signal a barrier with relaxed or release ordering.
+        Arrive { barrier: [usize; 2], relaxed: bool },
+
+        /// Signal the selected blocks when the matrix unit finishes reading its left input.
         ReadLeft { barrier: [usize; 2], mask: usize },
+
+        /// Signal the selected blocks when the preceding matrix operations complete.
         Commit { barrier: [usize; 2], mask: usize },
+
+        /// Invalidate a barrier after its last use.
         Retire { barrier: [usize; 2] },
+
+        /// Copy a global tile into shared memory and signal the completion barrier.
         Copy { barrier: [usize; 2], destination: usize },
+
+        /// Copy bytes between shared memory regions and signal the destination barrier.
         Exchange { barrier: [usize; 2], destination: [usize; 2], source: usize, bytes: usize },
+
+        /// Copy scale factors from shared memory to the indicated tensor memory column.
         CopyScales { source: usize, column: usize },
+
+        /// Issue a matrix product with the specified inputs and accumulator column.
         Product { inputs: [usize; 2], column: usize },
+
+        /// Synchronize the specified number of threads at a named block barrier.
         Join { index: usize, threads: usize },
+
+        /// Choose one lane to issue work for its warp.
         Elect,
+
+        /// Order tensor memory accesses around a synchronization point.
         Fence(Tcgen05FenceKind),
+
+        /// Make shared memory writes visible across memory proxies.
         Publish(SharedSpace),
+
+        /// Wait for all outstanding stores or just their reads from shared memory.
         WaitStores { reads_only: bool },
+
+        /// Wait for reads from older store groups, leaving at most `remaining` groups outstanding.
+        ReleaseStores { remaining: usize },
+
+        /// Add a contiguous range of shared memory to global memory with a bulk reduction.
+        Contiguous { slot: usize, bytes: usize },
+
+        /// Record an unrecognized synchronization or asynchronous operation for the verifier.
         Other(String),
     }
 
     /// Follows one thread through an emitted module. Addresses are relative to the shared allocation of the block and
     /// to the first tensor memory column.
     struct Thread<'o, 'c, 't> {
+        /// Block rank within the cluster.
         rank: usize,
+
+        /// Thread index within the block.
         index: usize,
+
+        /// Shared byte address of the first barrier.
         barriers: usize,
+
+        /// Physical slot index for each logical barrier.
         slots: &'o [u8],
+
+        /// Values already evaluated for this thread.
         values: Vec<(ValueRef<'o, 'c, 't>, usize)>,
+
+        /// Tensor loads and stores that still require a matching wait.
+        pending: Vec<Tcgen05WaitKind>,
+
+        /// Synchronization events in program order.
         sites: Vec<Site>,
     }
 
@@ -5499,6 +5972,10 @@ mod tests {
         /// Records the sites of `operation` in execution order. If a predicate depends on data, both branches run, so
         /// that no site can hide there.
         fn run(&mut self, operation: OperationRef<'o, 'c, 't>) {
+            if self.sites.last() == Some(&Site::Exit) {
+                return;
+            }
+
             let operand = |index| operation.operand_value(index).unwrap();
             let value = |thread: &Self, index| thread.evaluate(operand(index)).unwrap();
             let intrinsic = operation.string_attribute("intrin");
@@ -5555,8 +6032,11 @@ mod tests {
                     let barrier = self.barrier(operand(0));
                     self.sites.push(Site::Expect { barrier, bytes: value(self, 1) });
                 }
-                "llvm.nvvm.mbarrier.arrive.scope.cluster.space.cluster" => {
-                    self.sites.push(Site::Arrive { barrier: self.barrier(operand(0)) });
+                "llvm.nvvm.mbarrier.arrive.shared"
+                | "llvm.nvvm.mbarrier.arrive.scope.cluster.space.cluster"
+                | "llvm.nvvm.mbarrier.arrive.relaxed.scope.cluster.space.cluster" => {
+                    let barrier = self.barrier(operand(0));
+                    self.sites.push(Site::Arrive { barrier, relaxed: name.contains(".relaxed.") });
                 }
                 "nvvm.mbarrier.inval" => self.sites.push(Site::Retire { barrier: self.barrier(operand(0)) }),
                 "llvm.nvvm.tcgen05.commit.smem.a.read.cg1" | "llvm.nvvm.tcgen05.commit.smem.a.read.mc.cg2" => {
@@ -5575,7 +6055,12 @@ mod tests {
                 }
                 "nvvm.cp.async.bulk.tensor.shared.cluster.global" => {
                     let [_, destination] = self.locate(operand(0));
-                    self.sites.push(Site::Copy { barrier: self.barrier(operand(5)), destination });
+                    // The barrier follows the coordinates and precedes any multicast mask.
+                    let slot =
+                        operation.dense_integer_32_array_attribute_segment_range("operandSegmentSizes", 3).unwrap();
+                    assert_eq!(slot.len(), 1);
+                    let barrier = self.barrier(operand(slot.start));
+                    self.sites.push(Site::Copy { barrier, destination });
                 }
                 "nvvm.cp.async.bulk.shared.cluster.shared.cta" => {
                     self.sites.push(Site::Exchange {
@@ -5605,8 +6090,11 @@ mod tests {
                 }
                 "nvvm.tcgen05.fence" => {
                     let kind = operation.attribute("kind").unwrap().unwrap();
-                    let kind = kind.cast::<Tcgen05FenceKindAttributeRef>().unwrap();
-                    self.sites.push(Site::Fence(kind.value().unwrap()));
+                    let kind = kind.cast::<Tcgen05FenceKindAttributeRef>().unwrap().value().unwrap();
+                    if kind == Tcgen05FenceKind::Before {
+                        assert!(self.pending.is_empty(), "pending tensor accesses before synchronization");
+                    }
+                    self.sites.push(Site::Fence(kind));
                 }
                 "nvvm.fence.proxy" => {
                     let space = operation.attribute("space").unwrap().unwrap();
@@ -5614,10 +6102,38 @@ mod tests {
                     self.sites.push(Site::Publish(space.value().unwrap()));
                 }
                 "nvvm.cp.async.bulk.wait_group" => {
-                    assert_eq!(operation.integer_attribute("group").unwrap().signless_value(), 0);
-                    self.sites.push(Site::WaitStores { reads_only: operation.has_attribute("read") });
+                    let remaining = operation.integer_attribute("group").unwrap().signless_value() as usize;
+                    if remaining == 0 {
+                        self.sites.push(Site::WaitStores { reads_only: operation.has_attribute("read") });
+                    } else {
+                        assert!(operation.has_attribute("read"));
+                        self.sites.push(Site::ReleaseStores { remaining });
+                    }
                 }
-                "nvvm.tcgen05.ld" | "nvvm.tcgen05.st" | "nvvm.tcgen05.wait" => {}
+                "llvm.inline_asm"
+                    if operation
+                        .string_attribute("asm_string")
+                        .unwrap()
+                        .string()
+                        .as_str()
+                        .unwrap()
+                        .starts_with("cp.reduce.async.bulk.global.shared::cta.bulk_group.add.f32 ") =>
+                {
+                    let slot = value(self, 1);
+                    let bytes = value(self, 2);
+                    self.sites.push(Site::Contiguous { slot, bytes });
+                }
+                "nvvm.exit" => {
+                    assert!(self.pending.is_empty());
+                    self.sites.push(Site::Exit);
+                }
+                "nvvm.tcgen05.ld" => self.pending.push(Tcgen05WaitKind::Load),
+                "nvvm.tcgen05.st" => self.pending.push(Tcgen05WaitKind::Store),
+                "nvvm.tcgen05.wait" => {
+                    let kind = operation.attribute("kind").unwrap().unwrap();
+                    let kind = kind.cast::<Tcgen05WaitKindAttributeRef>().unwrap().value().unwrap();
+                    self.pending.retain(|&access| access != kind);
+                }
                 name if ["barrier", "cluster", "cp.async", "fence", "tcgen05"].iter().any(|s| name.contains(s)) => {
                     self.sites.push(Site::Other(name.to_owned()));
                 }
@@ -5649,8 +6165,13 @@ mod tests {
         limit: Option<(ValueRef<'o, 'c, 't>, usize)>,
     ) -> Vec<Site> {
         let mut values = vec![(body.argument(0).unwrap().as_ref(), rank), (body.argument(3).unwrap().as_ref(), index)];
+        // The block IDs above are ranks within the first cluster. Bind its program coordinate as well so a predicate
+        // combining an issuer election and a masked tile can be evaluated.
+        if let Ok(cluster) = body.argument(12) {
+            values.push((cluster.as_ref(), 0));
+        }
         values.extend(limit);
-        let mut thread = Thread { rank, index, barriers, slots, values, sites: Vec::new() };
+        let mut thread = Thread { rank, index, barriers, slots, values, pending: Vec::new(), sites: Vec::new() };
         for &operation in operations {
             thread.run(operation);
         }
@@ -5663,7 +6184,8 @@ mod tests {
         value: ValueRef<'o, 'c, 't>,
         values: Vec<(ValueRef<'o, 'c, 't>, usize)>,
     ) -> usize {
-        let thread = Thread { rank: 0, index: 0, barriers: 0, slots: &[], values, sites: Vec::new() };
+        let thread =
+            Thread { rank: 0, index: 0, barriers: 0, slots: &[], values, pending: Vec::new(), sites: Vec::new() };
         thread.evaluate(value).unwrap()
     }
 
@@ -6047,6 +6569,34 @@ mod tests {
     }
 
     #[test]
+    fn test_role_paths() {
+        let layout = WarpLayout::new(|roles| {
+            roles.assign(WarpRole::Matrix, 6..7)?;
+            roles.assign(WarpRole::Rows, 0..5)?;
+            roles.assign(WarpRole::Copy, 7..8)?;
+            roles.assign(WarpRole::Store, 5..6)
+        })
+        .unwrap();
+        assert_eq!(role_paths(&layout, 0..128), once(0..128).collect::<Vec<_>>());
+        assert_eq!(role_paths(&layout, 128..256), [128..160, 160..192, 192..224, 224..256]);
+        let threads = register_paths(&[192, 64], 128)
+            .into_iter()
+            .flat_map(|path| role_paths(&layout, path))
+            .flatten()
+            .collect::<Vec<_>>();
+        assert_eq!(threads, (0..256).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn test_register_paths() {
+        assert!(register_paths(&[], 128).is_empty());
+        assert_eq!(register_paths(&[128, 128], 128), once(0..256).collect::<Vec<_>>());
+        assert_eq!(register_paths(&[192, 192, 72, 56], 128), [0..256, 256..384, 384..512]);
+        assert_eq!(register_paths(&[24, 128, 232, 128], 128), [0..128, 128..256, 256..384, 384..512]);
+        assert_eq!(register_paths(&[24, 24, 128, 24], 32), [0..64, 64..96, 96..128]);
+    }
+
+    #[test]
     fn test_module() {
         let definition = copy_definition(ArrayType::scalar(DataType::I32));
         assert_eq!(definition.interpret(vec![Array::scalar(7i32).unwrap()], 1), Ok(vec![Array::scalar(7i32).unwrap()]));
@@ -6410,7 +6960,7 @@ mod tests {
 
                     if matches!(step, "allocate" | "release" | "relinquish") {
                         // Warp zero executes all three, and a pair executes them together.
-                        let kind = if blocks == 2 { nvvm::CtaGroupKind::Cta2 } else { nvvm::CtaGroupKind::Cta1 };
+                        let kind = if blocks == 2 { CtaGroupKind::Cta2 } else { CtaGroupKind::Cta1 };
                         let group = context.nvvm_cta_group_kind_attribute(kind).unwrap();
                         assert_eq!(operation.attribute("group").unwrap(), Some(group.as_ref()));
 
@@ -6563,17 +7113,12 @@ mod tests {
                         match operation.name().as_str().unwrap() {
                             "nvgpu.device_async_copy" => {
                                 copies.push(
-                                    operation
-                                        .integer_attribute(nvgpu::DST_ELEMENTS_ATTRIBUTE)
-                                        .unwrap()
-                                        .signless_value(),
+                                    operation.integer_attribute(DST_ELEMENTS_ATTRIBUTE).unwrap().signless_value(),
                                 );
                             }
                             "nvgpu.device_async_create_group" => groups += 1,
                             "nvgpu.device_async_wait" => {
-                                waits.push(
-                                    operation.integer_attribute(nvgpu::NUM_GROUPS_ATTRIBUTE).unwrap().signless_value(),
-                                );
+                                waits.push(operation.integer_attribute(NUM_GROUPS_ATTRIBUTE).unwrap().signless_value());
                             }
                             _ => {}
                         }
@@ -6647,7 +7192,7 @@ mod tests {
 
                     let guard = vectors.parent_operation().unwrap().unwrap();
                     assert_eq!(guard.name().as_str(), Ok("scf.if"));
-                    assert_eq!(operation.integer_attribute(nvgpu::DST_ELEMENTS_ATTRIBUTE).unwrap().signless_value(), 8);
+                    assert_eq!(operation.integer_attribute(DST_ELEMENTS_ATTRIBUTE).unwrap().signless_value(), 8);
                     sequence.push("copy");
                 }
                 "nvvm.cp.async.commit.group" => {
@@ -7007,8 +7552,7 @@ mod tests {
             for operation in operations(&module) {
                 match operation.name().as_str().unwrap() {
                     "nvgpu.device_async_copy" => {
-                        copies
-                            .push(operation.integer_attribute(nvgpu::DST_ELEMENTS_ATTRIBUTE).unwrap().signless_value());
+                        copies.push(operation.integer_attribute(DST_ELEMENTS_ATTRIBUTE).unwrap().signless_value());
                     }
                     "memref.store"
                         if operation.parent_operation().unwrap().unwrap().name().as_str() == Ok("scf.if") =>
@@ -7053,7 +7597,7 @@ mod tests {
                 "nvgpu.device_async_copy" => {
                     let pairs = operation.parent_operation().unwrap().unwrap();
                     assert_eq!(pairs.name().as_str(), Ok("scf.for"));
-                    let width = operation.integer_attribute(nvgpu::DST_ELEMENTS_ATTRIBUTE).unwrap().signless_value();
+                    let width = operation.integer_attribute(DST_ELEMENTS_ATTRIBUTE).unwrap().signless_value();
                     copies.push((integer_constant(pairs.operand_value(1).unwrap()), width));
                 }
                 "memref.load" if !is_shared(operation.operand_value(0).unwrap()) => {
@@ -7211,14 +7755,10 @@ mod tests {
                         }
                         "nvgpu.device_async_copy" => {
                             assert!(dynamic_offset(operation.operand_value(3).unwrap()));
-                            copies.push(
-                                operation.integer_attribute(nvgpu::DST_ELEMENTS_ATTRIBUTE).unwrap().signless_value(),
-                            );
+                            copies.push(operation.integer_attribute(DST_ELEMENTS_ATTRIBUTE).unwrap().signless_value());
                         }
                         "nvgpu.device_async_wait" => {
-                            waits.push(
-                                operation.integer_attribute(nvgpu::NUM_GROUPS_ATTRIBUTE).unwrap().signless_value(),
-                            );
+                            waits.push(operation.integer_attribute(NUM_GROUPS_ATTRIBUTE).unwrap().signless_value());
                         }
                         _ => {}
                     }
@@ -7231,6 +7771,143 @@ mod tests {
             }
             assert_eq!(storage[0], storage[1]);
         }
+    }
+
+    #[test]
+    fn test_lowering_warp_layout_pack() {
+        let context = Context::new();
+        let layout = WarpLayout::new(|roles| {
+            roles.assign(WarpRole::Correction, 0..4)?;
+            roles.assign(WarpRole::Rows, 4..12)?;
+            roles.assign(WarpRole::Copy, 12..13)?;
+            roles.assign(WarpRole::Matrix, 13..14)?;
+            roles.assign(WarpRole::Store, 14..15)?;
+            roles.assign(WarpRole::Reserve, 15..16)
+        })
+        .unwrap();
+        let module = build(
+            &context,
+            &Target::new(10, 0).unwrap(),
+            Launch::new(layout.threads_per_block() as u32).unwrap(),
+            "pack",
+            &[],
+            &SharedMemory::default(),
+            &[],
+            [1, 1, 1],
+            |block, _, _, _| {
+                let physical = block.argument(3)?.as_ref();
+                let mut lowering = lowering(&context, physical, block.argument(9)?.as_ref());
+                lowering.warp_layout = Some(layout);
+                lowering.with_participants(block, Participants::Compute, |lowering, body| {
+                    assert_ne!(lowering.thread, physical);
+                    let _ = append(body, arith::addi(lowering.thread, lowering.thread, lowering.location)?)?;
+                    Ok(())
+                })?;
+                assert_eq!(lowering.thread, physical);
+                assert_eq!(lowering.allocation_warp(), Some(416..448));
+                lowering.with_participants(block, Participants::ProductWarp, |_, _| Ok(()))?;
+                lowering.with_participants(block, Participants::CopyIssuer, |_, _| Ok(()))
+            },
+        )
+        .unwrap();
+        let [row, matrix] = named_operations(&module, "arith.subi");
+        assert_eq!(integer_constant(row.operand_value(1).unwrap()), 128);
+        assert_eq!(integer_constant(matrix.operand_value(1).unwrap()), 416);
+        let comparisons: [_; 3] = named_operations(&module, "arith.cmpi");
+        assert_eq!(comparisons.map(|op| integer_constant(op.operand_value(1).unwrap())), [128, 32, 384]);
+        let [work] = named_operations(&module, "arith.addi");
+        assert_eq!(work.operand_value(0).unwrap(), comparisons[0].operand_value(0).unwrap());
+        assert_eq!(work.parent_operation().unwrap().unwrap().name().as_str(), Ok("scf.if"));
+        assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_lowering_warp_layout() {
+        // The three ordinary operations communicate through shared memory. Each role traverses the whole array, and
+        // each publication is joined before the next role starts.
+        let matrix = ArrayType::new_static(DataType::F32, [2048]);
+        let parameter = KernelParameter::whole_array(matrix, KernelParameterAccess::ReadWrite).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+        let definition = KernelDefinition::<GpuOperation>::trace(call, |(references, _)| {
+            let input = references[0].read()?;
+            let square = input.mul(&input)?;
+            let sum = square.add(&input)?;
+            references[0].write(&sum.mul(&input)?)
+        })
+        .unwrap();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let rows = work.entry().rows().collect::<Vec<_>>();
+        assert_eq!(rows.len(), 3);
+        let target = Target::new(10, 0).unwrap();
+        let context = Context::new();
+        let schedule = KernelSchedule::new();
+        let mut keys = Vec::new();
+        for (ranges, limits, expected) in [
+            ([0..8, 8..12, 12..16], [192, 192, 72, 56], [192, 72, 56]),
+            ([4..12, 0..4, 12..16], [72, 192, 192, 56], [72, 192, 56]),
+        ] {
+            let layout = WarpLayout::new(|roles| {
+                for (index, range) in ranges.into_iter().enumerate() {
+                    roles.assign(WarpRole::Work(index), range)?;
+                }
+                // SAFETY: This test only inspects the generated module.
+                unsafe { roles.registers(limits) }
+            })
+            .unwrap();
+            let assignment = Schedule::ordinary(&work)
+                .with_rows(layout.threads_per_block() as u32, |roles| {
+                    for (index, row) in rows.iter().enumerate() {
+                        roles.assign(layout.work(index)?, row)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let options = Options::default().with_loop_schedule(assignment.clone()).with_warp_layout(layout.clone());
+            let report = Compiler.report(&kernel, &target, &options, &schedule);
+            let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+            assert!(module.verify().unwrap());
+            let [launch] = named_operations(&module, "gpu.launch");
+            assert_eq!(integer_constant(launch.operand_value(4).unwrap()), 512);
+            let limits_ir: [_; 3] = named_operations(&module, "nvvm.setmaxregister");
+            assert_eq!(limits_ir.map(|op| op.integer_attribute("regCount").unwrap().signless_value()), expected);
+            assert_serializes(&module);
+            assert_eq!(
+                report.settings()["unverified_register_limits"],
+                KernelSetting::Applied(format!("128 per thread, 65536 per block, then {limits:?}"))
+            );
+            keys.push(Compiler.code_generation_key(&target, &options, &report).unwrap());
+            let mut requests = limits.into_iter().flat_map(|limit| [limit; 4]).collect::<Vec<_>>();
+            requests[15] = 32;
+            let experimental = WarpLayout::new(|roles| {
+                for index in 0..3 {
+                    let warps = options.warp_layout().unwrap().warps(WarpRole::Work(index)).unwrap();
+                    roles.assign(WarpRole::Work(index), warps)?;
+                }
+                // SAFETY: Inspect the emitted IR only. The non-uniform warpgroup is never executed.
+                unsafe { roles.experimental_warp_registers(128, &requests) }
+            })
+            .unwrap();
+            let requested = options.clone().with_warp_layout(experimental);
+            let report = Compiler.report(&kernel, &target, &requested, &schedule);
+            assert!(report.settings().contains_key("experimental_warp_register_limits"));
+            assert_ne!(keys.last().unwrap(), &Compiler.code_generation_key(&target, &requested, &report).unwrap());
+            let module = Compiler.module(&context, &kernel, &target, &requested, &schedule).unwrap();
+            let limits_ir: [_; 4] = named_operations(&module, "nvvm.setmaxregister");
+            assert_eq!(
+                limits_ir.map(|op| op.integer_attribute("regCount").unwrap().signless_value()),
+                [expected[0], expected[1], expected[2], 32]
+            );
+            assert_serializes(&module);
+            let pin = |threads| options.clone().with_launch(Launch::new(threads).unwrap());
+            assert!(Compiler.admit(&kernel, &target, &pin(512), &schedule).is_ok());
+            assert!(Compiler.admit(&kernel, &target, &pin(256), &schedule).is_err());
+            let lower = schedule.with_maximum_scratch_bytes(16);
+            assert!(Compiler.admit(&kernel, &target, &options, &lower).is_err());
+            let other = WarpLayout::new(|roles| roles.assign(WarpRole::Work(3), 0..16)).unwrap();
+            assert!(Compiler.admit(&kernel, &target, &options.with_warp_layout(other), &schedule).is_err());
+        }
+        assert_ne!(keys[0], keys[1]);
     }
 
     #[test]
@@ -7617,6 +8294,205 @@ mod tests {
     }
 
     #[test]
+    fn test_lowering_partitioned_copies() {
+        #[kernel(crate = "ryft_kernels")]
+        fn copied<const ROWS: usize>(
+            #[input(data_type = F32, rank = 2)] left: &Array,
+            #[input(data_type = F32, rank = 2)] right: &Array,
+            #[output(data_type = F32, shape = [ROWS, 64])] output: &mut Array,
+        ) {
+            let a = scratch_aligned::<f32>([ROWS, 64], 16);
+            let b = scratch_aligned::<f32>([ROWS, 64], 16);
+            let first = left.copy_to(a);
+            let second = right.copy_to(b);
+            first.wait();
+            second.wait();
+            output.store(a.load() + b.load());
+        }
+
+        let context = Context::new();
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let launch = Launch::new(128).unwrap().with_blocks_per_cluster(2).unwrap();
+        let options = Options::default().with_launch(launch);
+        let schedule = KernelSchedule::new();
+        let tile = ArrayType::new_static(DataType::F32, [16, 64]);
+        let definition = copied::definition::<16>(&tile, &tile).unwrap();
+        let kernel = definition.verify().unwrap();
+        let lowered = module(&context, &kernel, &target, &options, &schedule).unwrap();
+        assert_eq!(lowered.shared_memory_bytes, 4096);
+        let module = lowered.into_module();
+        let [launch] = named_operations(&module, "gpu.launch");
+        let body = launch.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+        let block = body.argument(0).unwrap().as_ref();
+        let [_, _, rows] = named_operations(&module, "scf.for");
+        named_operations::<1>(&module, "nvgpu.device_async_wait");
+        named_operations::<0>(&module, "nvvm.cluster.wait");
+
+        // Both blocks copy four consecutive elements per lane and read the same local offsets.
+        for copy in named_operations::<2>(&module, "nvgpu.device_async_copy") {
+            let vectors = copy.parent_operation().unwrap().unwrap();
+            let body = vectors.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+            let index = body.argument(0).unwrap().as_ref();
+            assert_eq!(copy.integer_attribute(DST_ELEMENTS_ATTRIBUTE).unwrap().signless_value(), 4);
+            assert_eq!(integer_constant(vectors.operand_value(1).unwrap()), 128);
+            for rank in 0..2 {
+                for lane in [0, 15, 16, 63, 127] {
+                    let value = |i| evaluate(copy.operand_value(i).unwrap(), vec![(block, rank), (index, lane)]);
+                    assert_eq!(value(1), 4 * lane);
+                    assert_eq!(value(3), 512 * rank + 4 * lane);
+                }
+            }
+        }
+
+        let index = rows.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap().argument(0).unwrap().as_ref();
+        let stores = named_operations::<4>(&module, "memref.store");
+        let loads = named_operations::<8>(&module, "memref.load");
+        for ((store, pair), offset) in stores.iter().zip(loads.as_chunks::<2>().0).zip([0, 1, 256, 257]) {
+            for rank in 0..2 {
+                for element in [0, 62, 64, 254] {
+                    let value = |value| evaluate(value, vec![(block, rank), (index, element)]);
+                    let local = element + offset;
+                    assert!(pair.iter().all(|load| value(load.operand_value(1).unwrap()) == local));
+                    assert_eq!(value(store.operand_value(2).unwrap()), 512 * rank + local);
+                }
+            }
+        }
+        assert_serializes(&module);
+
+        let tile = ArrayType::new_static(DataType::F32, [128, 64]);
+        let definition = copied::definition::<128>(&tile, &tile).unwrap();
+        let kernel = definition.verify().unwrap();
+        for depth in [1, 2] {
+            let schedule = KernelSchedule::new().with_buffering_depth(NonZeroUsize::new(depth).unwrap());
+            let compiled = Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
+            assert_eq!(compiled.shared_memory_bytes(), 32 * 1024);
+            let emitted = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+            named_operations::<2>(&emitted, "nvgpu.device_async_create_group");
+            let waits =
+                operations(&emitted).into_iter().filter(|op| op.name().as_str() == Ok("nvgpu.device_async_wait"));
+            assert_eq!(waits.count(), if depth == 1 { 2 } else { 1 });
+            assert_serializes(&emitted);
+        }
+        let dynamic = Schedule::ordinary(&LoopWork::new(&kernel).unwrap()).with_dynamic_grid().unwrap();
+        let dynamic = options.clone().with_loop_schedule(LoopSchedule::Explicit(dynamic));
+        let plan = Plan::new(&kernel, &target, &dynamic, &schedule).unwrap();
+        assert!(plan.grid_claim.is_some());
+        assert!(!plan.partitioned_copies);
+        let fits = schedule.with_maximum_scratch_bytes(32 * 1024);
+        assert!(Plan::new(&kernel, &target, &options, &fits).unwrap().partitioned_copies);
+        let short = schedule.with_maximum_scratch_bytes(32 * 1024 - 1);
+        assert!(matches!(Plan::new(&kernel, &target, &options, &short), Err(Error::SharedMemory { .. })));
+        let other = Target::new(10, 3).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        assert!(!Plan::new(&kernel, &other, &options, &schedule).unwrap().partitioned_copies);
+        let options = options.with_tma(true);
+        let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+        assert!(!plan.partitioned_copies);
+        assert_eq!(plan.tma_copies.len(), 2);
+        assert_eq!(plan.shared_memory.bytes, 65560);
+    }
+
+    #[test]
+    fn test_lowering_partitioned_copies_with_conversion() {
+        let parameters = [
+            (DataType::F32, KernelParameterAccess::ReadOnly),
+            (DataType::I32, KernelParameterAccess::ReadOnly),
+            (DataType::F16, KernelParameterAccess::WriteOnly),
+        ]
+        .map(|(element, access)| {
+            KernelParameter::whole_array(ArrayType::new_static(element, [16, 64]), access).unwrap()
+        });
+        let call = KernelCallOperation::new(Grid::empty(), parameters.into()).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            let left = context.scratch::<f32>([16, 64], 16)?;
+            let right = context.scratch::<i32>([16, 64], 16)?;
+            context.wait(&context.async_copy(&references[0], &left)?)?;
+            context.wait(&context.async_copy(&references[1], &right)?)?;
+            let value = left.read()?.add(&right.read()?.convert_element_type(DataType::F32)?)?;
+            references[2].write(&value.convert_element_type(DataType::F16)?)
+        })
+        .unwrap();
+        let kernel = definition.verify().unwrap();
+        let context = Context::new();
+        let launch = Launch::new(128).unwrap().with_blocks_per_cluster(2).unwrap();
+        let options = Options::default().with_launch(launch);
+        let target = Target::new(10, 0).unwrap();
+        let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
+        let events = operations(&module)
+            .into_iter()
+            .filter_map(|op| match op.name().as_str().unwrap() {
+                "nvgpu.device_async_create_group" => Some("commit"),
+                "nvgpu.device_async_wait" => Some("wait"),
+                "gpu.barrier" => Some("publish"),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(events, ["commit", "wait", "publish", "commit", "wait", "publish"]);
+        named_operations::<0>(&module, "nvvm.cluster.wait");
+
+        // Rank one starts at element 512 in each global buffer, regardless of element width.
+        let [launch] = named_operations(&module, "gpu.launch");
+        let body = launch.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+        let block = body.argument(0).unwrap().as_ref();
+        let [_, _, rows] = named_operations(&module, "scf.for");
+        let index = rows.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap().argument(0).unwrap().as_ref();
+        let value = |v| evaluate(v, vec![(block, 1), (index, 0)]);
+        let [first, ..] = named_operations::<4>(&module, "memref.store");
+        assert_eq!(value(first.operand_value(2).unwrap()), 512);
+        let [left, right, ..] = named_operations::<8>(&module, "memref.load");
+        for load in [left, right] {
+            assert_eq!(value(load.operand_value(1).unwrap()), 0);
+        }
+        assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_lowering_partitioned_copies_fallback() {
+        #[kernel(crate = "ryft_kernels")]
+        fn transformed(
+            #[input(data_type = F32, rank = 2)] input: &Array,
+            #[output(data_type = F32, shape = [16, 64])] output: &mut Array,
+        ) {
+            let tile = scratch_aligned::<f32>([16, 64], 16);
+            let token = input.slice([1..17, 0..64]).copy_to(tile);
+            token.wait();
+            let x = tile.load();
+            output.store(x + x);
+        }
+
+        #[kernel(crate = "ryft_kernels")]
+        fn shared_source(
+            #[input(data_type = F32, rank = 2)] input: &Array,
+            #[output(data_type = F32, shape = [16, 64])] output: &mut Array,
+        ) {
+            let tile = scratch_aligned::<f32>([16, 64], 16);
+            let token = input.copy_to(tile);
+            token.wait();
+            output.store(tile.load() + input.load());
+        }
+
+        let target = Target::new(10, 0).unwrap();
+        let launch = Launch::new(128).unwrap().with_blocks_per_cluster(2).unwrap();
+        let options = Options::default().with_launch(launch);
+        let schedule = KernelSchedule::new();
+        for definition in [
+            transformed::definition(&ArrayType::new_static(DataType::F32, [17, 64])).unwrap(),
+            shared_source::definition(&ArrayType::new_static(DataType::F32, [16, 64])).unwrap(),
+        ] {
+            let kernel = definition.verify().unwrap();
+            let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+            assert!(plan.partitioned_store.is_some());
+            assert!(!plan.partitioned_copies);
+            assert_eq!(plan.shared_memory.bytes, 4096);
+            let context = Context::new();
+            let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+            named_operations::<1>(&module, "nvgpu.device_async_wait");
+            named_operations::<2>(&module, "nvvm.cluster.wait");
+            assert_serializes(&module);
+        }
+    }
+
+    #[test]
     fn test_lowering_write_partition() {
         let tile = ArrayType::new_static(DataType::F32, [8, 64]);
         let parameters =
@@ -7823,10 +8699,7 @@ mod tests {
                 let name = operation.name();
                 match name.as_str().unwrap() {
                     "nvgpu.device_async_wait" => {
-                        assert_eq!(
-                            operation.integer_attribute(nvgpu::NUM_GROUPS_ATTRIBUTE).unwrap().signless_value(),
-                            0,
-                        );
+                        assert_eq!(operation.integer_attribute(NUM_GROUPS_ATTRIBUTE).unwrap().signless_value(), 0,);
                         events.push("wait".to_owned());
                     }
                     "gpu.barrier" | "nvvm.cluster.arrive" => events.push(name.as_str().unwrap().to_owned()),
@@ -7899,7 +8772,7 @@ mod tests {
     fn test_lowering_address_index_predicate() {
         let mlir_context = Context::new();
         let source_type = ArrayType::new_static(DataType::F32, [3]);
-        let module = module::build(
+        let module = build(
             &mlir_context,
             &Target::new(9, 0).unwrap(),
             Launch::new(32).unwrap(),
@@ -9643,7 +10516,7 @@ mod tests {
             let mlir_context = Context::new();
             let source_type = ArrayType::new_static(DataType::F32, [3]);
             let index_type = ArrayType::scalar(data_type);
-            let module = module::build(
+            let module = build(
                 &mlir_context,
                 &Target::new(9, 0).unwrap(),
                 Launch::new(32).unwrap(),

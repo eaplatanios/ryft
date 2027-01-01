@@ -41,11 +41,13 @@ arrow-schema = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 glob = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
 lru.workspace = true
 parquet = { workspace = true, optional = true }
 serde.workspace = true
 serde_arrow = { workspace = true, optional = true }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2 = { workspace = true, optional = true }
 thiserror.workspace = true
 zstd = { workspace = true, optional = true }
 
@@ -60,7 +62,7 @@ tempfile.workspace = true
 default = []
 checkpoints = ["dep:ryft-checkpoints"]
 compression = ["dep:flate2", "dep:zstd"]
-hugging-face = ["parquet", "dep:glob", "ryft-core/hugging-face"]
+hugging-face = ["parquet", "dep:glob", "dep:hex", "dep:sha2", "ryft-core/hugging-face"]
 object-store = ["ryft-core/object-store"]
 parquet = [
     "dep:arrow-array",

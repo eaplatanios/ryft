@@ -240,14 +240,15 @@ use std::num::NonZeroUsize;
 
 use ryft_core::macros::check_count;
 use ryft_core::{
-    Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform, ArrayType,
-    ConditionOperation, Context, DifferentiableOperation, DifferentiableType, DifferentiationContext,
-    DifferentiationDriver, DifferentiationDual, DifferentiationError, DifferentiationPolicy, Dimension, MaybeZero,
+    Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayType, Concretizable, Context, DifferentiableOperation,
+    DifferentiableType, DifferentiationContext, DifferentiationDriver, DifferentiationDual, DifferentiationError,
+    DifferentiationPolicy, DifferentiationRule, Dimension, ElementwiseDerivativeAlignment, MaybeZero,
     MemberDifferentiableOperation, Operation, OperationPayloadProjection, ProgramError, ReferenceAccessMode,
-    ReferenceEffect, ReferenceReadOperation, ReferenceWriteOperation, RegionRef, ResidualZeroProvider, Type, Typed,
-    TypedProgram, ValueId, WhileOperation, Zero, validated_reference_access_descriptors,
+    ReferenceEffect, RegionRef, ResidualZeroProvider, Type, Typed, TypedProgram, ValueId, ValueProjection,
+    WhileOperation, Zero, validated_reference_access_descriptors,
 };
 
+use crate::authoring::KernelCallContext;
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelError};
 use crate::compilation::VerifiedKernel;
 use crate::contracts::KernelEffects;
@@ -660,83 +661,80 @@ impl<Extension: KernelExtension> VerifiedKernel<'_, Extension> {
 
 impl<C> DifferentiableOperation<C> for KernelOperation
 where
-    C: Context<Type = ArrayIrType, Operation = Self> + Zero<C::Value>,
-    ArrayOperation<Array>: MemberDifferentiableOperation<C>,
-    ConditionOperation<ArrayIrType>: DifferentiableOperation<C>,
-    WhileOperation<ArrayIrType>: DifferentiableOperation<C>,
-    ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>: DifferentiableOperation<C>,
-    ReferenceWriteOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>: DifferentiableOperation<C>,
+    C: Context<Type = ArrayIrType, Constant = ArrayIrValue<Array>, Operation = Self>
+        + Zero<C::Value>
+        + KernelCallContext<NoKernelExtension>,
+    C::Value: Concretizable<bool> + ValueProjection<ArrayType, Projected: ElementwiseDerivativeAlignment<ArrayType>>,
+    ArrayIrOperation<Array>: MemberDifferentiableOperation<C>,
 {
+    #[inline]
     fn jvp<D: DifferentiationDriver<C>, P: DifferentiationPolicy<C>>(
         &self,
         context: &DifferentiationContext<C, P>,
         driver: &D,
         inputs: &[DifferentiationDual<C::Value>],
     ) -> Result<Vec<DifferentiationDual<C::Value>>, DifferentiationError> {
+        self.jvp_with_rule(DifferentiationRule::Jvp, context, driver, inputs)
+    }
+
+    #[inline]
+    fn jvp_for_transpose<D: DifferentiationDriver<C>, P: DifferentiationPolicy<C>>(
+        &self,
+        context: &DifferentiationContext<C, P>,
+        driver: &D,
+        inputs: &[DifferentiationDual<C::Value>],
+    ) -> Result<Vec<DifferentiationDual<C::Value>>, DifferentiationError> {
+        self.jvp_with_rule(DifferentiationRule::JvpForTranspose, context, driver, inputs)
+    }
+}
+
+impl KernelOperation {
+    /// Applies the selected `rule` of this operation, which belongs to a kernel body or to a program around it.
+    fn jvp_with_rule<C, D, P>(
+        &self,
+        rule: DifferentiationRule,
+        context: &DifferentiationContext<C, P>,
+        driver: &D,
+        inputs: &[DifferentiationDual<C::Value>],
+    ) -> Result<Vec<DifferentiationDual<C::Value>>, DifferentiationError>
+    where
+        C: Context<Type = ArrayIrType, Constant = ArrayIrValue<Array>, Operation = Self>
+            + Zero<C::Value>
+            + KernelCallContext<NoKernelExtension>,
+        C::Value:
+            Concretizable<bool> + ValueProjection<ArrayType, Projected: ElementwiseDerivativeAlignment<ArrayType>>,
+        D: DifferentiationDriver<C>,
+        P: DifferentiationPolicy<C>,
+        ArrayIrOperation<Array>: MemberDifferentiableOperation<C>,
+    {
         // A tile load's padding and a tile store's replacement play the same role in the JVP.
         let value = match self {
-            Self::Portable(ArrayIrOperation::Array(operation)) => {
-                return operation.jvp_in_parent(context, driver, inputs);
+            Self::Portable(operation) => {
+                return match rule {
+                    DifferentiationRule::Jvp => operation.jvp_in_parent(context, driver, inputs),
+                    DifferentiationRule::JvpForTranspose => {
+                        operation.jvp_for_transpose_in_parent(context, driver, inputs)
+                    }
+                };
             }
-            Self::Portable(ArrayIrOperation::Condition(operation)) => {
-                return operation.jvp(context, driver, inputs);
+            Self::Call(call) => {
+                return call.jvp_in_family(self.clone(), context, driver, inputs, |call, body| {
+                    KernelDefinition::new(call.clone(), body.to_program())
+                });
             }
-            Self::Portable(ArrayIrOperation::While(operation)) => {
-                return operation.jvp(context, driver, inputs);
+            Self::Composite(operation) => {
+                return match rule {
+                    DifferentiationRule::Jvp => operation.jvp(context, driver, inputs),
+                    DifferentiationRule::JvpForTranspose => operation.jvp_for_transpose(context, driver, inputs),
+                };
             }
-            Self::Portable(ArrayIrOperation::ReferenceRead(operation)) => {
-                return operation.jvp(context, driver, inputs);
-            }
-            Self::Portable(ArrayIrOperation::ReferenceWrite(operation)) => {
-                return operation.jvp(context, driver, inputs);
-            }
-            Self::Portable(
-                ArrayIrOperation::Dimension(_)
-                | ArrayIrOperation::DimensionSize(_)
-                | ArrayIrOperation::DimensionFromScalar(_)
-                | ArrayIrOperation::DimensionToScalar(_)
-                | ArrayIrOperation::Zero(_)
-                | ArrayIrOperation::One(_)
-                | ArrayIrOperation::Iota(_)
-                | ArrayIrOperation::Compare(_),
-            )
-            | Self::WindowMask(_) => return context.jvp_structural_operation(self.clone(), inputs),
+            Self::CompositeTranspose(operation) => return operation.jvp(context, driver, inputs),
+            Self::WindowMask(_) => return context.jvp_structural_operation(self.clone(), inputs),
             Self::TileLoad(operation) => 1 + operation.block_shape().len(),
             Self::TileStore(operation) if !operation.is_atomic() => 1 + operation.block_shape().len(),
             Self::MaskedLoad(_) => 2,
             Self::MaskedStore(_) => 1,
-            Self::Portable(
-                ArrayIrOperation::ReferenceNew(_)
-                | ArrayIrOperation::ReferenceSwap(_)
-                | ArrayIrOperation::ReferenceAddUpdate(_)
-                | ArrayIrOperation::ReferenceAtomicAddUpdate(_)
-                | ArrayIrOperation::ReferenceFreeze(_)
-                | ArrayIrOperation::ParallelAllGather(_)
-                | ArrayIrOperation::ParallelSumScatter(_)
-                | ArrayIrOperation::ParallelAllToAll(_)
-                | ArrayIrOperation::ParallelRaggedAllToAll(_)
-                | ArrayIrOperation::Reshape(_)
-                | ArrayIrOperation::Broadcast(_)
-                | ArrayIrOperation::Pad(_)
-                | ArrayIrOperation::Concatenate(_)
-                | ArrayIrOperation::DynamicSlice(_)
-                | ArrayIrOperation::ShardMap(_)
-                | ArrayIrOperation::Scan(_)
-                | ArrayIrOperation::Rematerialize(_)
-                | ArrayIrOperation::LinearCall(_)
-                | ArrayIrOperation::Call(_)
-                | ArrayIrOperation::RngBitGenerator(_)
-                | ArrayIrOperation::Assert(_)
-                | ArrayIrOperation::Guard(_)
-                | ArrayIrOperation::Cast(_)
-                | ArrayIrOperation::CustomCall(_)
-                | ArrayIrOperation::Composite(_)
-                | ArrayIrOperation::LiftedComposite(_)
-                | ArrayIrOperation::CompositeTranspose(_)
-                | ArrayIrOperation::LiftedCompositeTranspose(_),
-            )
-            | Self::Call(_)
-            | Self::Scratch(_)
+            Self::Scratch(_)
             | Self::TileStore(_)
             | Self::AsyncCopy(_)
             | Self::Wait(_)
@@ -789,6 +787,129 @@ where
     }
 }
 
+impl KernelCallOperation {
+    /// Differentiates a call to this kernel that belongs to a program of another operation family. An operation family
+    /// that can hold kernel calls uses this function in its [`DifferentiableOperation::jvp`] implementation.
+    ///
+    /// The rule replaces the call with calls to the kernels that [`VerifiedKernel::jvp`] or
+    /// [`VerifiedKernel::pushforward`] derive from its body. A single call computes the outputs together with their
+    /// tangents in an ordinary JVP. If the tangents are computed later (e.g., in a linearization), then the original
+    /// call computes the outputs and a separate call computes the tangents. If no input or no output has a tangent,
+    /// then the original call remains and its outputs have zero tangents.
+    ///
+    /// # Parameters
+    ///
+    ///   - `operation`: Operation of the enclosing family that represents this call.
+    ///   - `context`: Differentiation context of the instruction.
+    ///   - `driver`: Differentiation driver that provides the kernel body as its only region.
+    ///   - `inputs`: Primal inputs of the call with their tangents.
+    ///   - `definition`: Function that recovers the [`KernelDefinition`] of a call from its body in the enclosing
+    ///     family. The rule only calls it if it needs a derivative.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgramError::UnsupportedOperation`] if the kernel has no automatic derivative. It also returns the
+    /// errors of `definition` and of the contexts that evaluate the calls.
+    pub fn jvp_in_family<C, D, P, Extension, F>(
+        &self,
+        operation: C::Operation,
+        context: &DifferentiationContext<C, P>,
+        driver: &D,
+        inputs: &[DifferentiationDual<C::Value>],
+        definition: F,
+    ) -> Result<Vec<DifferentiationDual<C::Value>>, DifferentiationError>
+    where
+        C: KernelCallContext<Extension>,
+        C::Value: ValueProjection<ArrayType, Projected: ElementwiseDerivativeAlignment<ArrayType>>,
+        D: DifferentiationDriver<C>,
+        P: DifferentiationPolicy<C>,
+        Extension: KernelExtension,
+        F: FnOnce(&Self, RegionRef<'_, C::Constant, C::Operation>) -> Result<KernelDefinition<Extension>, KernelError>,
+    {
+        self.validate_region_count(driver.region_count())?;
+
+        // A structural zero needs no buffer. The body differentiates reads of an unselected input as constants.
+        let primals = inputs.iter().map(|input| input.primal().clone()).collect::<Vec<_>>();
+        let (indices, tangents): (Vec<_>, Vec<_>) = inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, input)| Some((index, input.tangent().as_value()?.clone())))
+            .unzip();
+
+        // One fused launch computes the primal outputs and their tangents together. That call cannot be divided later,
+        // so tangents that wait for their own inputs or for transposition need a launch of their own. Rematerialization
+        // is why the contexts alone do not decide this, because it derives its body in one context before dividing it.
+        let is_fused = context.rule() == DifferentiationRule::Jvp && std::ptr::eq(context.primal(), context.tangent());
+        let live = self
+            .parameter_output_types()
+            .map(|r#type| Ok(!r#type.tangent()?.is_zero_space()))
+            .collect::<Result<Vec<_>, DifferentiationError>>()?;
+        if indices.is_empty() || !live.contains(&true) {
+            let outputs = context.primal().bind(operation, driver.region_programs(), &primals)?;
+            return outputs.into_iter().map(DifferentiationDual::new_with_zero_tangent).collect();
+        }
+
+        // Staging can defer verification to the consumer of the call, whose ordered assertion then keeps a failure
+        // observable. A derivative accepts only effects on the kernel's own arrays, so the proof must exist here.
+        let definition = definition(self, driver.region(0)?).map_err(ProgramError::custom)?;
+        let verified = definition.verify().map_err(unsupported_derivative)?;
+
+        // Some bodies only support separate launches (e.g., a tile load with a runtime bounds check). Any other error
+        // does not depend on the number of launches.
+        let jvp = match is_fused.then(|| verified.jvp(&indices)) {
+            Some(Ok(jvp)) => Some(jvp),
+            None
+            | Some(Err(
+                KernelTransformError::Unsupported { .. }
+                | KernelTransformError::Kernel(
+                    KernelError::UnsupportedOperation { .. }
+                    | KernelError::Program(ProgramError::UnsupportedOperation { .. }),
+                )
+                | KernelTransformError::Differentiation(DifferentiationError::Program(
+                    ProgramError::UnsupportedOperation { .. },
+                )),
+            )) => None,
+            Some(Err(error)) => return Err(unsupported_derivative(error)),
+        };
+
+        let (outputs, tangents) = if let Some(jvp) = jvp {
+            let mut outputs = context.primal().call_kernel(&jvp, &[primals, tangents].concat())?;
+            check_count!("output", outputs, jvp.operation().parameter_output_types().count(), ProgramError);
+
+            let tangents = outputs.split_off(live.len());
+            (outputs, tangents)
+        } else {
+            // An eager context executes the primal call immediately, so report an unsupported derivative first.
+            let pushforward = verified.pushforward(&indices).map_err(unsupported_derivative)?;
+            pushforward.verify().map_err(unsupported_derivative)?;
+            let outputs = context.primal().bind(operation, driver.region_programs(), &primals)?;
+
+            // The pushforward recomputes the intermediate values that it needs, so only the primal inputs are saved.
+            let mut arguments =
+                primals.into_iter().map(|primal| context.primal_to_tangent(primal)).collect::<Result<Vec<_>, _>>()?;
+            arguments.extend(tangents);
+            let tangents = context.tangent().call_kernel(&pushforward, &arguments)?;
+
+            // An eager primal output has the placement of its session, which the staged tangent call does not know.
+            let tangents = outputs
+                .iter()
+                .zip(&live)
+                .filter_map(|(output, live)| live.then_some(output))
+                .zip(tangents)
+                .map(|(output, tangent)| {
+                    let target = output.r#type().tangent()?;
+                    let tangent = tangent.into_projected()?;
+                    Ok(C::Value::from_projected(tangent.align_tangent(<&ArrayType>::try_from(&target)?, &tangent)?))
+                })
+                .collect::<Result<Vec<_>, DifferentiationError>>()?;
+
+            (outputs, tangents)
+        };
+
+        DifferentiationDual::from_live_tangents(outputs, tangents, &live)
+    }
+}
+
 /// Checks that `indices` are distinct positions among the `count` inputs or outputs of a kernel call. The `role` names
 /// the checked side in the error.
 pub(crate) fn validate_selection(role: &str, indices: &[usize], count: usize) -> Result<(), KernelTransformError> {
@@ -815,6 +936,19 @@ pub(crate) fn differentiable_positions(
         }
     }
     Ok(differentiable)
+}
+
+/// Returns the error for a kernel call that has no automatic derivative because of `error`.
+pub(crate) fn unsupported_derivative<E: Into<KernelTransformError>>(error: E) -> DifferentiationError {
+    let reason = match error.into() {
+        KernelTransformError::Unsupported { message } => message,
+        error => error.to_string(),
+    };
+
+    ProgramError::UnsupportedOperation {
+        message: format!("{reason} (use an explicit kernel derivative or a pure fallback instead)"),
+    }
+    .into()
 }
 
 /// Differentiates `program` with one loop over both primal and tangent state for each original loop.
@@ -979,15 +1113,16 @@ pub(crate) mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        ArrayElement, Assert, AssertionError, Broadcast, Compare, ComparisonDirection, ConvertElementType, Cumulative,
-        DataType, DimensionValue, Dot, DotDimensionNumbers, EagerContext, Exp, FillLike, FlatProgram, Layout, Memory,
-        Mul, MulOperation, Pad, Placeholder, Reduce, ReductionKind, ReferenceRead, ReferenceWrite, Reshape, Slice,
-        TiledLayout, Transpose, ValueProjection, bf16, differentiate_at, f16,
+        ArrayElement, ArrayOperation, Assert, AssertionError, Broadcast, Compare, ComparisonDirection,
+        ConvertElementType, Cumulative, DataType, DimensionValue, Dot, DotDimensionNumbers, EagerContext, Exp,
+        FillLike, FlatProgram, Layout, Memory, Mul, MulOperation, Pad, Placeholder, Reduce, ReductionKind,
+        ReferenceRead, ReferenceReadOperation, ReferenceWrite, ReferenceWriteOperation, Reshape, Slice, TiledLayout,
+        Tracer, TracingContext, Transpose, Value, bf16, composite, differentiate_at, f16,
     };
     use ryft_macros::kernel;
 
     use crate::authoring::{KernelContextExtension, MappingExpression, ParameterWindow};
-    use crate::calls::KernelParameter;
+    use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelParameter};
     use crate::grids::GridExecution::{Parallel, Sequential};
     use crate::grids::{Grid, GridAxis};
     use crate::indexing::TileLoadOperation;
@@ -999,6 +1134,12 @@ pub(crate) mod tests {
     };
 
     use super::*;
+
+    /// Traces programs that call kernels on the host.
+    type TestContext = TracingContext<TestValue, KernelOperation>;
+
+    /// Value of a program that calls kernels on the host.
+    type TestTracer = Tracer<TestContext>;
 
     /// Returns the cumulative product and the cumulative maximum of each row of `values`.
     fn cumulative_rows<V: Cumulative>(values: &V) -> Result<(V, V), ProgramError> {
@@ -3608,5 +3749,107 @@ pub(crate) mod tests {
                 },
             );
         }
+    }
+
+    /// Returns a kernel that computes the square of each element.
+    fn square_definition(size: usize) -> KernelDefinition {
+        #[kernel(crate = "crate", grid(i = x.shape()[0]))]
+        fn square(
+            #[input(data_type = F32, rank = 1, block = [1], index = [i])] x: &Array,
+            #[output(data_type = F32, shape = [x.shape()[0]], block = [1], index = [i])] y: &mut Array,
+        ) {
+            y.store(x.load() * x.load());
+        }
+
+        square::definition(&ArrayType::new_static(DataType::F32, [size])).unwrap()
+    }
+
+    /// Calls the kernel of [`square_definition`] for a vector of three elements.
+    fn square<V: Value<Type = ArrayIrType, Domain: KernelCallContext>>(x: &V) -> Result<V, ProgramError> {
+        Ok(x.domain().call_kernel(&square_definition(3), std::slice::from_ref(x))?.remove(0))
+    }
+
+    /// Traces `function` for `inputs` in a program that can call kernels on the host.
+    fn trace_with_kernels(
+        inputs: &[Array],
+        function: impl FnOnce(Vec<TestTracer>) -> Result<Vec<TestTracer>, ProgramError>,
+    ) -> Result<FlatProgram<TestContext>, ProgramError> {
+        let types = inputs.iter().map(|input| ArrayIrType::Array(input.r#type().into_owned())).collect::<Vec<_>>();
+        TestContext::trace(function, types).map(|(_, program)| program)
+    }
+
+    /// Runs `program` on the host.
+    fn interpret(program: &FlatProgram<TestContext>, inputs: &[Array]) -> Vec<Array> {
+        let outputs = program.interpret(inputs.iter().cloned().map(TestValue::Array).collect()).unwrap();
+        outputs
+            .into_iter()
+            .map(|output| ValueProjection::<ArrayType>::into_projected(output).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn test_kernel_operation_jvp() {
+        let x = Array::vector(vec![1f32, 2., 3.]).unwrap();
+        let tangent = Array::vector(vec![1f32, 10., 100.]).unwrap();
+        let program = trace_with_kernels(std::slice::from_ref(&x), |inputs| {
+            Ok(vec![TestTracer::from_projected(
+                square(&inputs[0])?.into_projected()?.reduce(&[0], ReductionKind::Sum)?,
+            )])
+        })
+        .unwrap();
+        let jvp = program.jvp().unwrap();
+        let expected = vec![Array::scalar(14f32).unwrap(), Array::scalar(642f32).unwrap()];
+        assert_eq!(interpret(&jvp, &[x, tangent]), expected);
+
+        // One kernel call computes the outputs together with their tangents.
+        let names = |program: &FlatProgram<TestContext>| {
+            let instructions = program.entry_region_ref().instructions();
+            instructions.iter().map(|instruction| instruction.operation().name()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&program), [KERNEL_CALL_OPERATION_NAME, "reduce"]);
+        assert_eq!(names(&jvp), [KERNEL_CALL_OPERATION_NAME, "reduce", "reduce"]);
+    }
+
+    #[test]
+    fn test_kernel_operation_jvp_for_transpose() {
+        let x = Array::vector(vec![1f32, 2., 3.]).unwrap();
+
+        // Ryft derives the gradient of the kernel from its body.
+        let program = trace_with_kernels(std::slice::from_ref(&x), |mut inputs| {
+            let gradient = differentiate_at(inputs.remove(0)).gradient(|x| {
+                let sum = square(&x)?.into_projected()?.reduce(&[0], ReductionKind::Sum)?;
+                Ok::<_, ProgramError>(ValueProjection::<ArrayType>::from_projected(sum.exp()?))
+            })?;
+            Ok(vec![gradient])
+        })
+        .unwrap();
+        let scale = 2. * 14f32.exp();
+        assert_eq!(interpret(&program, &[x]), vec![Array::vector(vec![scale, scale * 2., scale * 3.]).unwrap()]);
+    }
+
+    #[test]
+    fn test_kernel_operation_jvp_for_transpose_composite() {
+        let x = Array::vector(vec![1f32, 2., 3.]).unwrap();
+        let program = trace_with_kernels(std::slice::from_ref(&x), |mut inputs| {
+            let gradient = differentiate_at(inputs.remove(0)).gradient(|x| {
+                let squares = composite(|x: TestTracer| square(&x))
+                    .with_vjp(
+                        |x: TestTracer| Ok((square(&x)?, x)),
+                        // The actual gradient is two times `x`. The rule returns its square instead, which shows that
+                        // Ryft uses the rule.
+                        |x: TestTracer, cotangent: TestTracer| {
+                            let square = ValueProjection::<ArrayType>::into_projected(square(&x)?)?;
+                            let gradient = square * cotangent.into_projected()?;
+                            Ok(TestTracer::from_projected(gradient))
+                        },
+                    )
+                    .call(x)?;
+                let sum = squares.into_projected()?.reduce(&[0], ReductionKind::Sum)?;
+                Ok::<_, ProgramError>(ValueProjection::<ArrayType>::from_projected(sum))
+            })?;
+            Ok(vec![gradient])
+        })
+        .unwrap();
+        assert_eq!(interpret(&program, &[x]), vec![Array::vector(vec![1f32, 4., 9.]).unwrap()]);
     }
 }

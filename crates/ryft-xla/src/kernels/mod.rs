@@ -128,11 +128,16 @@
 //!
 //! # Distributed Execution
 //!
-//! Native kernel calls require a fixed device mesh whose devices are all addressable by the submitting process.
+//! A program with native kernel calls can run on a mesh that spans several processes, which must all submit it.
+//! Each call only accesses buffers on its own device, and XLA collectives exchange data between devices. A
+//! [`PeerKernelBinding`] is the exception. Its kernel accesses the buffers of other devices directly. If these
+//! belong to other processes, the kernel can only access their outputs, and the devices need a direct connection
+//! (e.g., NVLink).
+//!
 //! XLA uses [`ClientKernelExtension::validate_kernel_participants`] to check the mesh before resharding inputs,
 //! donating buffers, or submitting work, including for restored executables and stateful calls. The PJRT
 //! [`ExecutionFence`](ryft_pjrt::ExecutionFence) joins completion and asynchronous failures across all
-//! participating local devices.
+//! participating local devices. It does not report failures of other processes.
 //!
 //! The [`DistributedRuntime`](crate::DistributedRuntime) owns compilation agreement. Its
 //! [artifact exchange](crate::DistributedRuntime::new_compilation_artifact_exchange) addresses every checksummed
@@ -140,8 +145,7 @@
 //! orders. Before receiving an artifact, the follower's [`CompilationCache`](ryft_core::CompilationCache) checks
 //! that the leader announced the same key and process count. Callers using the exchange directly can request this
 //! check with [`validate_compatibility`](ryft_core::CompilationArtifactExchange::validate_compatibility). The keys
-//! include kernel compiler, target, plugin, and topology identities. Native launch still requires a fully addressable
-//! local mesh even when processes agree on the artifact.
+//! include kernel compiler, target, plugin, and topology identities.
 //!
 //! [`DistributedKernel`] provides experimental coordination of local invocations across processes through explicit
 //! host transfers. Each participant uses one local device and executes the same kernel with the same compiler
@@ -637,33 +641,32 @@ impl KernelCallOperationExtension for KernelCallOperation {
 
 /// Extends the PJRT [`Client`] with validation of the devices participating in a kernel call.
 pub trait ClientKernelExtension {
-    /// Checks that every device in `mesh` belongs to this client's process and is addressable by this client.
-    /// A native kernel call can span multiple local devices. Calls across processes would require a shared
-    /// protocol for ordering submissions and reporting completion.
+    /// Checks that this client's process has at least one device in `mesh` and that this client can address all of its
+    /// process's devices in `mesh`. The other devices can belong to other processes, because each process launches only
+    /// the kernels of its own devices.
     ///
     /// # Errors
     ///
-    /// Returns [`KernelCallError::Invalid`] if any device belongs to another process or is not addressable by this
-    /// client, or [`KernelCallError::Runtime`] if querying the client or its devices fails.
+    /// Returns [`KernelCallError::Invalid`] if no device belongs to this client's process or if this client cannot
+    /// address one that does, or [`KernelCallError::Runtime`] if querying the client or its devices fails.
     fn validate_kernel_participants(&self, mesh: &DeviceMesh) -> Result<(), KernelCallError>;
 }
 
 impl ClientKernelExtension for Client<'_> {
     fn validate_kernel_participants(&self, mesh: &DeviceMesh) -> Result<(), KernelCallError> {
         let process = self.process_index()?;
-        if mesh.devices().iter().any(|device| device.process_index() != process) {
+        let mut devices = mesh.devices().iter().filter(|device| device.process_index() == process).peekable();
+        if devices.peek().is_none() {
             return Err(KernelCallError::Invalid {
-                message:
-                    "cross-process kernel execution requires a qualified collective ordering and completion contract"
-                        .to_owned(),
+                message: "kernel execution requires a mesh with a device of the submitting process".to_owned(),
             });
         }
 
         let addressable =
             self.addressable_devices()?.iter().map(Device::from_pjrt).collect::<Result<HashSet<_>, _>>()?;
-        if mesh.devices().iter().any(|device| !addressable.contains(device)) {
+        if devices.any(|device| !addressable.contains(device)) {
             return Err(KernelCallError::Invalid {
-                message: "kernel execution requires every mesh device to be addressable by the submitting client"
+                message: "kernel execution requires the submitting client to address every mesh device of its process"
                     .to_owned(),
             });
         }
@@ -2407,18 +2410,29 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_client_validate_kernel_participants_remote_process() {
+    fn test_client_validate_kernel_participants_several_processes() {
         let client = execution_client();
-        let device = client.addressable_devices().unwrap().remove(0);
-        let mesh = DeviceMesh::new(
-            LogicalMesh::new(vec![]).unwrap(),
-            vec![Device::new(device.id().unwrap(), client.process_index().unwrap() + 1)],
-        )
-        .unwrap();
-        let expected =
-            "cross-process kernel execution requires a qualified collective ordering and completion contract";
+        let local = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();
+        let process = client.process_index().unwrap();
+        let remote = Device::new(2048, process + 1);
+        let mesh = |devices: [Device; 2]| {
+            let axis = MeshAxis::new("device", 2, MeshAxisType::Auto).unwrap();
+            DeviceMesh::new(LogicalMesh::new(vec![axis]).unwrap(), devices.to_vec()).unwrap()
+        };
+        assert_eq!(client.validate_kernel_participants(&mesh([local, remote])), Ok(()));
+        assert_eq!(client.validate_kernel_participants(&mesh([remote, local])), Ok(()));
+
+        // The process must participate in the mesh.
+        let expected = "kernel execution requires a mesh with a device of the submitting process";
         assert!(matches!(
-            client.validate_kernel_participants(&mesh),
+            client.validate_kernel_participants(&mesh([remote, Device::new(2049, process + 1)])),
+            Err(KernelCallError::Invalid { message }) if message == expected,
+        ));
+
+        // Its client must address all of its devices, even if other devices belong to other processes.
+        let expected = "kernel execution requires the submitting client to address every mesh device of its process";
+        assert!(matches!(
+            client.validate_kernel_participants(&mesh([remote, Device::new(usize::MAX, process)])),
             Err(KernelCallError::Invalid { message }) if message == expected,
         ));
     }
@@ -2431,7 +2445,7 @@ pub(crate) mod tests {
             vec![Device::new(usize::MAX, client.process_index().unwrap())],
         )
         .unwrap();
-        let expected = "kernel execution requires every mesh device to be addressable by the submitting client";
+        let expected = "kernel execution requires the submitting client to address every mesh device of its process";
         assert!(matches!(
             client.validate_kernel_participants(&mesh),
             Err(KernelCallError::Invalid { message }) if message == expected,

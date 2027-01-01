@@ -117,6 +117,17 @@ pub(super) struct TileLayout {
 }
 
 impl TileLayout {
+    /// A matrix of eight-row cells, with consecutive cells covering consecutive rows.
+    pub(super) fn cells(source: ValueId, rows: usize) -> Self {
+        Self {
+            source,
+            storage: TileStorage::Cells([rows, 8]),
+            contraction: rows,
+            contiguous_columns: true,
+            column_offset: 0,
+        }
+    }
+
     /// Describes a matrix transferred in swizzled groups.
     ///
     /// `rows` and `columns` are the extents of the matrix in shared memory. They stay fixed when a second product reads

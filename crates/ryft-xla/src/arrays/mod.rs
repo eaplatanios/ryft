@@ -1097,7 +1097,15 @@ impl Value for Array {
         // the session, compilation cache, effect scope, and compilation options that receiver-based operations execute
         // with. Association is per value, so receiver-based `x + y` and `y + x` may choose different scopes even when
         // their numerical values match. Start new scopes at task boundaries rather than inside expressions.
-        ProjectedContext::new(self.session.clone())
+        //
+        // A session without a mesh places the values that it creates without array inputs (e.g., the step counter of
+        // an optimizer) on the addressable devices of the client. Those cannot form the mesh of an array that other
+        // processes hold a part of, so the session that is recovered from such an array uses the mesh of the array.
+        let spans_processes = self.shards().iter().any(|shard| !shard.is_addressable());
+        ProjectedContext::new(match self.session.device_mesh() {
+            Err(_) if spans_processes => self.session.with_derived_mesh(self),
+            _ => self.session.clone(),
+        })
     }
 
     #[inline]
@@ -1471,9 +1479,9 @@ mod tests {
         ArithmeticOperand, Array as CoreArray, ArrayIrType, ArrayIrValue, ArrayType, AssertionValue, Concretizable,
         ConstantOperation, Context as CoreContext, DataType, Device, DeviceMesh, Differentiate, DifferentiationDual,
         DifferentiationError, Dimension, DimensionBounds, DimensionError, DimensionFromScalar, DimensionSize,
-        DimensionVariable, Error as CoreError, Layout, LogicalMesh, MaybeZero, Memory, MeshAxis, MeshAxisType, Neg,
-        Place, Placed, Placement, PlacementRequest, ProgramError, Reduce, Reference, ScalarOperand, Shape, Sharding,
-        ShardingDimension, StaticShape, StridedLayout, TiledLayout, TypeError, Typed, UnreducedKind,
+        DimensionVariable, Error as CoreError, Fill, Layout, LogicalMesh, MaybeZero, Memory, MeshAxis, MeshAxisType,
+        Neg, Place, Placed, Placement, PlacementRequest, ProgramError, Reduce, Reference, ScalarOperand, Shape,
+        Sharding, ShardingDimension, StaticShape, StridedLayout, TiledLayout, TypeError, Typed, UnreducedKind,
         Value as CoreValue, ValueProjection, WhilePredicate, differentiate_at,
     };
     use ryft_pjrt::{
@@ -1484,10 +1492,10 @@ mod tests {
     use crate::arrays::metadata::OutputArrayMetadata;
     use crate::arrays::shards::ArrayShard;
     use crate::arrays::statistics::ArrayStatistics;
-    use crate::sessions::tests::{domain_mesh, f32_scalar, program_array, shares_effect_scope};
+    use crate::sessions::tests::{domain_mesh, f32_scalar, program_array, read_first_shard, shares_effect_scope};
     use crate::tests::{
         assert_send_sync, cpu_client, execution_client, logical_mesh_2x2, other_cpu_client, replicated_array,
-        session_with_remote_devices, values_from_bytes, values_to_bytes,
+        session_with_remote_devices, sessions_of_processes, values_from_bytes, values_to_bytes,
     };
     use crate::types::DataTypeExtension;
     use crate::{Error, FromPjrt, PlacementOptions, RetainedArray, Session, SessionError, ToPjrt, Value};
@@ -2875,6 +2883,35 @@ mod tests {
         let recovered = array.domain();
         assert!(std::ptr::eq(recovered.parent().client(), client));
         assert!(recovered.parent().is_same_session(&session));
+
+        // The recovered session has the mesh of the original one, even if the array is on a different mesh.
+        assert!(recovered.parent().device_mesh().is_err());
+        let other_mesh = domain_mesh(client, "y", 1);
+        let meshed_session = session.with_device_mesh(other_mesh.clone());
+        let array = replicated_array(&meshed_session, &mesh, DataType::F32, &[2], &values_to_bytes(&[1f32, 2.]));
+        assert_eq!(array.domain().parent().device_mesh().unwrap(), &other_mesh);
+    }
+
+    #[test]
+    fn test_array_domain_fills_on_the_mesh_of_several_processes() {
+        // Two single-device clients stand for two processes that share a mesh. A scalar that is created from the type
+        // of an array over that mesh, without reading the array, is replicated over the devices of both processes.
+        let clients = [0, 1].map(|rank| {
+            let options = CpuClientOptions { device_count: Some(1), process_id: Some(rank) };
+            let client = load_cpu_plugin().unwrap().client(ClientOptions::CPU(options)).unwrap();
+            let client: &'static Client<'static> = Box::leak(Box::new(client));
+            client
+        });
+        for (client, session) in clients.into_iter().zip(sessions_of_processes(clients)) {
+            let mesh = session.mesh([MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+            let array = replicated_array(&session, &mesh, DataType::F32, &[2], &values_to_bytes(&[1f32, 2.]));
+            let r#type = array.r#type().scalar_like().unwrap().with_data_type(DataType::I32);
+            let scalar: Array = array.domain().fill(&r#type, 3i32).unwrap();
+            assert_eq!(scalar.mesh(), &mesh);
+            assert_eq!(scalar.r#type().as_ref(), &r#type);
+            assert_eq!(scalar.addressable_shards().count(), 1);
+            assert_eq!(read_first_shard::<i32>(client, &scalar), vec![3]);
+        }
     }
 
     #[test]

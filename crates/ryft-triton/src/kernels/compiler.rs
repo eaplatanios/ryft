@@ -2078,6 +2078,49 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "rocm")]
+    #[test]
+    fn test_compiler_compile_native_rocm() {
+        /// Has no loop over tiles, whose checked indices would need an assertion that the AMD lowering rejects.
+        #[kernel(crate = "ryft_kernels")]
+        fn dot(
+            #[input(data_type = F32, rank = 2)] left: &Array,
+            #[input(data_type = F32, rank = 2)] right: &Array,
+            #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
+        ) {
+            output.store(left.load().dot(right.load()));
+        }
+
+        if var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
+            return;
+        }
+
+        // The compiler reports dynamic shared memory separately from the static allocation in the HSACO descriptor.
+        let input = ArrayType::new_static(DataType::F32, [256]);
+        let vector = vector::definition(&input, &input).unwrap();
+        let input = ArrayType::new_static(DataType::F32, [32, 32]);
+        let dot = dot::definition(&input, &input).unwrap();
+        for (architecture, definition, shared_memory_bytes) in
+            [("gfx90a", &vector, 0), ("gfx942", &vector, 0), ("gfx942", &dot, 4096)]
+        {
+            let kernel = definition.verify().unwrap();
+            let target = Target::Rocm { architecture: architecture.into() };
+            let output =
+                Compiler::new().compile(&kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+            match output.artifact() {
+                Artifact::Rocm(artifact) => {
+                    assert_eq!(artifact.target(), architecture);
+                    assert_eq!(artifact.entry_name(), "ryft_kernel");
+                    assert_eq!(artifact.parameter_count(), 3);
+                    assert_eq!(artifact.launch_dimensions().block(), [256, 1, 1]);
+                    assert_eq!(artifact.launch_dimensions().dynamic_shared_memory_bytes(), shared_memory_bytes);
+                }
+                #[cfg(feature = "cuda")]
+                Artifact::Cuda(_) => panic!("expected ROCm output"),
+            }
+        }
+    }
+
     #[cfg(feature = "cuda")]
     #[test]
     fn test_compiler_compile_native_output_limits() {

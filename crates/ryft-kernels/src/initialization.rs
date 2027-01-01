@@ -146,16 +146,18 @@
 //! [mixed-radix tiling](BlockMapping::has_mixed_radix_tiling), which never repeats a window. For read-only parameters,
 //! [tiling counts](BlockMapping::tiling_counts) suffice even when an unused grid axis repeats a window. In each case,
 //! checking the greatest start along each axis proves every window's bounds and the coverage of a write-only output.
-//! Qualification likewise skips grid enumeration for a read-only or read-write parameter whose mapping starts
-//! are each affine in at most one input (i.e., built from `Constant`, `Add`, and `Mul` without dead instructions),
-//! provided any non-atomic, non-empty mutations have at most one unseparated varying grid axis and that axis is
-//! sequential, where a varying grid axis is separated when some block axis advances along it by at least its logical
-//! block extent. Parameters whose clipped edge windows appear unordered on full logical extents and all other mappings
-//! are interpreted at every grid point when the grid has at most `maximum_programs` points, and otherwise the launch
-//! fails with [`KernelInitializationError::QualificationLimit`] before coverage is analyzed. The overlapping mutable
-//! windows of an enumerated mapping must belong to grid points that the grid orders, and the union of its windows must
-//! cover a write-only output. Mutable windows that are only accumulated atomically may overlap freely. Overlapping
-//! windows fail with [`KernelInitializationError::OverlappingWindows`] and uncovered outputs with
+//! For reads, the final grid point also suffices for sums, products and divisions by positive constants. This includes
+//! batched products where several consecutive row blocks share a right operand. Qualification likewise skips grid
+//! enumeration for a read-only or read-write parameter whose mapping starts are each affine in at most one input (i.e.,
+//! built from `Constant`, `Add`, and `Mul` without dead instructions), provided any non-atomic, non-empty mutations
+//! have at most one unseparated varying grid axis and that axis is sequential, where a varying grid axis is separated
+//! when some block axis advances along it by at least its logical block extent. Parameters whose clipped edge windows
+//! appear unordered on full logical extents and all other mappings are interpreted at every grid point when the grid
+//! has at most `maximum_programs` points, and otherwise the launch fails with
+//! [`KernelInitializationError::QualificationLimit`] before coverage is analyzed. The overlapping mutable windows of
+//! an enumerated mapping must belong to grid points that the grid orders, and the union of its windows must cover a
+//! write-only output. Mutable windows that are only accumulated atomically may overlap freely. Overlapping windows fail
+//! with [`KernelInitializationError::OverlappingWindows`] and uncovered outputs with
 //! [`KernelInitializationError::IncompleteOutput`]. Finally, every non-empty reading access without a mask that the
 //! body analysis recorded on a masked parameter must stay within the elements that are valid in the window of every
 //! grid point, and otherwise it fails with [`KernelMemoryError::UnmaskedWindowAccess`].
@@ -936,7 +938,9 @@ impl<'o> Initialization<'o> {
 
                     self.analyze_accesses(region, instruction_id, bindings, None, false)?;
                 }
-                KernelOperation::Call(_) => unreachable!("validated by validate_kernel_structure"),
+                KernelOperation::Call(_) | KernelOperation::Composite(_) | KernelOperation::CompositeTranspose(_) => {
+                    unreachable!("validated by validate_kernel_structure")
+                }
                 KernelOperation::Scratch(operation) => {
                     let root = ReferenceRoot::Allocation { instruction: instruction_id, output_index: 0 };
                     self.initialized_ranges_by_root.insert(root, InitializedRanges::default());
@@ -2033,8 +2037,8 @@ impl WindowQualification {
         let mapping = declaration.mapping();
 
         if declaration.access() == KernelParameterAccess::ReadOnly {
-            // A shared input can repeat the same mixed-radix tiling for every batch item.
-            if mapping.tiling_counts(grid).is_some() {
+            // Only bounds matter for shared reads. Reversed tilings have a separate maximal-window proof.
+            if mapping.has_monotone_starts() || mapping.tiling_counts(grid).is_some() {
                 return Self::Bounded;
             }
         } else {
@@ -2233,7 +2237,9 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
                         || (!instruction.regions().is_empty()
                             && !matches!(operation, ArrayIrOperation::Condition(_) | ArrayIrOperation::While(_)))
                 }
-                KernelOperation::Call(_) => true,
+                KernelOperation::Call(_) | KernelOperation::Composite(_) | KernelOperation::CompositeTranspose(_) => {
+                    true
+                }
                 _ => false,
             };
 
@@ -8390,6 +8396,52 @@ mod tests {
         assert_eq!(empty.parameters()[0].mapping().tiling_axes(), None);
         let empty_body = build_body::<NoKernelExtension>(&empty, |_, _| {});
         empty_body.entry_region_ref().validate_kernel_initialization(&empty, 0).unwrap();
+    }
+
+    #[test]
+    fn test_region_ref_validate_kernel_initialization_grouped_reads() {
+        use MappingExpression::{Constant, GridCoordinate};
+
+        let grouped = |extent, access, index| {
+            KernelCallOperation::from_windows(
+                Grid::new(vec![GridAxis::parallel(20_481), GridAxis::parallel(16)]).unwrap(),
+                vec![(
+                    ArrayType::new_static(DataType::BF16, [extent, 2048]),
+                    access,
+                    ParameterWindow::BlockIndices {
+                        block_shape: vec![512, 128],
+                        boundary: BoundaryPolicy::InBounds,
+                        indices: vec![index, GridCoordinate(1)],
+                    },
+                )],
+                vec![],
+            )
+            .unwrap()
+        };
+        // Eight row blocks share a right operand. One extra row block needs one whole additional operand.
+        let batch = GridCoordinate(0) / Constant(8);
+        let read = grouped(2561 * 512, KernelParameterAccess::ReadOnly, batch.clone());
+        let body = build_body::<NoKernelExtension>(&read, |_, _| {});
+        assert!(!read.may_exceed_qualification_limit(0));
+        body.entry_region_ref().validate_kernel_initialization(&read, 0).unwrap();
+
+        let short = grouped(2560 * 512, KernelParameterAccess::ReadOnly, batch.clone());
+        let body = build_body::<NoKernelExtension>(&short, |_, _| {});
+        assert_eq!(
+            body.entry_region_ref().validate_kernel_initialization(&short, 0),
+            Err(KernelInitializationError::Mapping(BlockMappingError::OutOfBounds {
+                axis: 0,
+                start: 2560 * 512,
+                limit: 2561 * 512,
+                extent: 2560 * 512,
+            })),
+        );
+
+        let writes = grouped(2561 * 512, KernelParameterAccess::WriteOnly, batch);
+        assert!(writes.may_exceed_qualification_limit(0));
+        let varying = GridCoordinate(0) / (GridCoordinate(1) + Constant(1));
+        let reads = grouped(2561 * 512, KernelParameterAccess::ReadOnly, varying);
+        assert!(reads.may_exceed_qualification_limit(0));
     }
 
     #[test]

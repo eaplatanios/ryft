@@ -282,8 +282,8 @@ fn measure(runner: &DeviceRunner, reverse: bool) {
     // By default, both forms of the sum run as one joint pair. A request for a buffering depth keeps the copies.
     assert_eq!(joint_products(&pair, &target, &options, &serial), 1);
     assert_eq!(joint_products(&pipeline, &target, &options, &serial), 1);
-    assert_eq!(joint_products(&pipeline, &target, &options, &shared), 0);
-    assert_eq!(joint_products(&pipeline, &target, &options, &specialized), 0);
+    assert_eq!(joint_products(&pipeline, &target, &options, &shared), 1);
+    assert_eq!(joint_products(&pipeline, &target, &options, &specialized), 1);
 
     for (products, mut variants) in [
         (1, vec![("tmem", &single, serial), ("xla", &single, serial)]),

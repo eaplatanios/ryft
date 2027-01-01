@@ -39,11 +39,15 @@ use crate::collectives::{
     Completion, CudaCollectiveGeneration, CudaCollectiveSchedule, CudaCollectiveSubmission, State,
 };
 use crate::drivers::{CudaDriver, CudaDriverApi, CudaKernelLoadError, CudaLoadedKernel, CudaUnloadError};
-use crate::ffi::{CUctx_st, CUevent_st, CUstream_st, CollectiveApi, EVENT_DISABLE_TIMING, NOT_READY, VirtualMemoryApi};
+use crate::ffi::{
+    CUctx_st, CUevent_st, CUstream_st, CollectiveApi, CudaTensorMapDescriptor, EVENT_DISABLE_TIMING, NOT_READY,
+    VirtualMemoryApi,
+};
 use crate::kernels::cutile::{CompiledPeerKernel, PARAMETER_ALIGNMENT, PtxTensorMap};
 use crate::launches::CudaLaunchParameters;
 use crate::{
-    CudaDevicePointer, CudaKernelArgument, CudaKernelLaunch, CudaKernelParameterBinding, CudaStream, CudaVersion, Error,
+    CudaDevicePointer, CudaKernelArgument, CudaKernelLaunch, CudaKernelParameterBinding, CudaScalarType, CudaStream,
+    CudaTensorMapL2Promotion, CudaTensorMapLayout, CudaTensorMapSwizzle, CudaVersion, Error,
 };
 
 /// A compiled peer kernel, one primary context per device and reusable storage for one generation at a time.
@@ -642,6 +646,10 @@ impl Group {
                     unsafe { CudaDevicePointer::from_c_api(rank.addresses[index] as *mut _)? }.into()
                 }
                 CudaKernelParameterBinding::Scalar(value) => CudaKernelArgument::Scalar(value),
+                CudaKernelParameterBinding::TensorMap { .. } => {
+                    // Compiled kernels only receive the addresses of tensor maps.
+                    unreachable!()
+                }
             });
         }
 
@@ -834,7 +842,7 @@ impl Rank {
         }
 
         let api = driver.api();
-        let mut descriptors = vec![[0u8; 128]; tensor_maps.len()];
+        let mut descriptors = vec![CudaTensorMapDescriptor([0; 16]); tensor_maps.len()];
         let bytes = size_of_val(descriptors.as_slice());
         let maps = self.allocate(driver, cuda, bytes)?;
         if !maps.is_multiple_of(128) {
@@ -844,17 +852,21 @@ impl Rank {
         for (index, map) in tensor_maps.iter().enumerate() {
             let parameter = map.parameter();
             let [rows, columns] = types[parameter].static_dimensions().unwrap()[..] else { unreachable!() };
+            let [height, width] = map.tile_shape();
+            let data_type = types[parameter].data_type();
+            let stride = (columns * data_type.bit_width() / 8) as u64;
 
-            // SAFETY: The binding validated the element type, matrix dimensions and row stride. The launcher
-            // checked every base for alignment and retains the entire mapping through completion.
-            descriptors[index] = unsafe {
-                api.encode_tensor_map(
-                    self.addresses[parameter],
-                    types[parameter].data_type(),
-                    [rows, columns],
-                    map.tile_shape(),
-                )
-            }?;
+            // CUDA lists the contiguous dimension first.
+            let layout = CudaTensorMapLayout::new(
+                CudaScalarType::try_from(data_type)?,
+                [columns as u64, rows as u64],
+                [stride],
+                [width, height],
+            )
+            .with_swizzle(CudaTensorMapSwizzle::Bytes128)
+            .with_l2_promotion(CudaTensorMapL2Promotion::Bytes256);
+
+            descriptors[index] = driver.encode_tensor_map(self.addresses[parameter], &layout)?;
 
             self.addresses.push(maps + (index * 128) as u64);
         }

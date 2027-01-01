@@ -5,8 +5,12 @@ _cuTile_, Ryft's compiler from a verified kernel to a CUDA binary (a _cubin_). I
 without the compiler, runs it and compares the result with the host interpreter. It assumes you have read The Kernel
 Language and know what a verified definition is.
 
-The three programs have different prerequisites. For this guide, the first one ran on an Apple silicon Mac and the other
-two ran on a DGX Spark with one NVIDIA GB10 (compute capability 12.1).
+If you need to decide which warps load the tiles and when they wait for each other, skip to [Writing PTX in
+Rust](#writing-ptx-in-rust). There you will trace a kernel that computes a Gram matrix and inspect the instructions of
+two schedules for attention. You can do both on a host without CUDA.
+
+The three cuTile programs have different prerequisites. For this guide, the first ran on an Apple silicon Mac and the
+other two ran on a DGX Spark with one NVIDIA GB10 (compute capability 12.1).
 
 | Program                        | What it needs                                           | Checked for this guide |
 |--------------------------------|---------------------------------------------------------|------------------------|
@@ -261,6 +265,101 @@ artifact from another producer in an XLA program, see the
 [XLA integration](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#xla-integration) of
 `ryft-cuda`, whose `runtime_provider` carries the same kind of obligation for every program the session runs.
 
+## Writing PTX in Rust
+
+PTX is the text form of a GPU program. Use `ryft::cuda::kernels::ptx` to generate it when you want to schedule
+instructions yourself. If you already have PTX for a portable definition, see [Choosing a Compiler for One
+Kernel](using-kernels-in-programs.md#choosing-a-compiler-for-one-kernel) for how to bind it to a cuTile call.
+
+The [PTX example in the `ryft-cuda` README][ptx-square] squares 32 samples. One warp runs the kernel, so each of its 32
+threads can use its index to load a sample and store the square. Try printing the PTX before you launch anything. Add
+`ryft` with `cargo add ryft --no-default-features --features ptx` in a new Rust project, copy the example into
+`src/main.rs` and run `cargo run`. This uses neither XLA nor the CUDA toolkit.
+
+Follow the thread index through the program. `KernelSignature` declares two pointers to `f32` with four-byte alignment.
+`WarpLayout::uniform(1)` gives all threads of the warp the same work. The closure passed to
+[`Program::trace`](../api/ryft_cuda/kernels/ptx/struct.Program.html#method.trace) runs once on the host. Reading
+`SpecialRegister::ThreadIndex` records a device instruction. The returned value stands for a register, so adding that
+offset to either pointer records address arithmetic for the GPU. A Rust `for` loop repeats the recording. Use
+`KernelBuilder::repeat` for a loop that runs on the GPU.
+
+`verify(Target::Sm100a)` checks the recorded program for a B200. Calling `emit(None)` on the result gives you the PTX.
+Find the read of `%tid.x` in the text, then follow the load, multiply and store. To map an instruction back to the Rust
+call that recorded it, pass the line number to `Ptx::origin`. The kernel uses only the thread index within a block, so
+launch just one block with two distinct buffers of at least 32 elements each. With two blocks, both would write the same
+squares. Verification cannot tell how large the buffers are or detect every race.
+
+### Overlapping Copies and Matrix Products
+
+The [Gram matrix example][ptx-gram] adds the lower triangle of `XᵀX` to a matrix `G`. Run the following command from the
+root of a Ryft checkout. Without a GPU it prints the launch requirements and exits. On a B200 with a CUDA 13 driver and
+`ptxas` it also checks a matrix with incomplete tiles and times a larger one. Set `RYFT_PTXAS` to the path of the
+assembler if you have several toolkits.
+
+```sh
+cargo run --locked --release -p ryft --no-default-features --features ptx \
+  --example kernels_ptx_matrix_product
+```
+
+Look for two blocks per cluster and 192 threads per block. A _cluster_ groups blocks that can access each other's shared
+memory. Here the pair computes a tile of 256 rows and 512 columns of `G`. Both blocks need the same right operand, so
+each loads half of it and uses `load_multicast` to send each panel of its half to both blocks at once.
+
+To account for the 192 threads, find the six warps in the `WarpLayout` in `program()`. One loads chunks of 32 samples
+into shared memory. Another issues matrix products that accumulate in tensor memory, storage that the B200 dedicates to
+the tensor cores. Four warps move the results to `G`. A _transaction barrier_ lets the matrix warp wait for the bytes of
+a chunk to arrive. A second barrier tells the loading warp when both blocks have finished reading that slot and it can
+reuse the storage. If you change the number of chunks, check that the roles still wait and signal in the same order for
+every chunk. The [verifier](../api/ryft_cuda/kernels/ptx/index.html#limits) can catch a missing participant at a named
+barrier, but it cannot prove that all roles will finish.
+
+### Describing the Tiles and Launching the Kernel
+
+The copy hardware needs a _tensor map_ that describes the array in device memory and the tiles to copy. Follow
+`Shape::samples_map` for the small test case. The 1,000 rows of `X` each hold 777 `BF16` features. In
+[`CudaTensorMapLayout`](../api/ryft_cuda/launches/struct.CudaTensorMapLayout.html), the contiguous dimension comes
+first, so the dimensions are `[777, 1000]` and the tile is `[64, 32]`. Strides count bytes. Padding each row to 784
+elements gives a stride of 1,568 bytes, a multiple of 16. Leave room for padding in outputs too. Stores and additions
+can write up to the next 16-byte boundary of the innermost dimension.
+
+In `Problem::run`, `Assembler::from_env().assemble` runs `ptxas` and returns an `AssembledKernel`. Its `artifact()`
+already records the cluster shape from `WarpLayout::with_blocks_per_cluster`. The grid counts blocks, so its first
+dimension must be even here. For a kernel from another compiler, use `CudaKernelArtifact::with_cluster` to declare the
+shape fixed in the image by `.reqnctapercluster`. The launcher checks the loaded function against that declaration.
+
+With the launch context current, `CudaKernelLauncher::encode_tensor_map` combines each layout with a device pointer.
+Pass the maps by value in signature order. Check the element type, tile extents and shared memory permutation against
+the kernel yourself. For an XLA call, use `CudaKernelParameterBinding::TensorMap` so the runtime can encode the map with
+the address of the current execution's buffer.
+
+The [device helper][ptx-device] owns the context, stream and allocations. The launcher borrows them. Its `launch` call
+is unsafe. Keep those resources alive until GPU completion, including after a submission error, and call `shutdown`
+after synchronization. To investigate register pressure, compare the request in `VerifiedProgram::resources` with
+`AssembledKernel::usage` and the register count that the driver reports through
+[`CudaKernelLauncher::resources`](../api/ryft_cuda/launchers/struct.CudaKernelLauncher.html#method.resources).
+
+### Comparing Two Schedules for Attention
+
+The [grouped-query attention example][ptx-attention] computes attention and its pullback. Run it from the checkout with
+the same driver and assembler requirements as above for GPU execution. On a host without a GPU, the following command
+still writes annotated PTX for three sequence lengths to `ptx-spark/`.
+
+```sh
+TARGET=sm_121 PTX=ptx-spark FORMULAS=derived \
+  cargo run --locked --release -p ryft --no-default-features --features ptx \
+  --example kernels_ptx_attention
+```
+
+Repeat with `TARGET=sm_100a PTX=ptx-b200` and compare the forward passes. The DGX Spark (`sm_121`) uses `RegisterMatrix`
+to keep products in the registers of a warp. Only the B200 target supports `MatrixProduct` with tensor memory. Look for
+the `tcgen05` instructions there. On a matching GPU the example also replays a CUDA graph for the shortest sequence.
+
+With `FORMULAS=derived`, automatic differentiation supplies the gradient of one tile and the pullback of the final
+division. [`Elementwise`](../api/ryft_cuda/kernels/ptx/struct.Elementwise.html) extracts elementwise formulas from
+verified portable definitions. Both schedules can use the same formulas while choosing their own warps, copies and
+barriers. The `ptx` feature of `ryft` includes this support. If you depend directly on `ryft-cuda`, enable both `ptx`
+and `kernels` for `Elementwise`.
+
 ## Further Examples
 
 To compare the interpreter and cuTile on a different kernel, run the following command from the root of a Ryft checkout
@@ -279,3 +378,8 @@ cargo run --locked -p ryft --features cutile,cuda-13 --example kernels_cutile
 - [Triton](triton.md) and [Mosaic GPU](mosaic-gpu.md) compile the same kernel with the other two GPU compilers.
 - [Tuning and Ahead-of-Time Bundles](tuning-and-ahead-of-time-bundles.md) measures cuTile schedules and saves the
   compiled kernel as a bundle that a later process loads through XLA.
+
+[ptx-square]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#ptx-kernels
+[ptx-gram]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/ptx_matrix_product.rs
+[ptx-device]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/ptx_device.rs
+[ptx-attention]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/ptx_attention/main.rs

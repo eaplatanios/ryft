@@ -8,6 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- `DiskCache::with_key_file` now sets the key that authenticates cached executables and kernels, in place of
+  `~/.ryft/cache.key`. Machines with the same key can reuse each other's entries. Building a session returns `Error::Io`
+  if the file cannot be used.
+
+### Fixed
+
+- Creating a value through the `domain()` of an `Array` whose mesh spans several processes (e.g., the step counter that
+  an optimizer creates in `initialize`) no longer returns an error if the session of the array has no mesh. The value is
+  now placed on the mesh of the array.
+- Programs with native kernels can now run on a mesh that spans several processes. They returned an error before.
+  This includes a `PeerKernelBinding` whose kernel only accesses the outputs of other devices, if these devices can map
+  the memory of each other (e.g., over NVLink within one machine).
+
 ## [0.0.3] - 2026-12-30
 
 ### Added

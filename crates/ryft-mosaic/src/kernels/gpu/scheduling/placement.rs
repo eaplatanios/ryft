@@ -5,9 +5,10 @@
 //! a peer can address its copy of a completion barrier at the same offset.
 //!
 //! [`SplitProductPlacement`] records the resolved locations. The tensor memory allocation has 512 columns per block.
-//! Each product stacks two halves of its output in the same columns, one in each half of the 128 tensor memory rows.
-//! The default layout below divides the columns into four groups of 128. The two projections move together because
-//! the row warps read both through a single base address. Scale transfers follow the group whose storage they reuse.
+//! The layout below divides the columns into four groups of 128 for projections with 128 rows. The two projections
+//! share one group. Scale transfers follow the group whose storage they reuse. With twice as many rows each projection
+//! needs its own group. The reduction then reuses the upper half of a projection after its last reader. Select that
+//! layout with [`SplitProductPlacement::sharing_reduction`].
 //!
 //! ```text
 //! column  0               128             256          320          384             512
@@ -41,6 +42,10 @@ pub(crate) const PROJECTION_COLUMNS: [usize; 2] = [256, 320];
 /// reuse the range.
 pub(crate) const REDUCTION_COLUMN: usize = 384;
 
+/// A full projection uses all 128 rows and all columns of one group. Together the two projections occupy the groups
+/// otherwise used by both half projections and the reduction.
+pub(crate) const FULL_PROJECTION_COLUMNS: [usize; 2] = [PROJECTION_COLUMNS[0], REDUCTION_COLUMN];
+
 /// Number of tensor memory columns that each block allocates in both schedules, which is all of them.
 pub(crate) const TENSOR_COLUMNS: usize = 512;
 
@@ -51,7 +56,10 @@ pub(crate) const SIGNALS: usize = 17;
 /// Byte offset from the aligned start of one block's shared memory allocation. Use a [`SplitProductOffset`] to select a
 /// slot within the allocation of a split-product schedule.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct SharedOffset(usize);
+pub struct SharedOffset(
+    /// Requested byte displacement from the aligned base.
+    usize,
+);
 
 impl SharedOffset {
     /// Requests an exact offset. Admission checks alignment, capacity and overlap with other live allocations.
@@ -68,7 +76,10 @@ impl SharedOffset {
 /// Byte offset from the start of a split-product schedule's shared allocation in each block. The compiler chooses where
 /// that allocation starts, and `product_placement` in the compiler report lists the slots relative to it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct SplitProductOffset(usize);
+pub struct SplitProductOffset(
+    /// Requested byte displacement within the split-product allocation.
+    usize,
+);
 
 impl SplitProductOffset {
     /// Requests an exact offset. Admission checks that a projection slot of the right size starts there.
@@ -94,7 +105,10 @@ pub enum WarpJoin {
 
 /// A hardware barrier index in `1..16`. Index zero belongs to the whole block.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct JoinIndex(u8);
+pub struct JoinIndex(
+    /// Validated hardware index of the named barrier.
+    u8,
+);
 
 impl JoinIndex {
     /// Selects the hardware index of a [warp join](WarpJoin).
@@ -187,7 +201,10 @@ impl Completion {
 
 /// Byte offset from the start of the 136-byte barrier region at the end of each block's shared allocation.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct BarrierOffset(u8);
+pub struct BarrierOffset(
+    /// Index of the eight-byte slot within the barrier region.
+    u8,
+);
 
 impl BarrierOffset {
     /// Selects one of the 17 eight-byte slots in the barrier region.
@@ -226,11 +243,14 @@ pub enum TensorView {
 
 impl TensorView {
     /// Returns the view's index and its first column in the logical allocation.
-    fn location(self) -> Result<(usize, usize), Error> {
+    fn location(self, shared_projection: Option<usize>) -> Result<(usize, usize), Error> {
+        let projections = if shared_projection.is_some() { FULL_PROJECTION_COLUMNS } else { PROJECTION_COLUMNS };
         match self {
             Self::Sum(i) => SUM_COLUMNS.get(i).map(|&column| (i, column)),
-            Self::Projection(i) => PROJECTION_COLUMNS.get(i).map(|&column| (2 + i, column)),
-            Self::Reduction => Some((4, REDUCTION_COLUMN)),
+            Self::Projection(i) => projections.get(i).map(|&column| (2 + i, column)),
+            Self::Reduction => {
+                Some((4, shared_projection.map_or(REDUCTION_COLUMN, |i| projections[i] + GROUP_COLUMNS / 2)))
+            }
         }
         .ok_or_else(|| Error::Invalid { message: format!("tensor view `{self:?}` requires an index in `0..2`") })
     }
@@ -238,7 +258,10 @@ impl TensorView {
 
 /// Starting column relative to the base of the 512-column tensor memory allocation.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct TensorColumn(usize);
+pub struct TensorColumn(
+    /// Index of the first column relative to the tensor memory base.
+    usize,
+);
 
 impl TensorColumn {
     /// Selects a starting column. [`SplitProductPins::tensor`] and
@@ -277,6 +300,9 @@ pub struct SplitProductPlacement {
     /// are a permutation of `0..SIGNALS`.
     slots: [u8; SIGNALS],
 
+    /// Projection whose upper half the reduction reuses, or `None` for separate reduction storage.
+    shared_projection: Option<usize>,
+
     /// Physical group of 128 tensor memory columns that holds each logical group. The entries are a permutation.
     groups: [u8; TENSOR_COLUMNS / GROUP_COLUMNS],
 
@@ -288,7 +314,7 @@ pub struct SplitProductPlacement {
     pinned_slots: [bool; SIGNALS],
 
     /// Whether the caller pinned each [`TensorView`], with the two sums first, then the two projections and the
-    /// reduction. Pinning one projection leaves the entry of the other one unset, although both move together.
+    /// reduction. Pinning one view leaves the entry of another view in its group unset.
     pinned_views: [bool; 5],
 }
 
@@ -298,6 +324,7 @@ impl Default for SplitProductPlacement {
             matrix_warp: None,
             joins: [1, 2],
             slots: array::from_fn(|i| i as u8),
+            shared_projection: None,
             groups: array::from_fn(|i| i as u8),
             pinned_joins: [false; 2],
             pinned_slots: [false; SIGNALS],
@@ -330,7 +357,36 @@ impl SplitProductPlacement {
     ///
     /// Propagates errors from `build`, including conflicting pins and unsupported tensor views.
     pub fn new(build: impl FnOnce(&mut SplitProductPins) -> Result<(), Error>) -> Result<Self, Error> {
+        Self::allocate(None, build)
+    }
+
+    /// Places two full projections in separate groups of 128 columns. The reduction reuses the upper 64 columns of
+    /// `projection`. Pinning either view fixes both. Unpinned groups keep their default locations when available.
+    /// Admission requires 256 projection rows and verifies that the matrix order and all tensor memory readers permit
+    /// this reuse.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] if `projection` is outside `0..2`. Propagates errors from `build`.
+    pub fn sharing_reduction(
+        projection: usize,
+        build: impl FnOnce(&mut SplitProductPins) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
+        if projection >= FULL_PROJECTION_COLUMNS.len() {
+            return Err(Error::Invalid {
+                message: format!("reduction requires a projection in `0..2`, got {projection}"),
+            });
+        }
+        Self::allocate(Some(projection), build)
+    }
+
+    /// Applies the requested pins and places the remaining buffers around any shared projection.
+    fn allocate(
+        shared_projection: Option<usize>,
+        build: impl FnOnce(&mut SplitProductPins) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
         let mut pins = SplitProductPins {
+            shared_projection,
             matrix_warp: None,
             joins: [None; 16],
             barriers: [None; SIGNALS],
@@ -346,7 +402,8 @@ impl SplitProductPlacement {
             matrix_warp: pins.matrix_warp,
             joins,
             slots,
-            groups: resolve(&pins.groups, 0, |view| view.location().unwrap().1 / GROUP_COLUMNS),
+            shared_projection,
+            groups: resolve(&pins.groups, 0, |view| view.location(shared_projection).unwrap().1 / GROUP_COLUMNS),
             pinned_joins: joins.map(|index| pins.joins[index as usize].is_some()),
             pinned_slots: slots.map(|index| pins.barriers[index as usize].is_some()),
             pinned_views: pins.views,
@@ -383,7 +440,22 @@ impl SplitProductPlacement {
     ///
     /// Returns [`Error::Invalid`] for a sum or projection index outside `0..2`.
     pub fn tensor(&self, view: TensorView) -> Result<TensorColumn, Error> {
-        Ok(TensorColumn(self.column(view.location()?.1)))
+        Ok(TensorColumn(self.column(view.location(self.shared_projection)?.1)))
+    }
+
+    /// Returns the projection requested to share its upper half with the reduction.
+    pub(crate) fn shared_projection(&self) -> Option<usize> {
+        self.shared_projection
+    }
+
+    /// Returns whether the caller fixed any tensor column.
+    pub(crate) fn has_tensor_pins(&self) -> bool {
+        self.pinned_views.contains(&true)
+    }
+
+    /// An explicit warp assignment must preserve both issuer roles if the caller pinned them.
+    pub(crate) fn has_issuer_pin(&self) -> bool {
+        self.matrix_warp.is_some()
     }
 
     /// Maps a logical tensor column to its physical group, preserving offsets inside that group. The split-product
@@ -415,8 +487,11 @@ pub struct SplitProductPins {
     /// Completion reserved at each eight-byte slot of the barrier region.
     barriers: [Option<Completion>; SIGNALS],
 
-    /// Product reserved at each physical group of 128 tensor memory columns. `TensorView::Projection(0)` represents
-    /// both projections because they share one group.
+    /// Projection whose upper half the reduction reuses, if any.
+    shared_projection: Option<usize>,
+
+    /// Product reserved at each physical group of 128 tensor memory columns. A shared group has one representative so
+    /// that requests for either view reserve the same group.
     groups: [Option<TensorView>; TENSOR_COLUMNS / GROUP_COLUMNS],
 
     /// Whether each view was pinned explicitly, with the two sums first, then the two projections and the reduction.
@@ -464,16 +539,18 @@ impl SplitProductPins {
         })
     }
 
-    /// Pins a product within its block's tensor allocation. Each sum and the reduction occupy their own aligned
-    /// group of 128 columns. The projections occupy the first and second halves of a fourth group. Pinning either
-    /// projection also fixes the other's location. Any scales that reuse a group move with it.
+    /// Pins a product within its block's tensor allocation. Each sum occupies an aligned group of 128 columns. With
+    /// [`SplitProductPlacement::new`] the projections occupy consecutive halves of a third group and the reduction uses
+    /// a fourth group. With [`SplitProductPlacement::sharing_reduction`] both projections are aligned and the reduction
+    /// starts 64 columns after the selected projection. Pinning either member of a shared group fixes both locations.
+    /// Any scales that reuse a group move with it.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Invalid`] for an unknown or repeated product, a misaligned starting column or a conflicting
     /// reservation of the same group.
     pub fn tensor(&mut self, view: TensorView, column: TensorColumn) -> Result<(), Error> {
-        let (index, logical) = view.location()?;
+        let (index, logical) = view.location(self.shared_projection)?;
         let offset = logical % GROUP_COLUMNS;
         if column.column() % GROUP_COLUMNS != offset {
             return Err(Error::Invalid {
@@ -489,7 +566,11 @@ impl SplitProductPins {
         }
 
         let slot = column.column() / GROUP_COLUMNS;
-        let group = if matches!(view, TensorView::Projection(_)) { TensorView::Projection(0) } else { view };
+        let group = match (self.shared_projection, view) {
+            (None, TensorView::Projection(_)) => TensorView::Projection(0),
+            (Some(index), TensorView::Reduction) => TensorView::Projection(index),
+            _ => view,
+        };
         if self.groups[slot] != Some(group) {
             reserve(&mut self.groups, group, slot, |slot| {
                 format!("tensor columns {}..{}", slot * GROUP_COLUMNS, (slot + 1) * GROUP_COLUMNS)
@@ -618,6 +699,18 @@ mod tests {
     }
 
     #[test]
+    fn test_split_product_placement_sharing_reduction() {
+        for index in 0..2 {
+            let placement = SplitProductPlacement::sharing_reduction(index, |_| Ok(())).unwrap();
+            let projection = placement.tensor(TensorView::Projection(index)).unwrap();
+            let reduction = placement.tensor(TensorView::Reduction).unwrap();
+            assert_eq!(reduction.column(), projection.column() + 64);
+            assert_eq!(placement.shared_projection(), Some(index));
+        }
+        assert!(SplitProductPlacement::sharing_reduction(2, |_| Ok(())).is_err());
+    }
+
+    #[test]
     fn test_split_product_pins_matrix_warp() {
         let placement = SplitProductPlacement::new(|pins| pins.matrix_warp(12)).unwrap();
         assert_eq!(placement.matrix_warp(), 12);
@@ -685,6 +778,59 @@ mod tests {
                     if message == format!("completion `{completion:?}` requires indices in `0..2`"),
             ));
         }
+    }
+
+    #[test]
+    fn test_split_product_pins_shared_reduction() {
+        // Pin the reduction first. Only its projection moves with it. The other projection and the displaced sum can
+        // both be placed independently.
+        let pins = [
+            (TensorView::Reduction, 192),
+            (TensorView::Projection(0), 128),
+            (TensorView::Projection(1), 0),
+            (TensorView::Sum(0), 384),
+            (TensorView::Sum(1), 256),
+        ];
+        let place = |pins: &[(TensorView, usize)]| {
+            SplitProductPlacement::sharing_reduction(0, |builder| {
+                for &(view, column) in pins {
+                    builder.tensor(view, TensorColumn::new(column)?)?;
+                }
+                Ok(())
+            })
+        };
+        let placement = place(&pins).unwrap();
+        let mut reversed = pins;
+        reversed.reverse();
+        assert_eq!(placement, place(&reversed).unwrap());
+        for (view, column) in pins {
+            assert_eq!(placement.tensor(view).unwrap().column(), column);
+        }
+
+        let partial = place(&pins[..1]).unwrap();
+        assert_eq!(partial.tensor(TensorView::Projection(0)).unwrap().column(), 128);
+        assert_eq!(partial.tensor(TensorView::Projection(1)).unwrap().column(), 384);
+        assert_eq!(partial.tensor(TensorView::Sum(1)).unwrap().column(), 256);
+        let second = SplitProductPlacement::sharing_reduction(1, |builder| {
+            builder.tensor(TensorView::Projection(1), TensorColumn::new(0)?)
+        })
+        .unwrap();
+        assert_eq!(second.tensor(TensorView::Reduction).unwrap().column(), 64);
+        assert_eq!(second.tensor(TensorView::Projection(0)).unwrap().column(), 256);
+        assert_ne!(second, partial);
+
+        for bad in [
+            &[(TensorView::Reduction, 192), (TensorView::Projection(0), 256)][..],
+            &[(TensorView::Projection(0), 128), (TensorView::Projection(1), 128)],
+            &[(TensorView::Projection(1), 128), (TensorView::Sum(0), 128)],
+            &[(TensorView::Reduction, 64), (TensorView::Reduction, 64)],
+            &[(TensorView::Projection(1), 320)],
+            &[(TensorView::Reduction, 128)],
+            &[(TensorView::Projection(usize::MAX), 128)],
+        ] {
+            assert!(matches!(place(bad), Err(Error::Invalid { .. })), "{bad:?}");
+        }
+        assert!(matches!(SplitProductPlacement::sharing_reduction(2, |_| Ok(())), Err(Error::Invalid { .. })));
     }
 
     #[test]

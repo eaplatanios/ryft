@@ -141,6 +141,13 @@ use crate::kernels::gpu::{Error, Launch, Options, wgmma_issue_width};
 /// Largest representable stride in 16-byte units in the 14-bit field of a shared memory matrix descriptor.
 pub(super) const MAX_DESCRIPTOR_STRIDE: usize = (1 << 14) - 1;
 
+/// Each `mma.sync.m16n8k16` fragment spans this many rows. Only a partial fragment predicates row accesses.
+const WARP_ROWS: usize = 16;
+
+pub(super) fn partial_warp(output: &ArrayType) -> bool {
+    matches!(output.static_dimensions().as_deref(), Some([rows, _]) if (1..WARP_ROWS).contains(rows))
+}
+
 /// Returns the contracting axis of each matrix in an unbatched product. The caller checks both input ranks.
 pub(super) fn matrix_axes(operation: &DotOperation) -> Option<[usize; 2]> {
     let dimensions = operation.dimensions();
@@ -223,8 +230,8 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     /// A portable product takes two matrices and starts at zero. It can add `sum` after the contraction to consume a
     /// deferred product without materializing it. An explicit warp product takes an initial accumulator before the two
-    /// matrices. Its four registers start with the corresponding elements of that accumulator. A final block barrier
-    /// publishes `output`. Only the portable product can have fewer than 16 rows.
+    /// matrices. Its four registers start with the corresponding elements of that accumulator. The caller publishes
+    /// `output` with a block barrier. Only the portable product can have fewer than 16 rows.
     pub(super) fn warp_matmul(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -257,7 +264,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let two = self.index(block, 2)?;
         let pair = append(block, arith::muli(pair, two, location)?)?;
 
-        self.strided(block, warp, height.div_ceil(16) * (columns / 8), warps, |lowering, body, tile| {
+        self.strided(block, warp, height.div_ceil(WARP_ROWS) * (columns / 8), warps, |lowering, body, tile| {
             let tiles = lowering.index(body, columns / 8)?;
             let rows = append(body, arith::divui(tile, tiles, location)?)?;
             let cols = append(body, arith::remui(tile, tiles, location)?)?;
@@ -276,7 +283,7 @@ impl<'c, 't> Lowering<'c, 't> {
             // With eight rows or fewer, both halves can use the same registers.
             let mut top = row;
             let mut bottom = append(body, arith::addi(row, eight, location)?)?;
-            if height < 16 {
+            if height < WARP_ROWS {
                 let limit = lowering.index(body, height)?;
                 let partial = if height <= 8 { &mut top } else { &mut bottom };
                 *partial = append(body, arith::remui(*partial, limit, location)?)?;
@@ -416,9 +423,7 @@ impl<'c, 't> Lowering<'c, 't> {
             }
 
             Ok(())
-        })?;
-
-        self.barrier(block)
+        })
     }
 }
 
@@ -1390,16 +1395,22 @@ mod tests {
     use ryft_macros::kernel;
     use ryft_mlir::{BlockArgumentRef, Context, IntegerAttributeRef, Module, Operation, Region, Value, ValueRef};
 
+    #[cfg(feature = "xla")]
+    use ryft_core::{Array, ConvertElementType, Typed};
+
     use crate::kernels::gpu::authoring::{ExplicitKernel, trace_event};
     use crate::kernels::gpu::lowering::module::TmaWindow;
     use crate::kernels::gpu::lowering::tests::{assert_serializes, deserialize, evaluate, integer_constant, producer};
     use crate::kernels::gpu::lowering::{module, serialize};
     use crate::kernels::gpu::operations::GpuOperation;
-    use crate::kernels::gpu::scheduling::{LoopWork, Schedule};
+    use crate::kernels::gpu::scheduling::{LoopSchedule, LoopWork, Schedule};
     use crate::kernels::gpu::tests::{
-        accumulator_call, named_operations, operations, warp_mma_definition, wgmma_accumulate_definition,
+        accumulator_call, is_named, named_operations, operations, warp_mma_definition, wgmma_accumulate_definition,
     };
     use crate::kernels::gpu::{Compiler, Mma, Options, Target, accumulation_type};
+
+    #[cfg(feature = "xla")]
+    use crate::kernels::gpu::tests::{attention_inputs, check_gpu_kernel, gpu_binding, gpu_session};
 
     use super::*;
 
@@ -1595,6 +1606,47 @@ mod tests {
         assert_eq!(stores, [294, 295, 422, 423, 302, 303, 430, 431]);
     }
 
+    /// Stages a `BF16` product of 64×32 and 32×16 matrices with separate scales for blocks of both inputs.
+    fn scaled_definition() -> KernelDefinition<GpuOperation> {
+        let types = [
+            ArrayType::new_static(DataType::BF16, [64, 32]),
+            ArrayType::new_static(DataType::BF16, [32, 16]),
+            ArrayType::new_static(DataType::BF16, [64, 2]),
+            ArrayType::new_static(DataType::BF16, [4, 16]),
+            ArrayType::new_static(DataType::F32, [64, 16]),
+        ];
+        let parameters = types
+            .into_iter()
+            .enumerate()
+            .map(|(index, r#type)| {
+                KernelParameter::whole_array(
+                    r#type,
+                    if index == 4 { KernelParameterAccess::WriteOnly } else { KernelParameterAccess::ReadOnly },
+                )
+                .unwrap()
+            })
+            .collect();
+        let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+        KernelDefinition::trace(call, |(references, _)| {
+            let inputs = references[..4].iter().map(ReferenceRead::read).collect::<Result<Vec<_>, _>>()?;
+            let result = inputs[0]
+                .context()
+                .bind(
+                    ArrayIrOperation::Array(ArrayOperation::ScaledDot(ScaledDotOperation::new(
+                        DotOperation::matmul().dimensions().clone(),
+                        DataType::F32,
+                        true,
+                        true,
+                    ))),
+                    vec![],
+                    &inputs,
+                )?
+                .remove(0);
+            references[4].write(&result)
+        })
+        .unwrap()
+    }
+
     #[test]
     fn test_validate_warp() {
         let dot = DotOperation::matmul().with_accumulation_type(DataType::F32);
@@ -1767,6 +1819,71 @@ mod tests {
             assert_eq!(stores, expected);
             assert_serializes(&module);
         }
+    }
+
+    #[test]
+    fn test_lowering_warp_matmul_scaled_accumulator() {
+        /// A read-only branch scales the old accumulator and adds a short product.
+        #[kernel(crate = "ryft_kernels")]
+        fn update(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[input(data_type = U32, rank = 0)] length: &Array,
+            #[inout(data_type = F32, rank = 2)] result: &mut Array,
+        ) {
+            let mut sum = result.load();
+            let count = length.load();
+            if count > 0u32 {
+                let tile = left.tiles([4, 16]).pad(0.0);
+                let masked = select(sum > 0.0, sum * (sum - 1.0).exp(), 0.0);
+                let scaled = masked * masked;
+                sum = scaled + tile.load([0u32, 0u32]).dot::<f32>(right.load());
+            }
+            result.store(sum);
+        }
+
+        let left = ArrayType::new_static(DataType::BF16, [4, 16]);
+        let right = ArrayType::new_static(DataType::BF16, [16, 8]);
+        let length = ArrayType::new_static(DataType::U32, []);
+        let sum = ArrayType::new_static(DataType::F32, [4, 8]);
+        let definition = update::definition(&left, &right, &length, &sum).unwrap();
+        let kernel = definition.verify().unwrap();
+        let context = Context::new();
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_mma(Mma::Warp);
+        let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
+
+        let [scale] = named_operations(&module, "math.exp");
+        assert_eq!(producer(scale.operand_value(0).unwrap()).name().as_str(), Ok("arith.subf"));
+        let selections = operations(&module)
+            .into_iter()
+            .filter(|op| op.name().as_str() == Ok("arith.select") && op.result_type(0).unwrap().to_string() == "f32")
+            .collect::<Vec<_>>();
+        assert_eq!(selections.len(), 1);
+        assert_eq!(producer(selections[0].operand_value(1).unwrap()).name().as_str(), Ok("arith.mulf"));
+
+        let [mma] = named_operations(&module, "llvm.nvvm.mma.m16n8k16.row.col.bf16");
+        let reduction = mma.parent_operation().unwrap().unwrap();
+        for (index, sum) in named_operations::<2>(&module, "arith.addf").into_iter().enumerate() {
+            let scaled = producer(sum.operand_value(0).unwrap());
+            assert_eq!(scaled.name().as_str(), Ok("arith.mulf"));
+            assert_eq!(scaled.parent_operation().unwrap(), sum.parent_operation().unwrap());
+            assert_eq!(sum.operand_value(1).unwrap(), reduction.result(index).unwrap().as_ref());
+        }
+        assert_serializes(&module);
+
+        // Giving the ordinary schedule no explicit assignments must preserve both placement and emitted code.
+        let work = LoopWork::new(&kernel).unwrap();
+        let schedule = KernelSchedule::default();
+        let lower = |options: Options| {
+            let report = Compiler.report(&kernel, &target, &options, &schedule);
+            let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+            (report.settings()["shared_bytes"].clone(), serialize(&module).unwrap())
+        };
+        let ordinary = lower(options.clone().with_loop_schedule(LoopSchedule::Ordinary));
+        let explicit = lower(options.with_loop_schedule(Schedule::ordinary(&work)));
+        assert_eq!(ordinary.0, explicit.0);
+        assert_eq!(ordinary.1, explicit.1);
     }
 
     #[test]
@@ -2811,43 +2928,7 @@ mod tests {
 
     #[test]
     fn test_lowering_wgmma_scaled_inputs() {
-        let types = [
-            ArrayType::new_static(DataType::BF16, [64, 32]),
-            ArrayType::new_static(DataType::BF16, [32, 16]),
-            ArrayType::new_static(DataType::BF16, [64, 2]),
-            ArrayType::new_static(DataType::BF16, [4, 16]),
-            ArrayType::new_static(DataType::F32, [64, 16]),
-        ];
-        let parameters = types
-            .into_iter()
-            .enumerate()
-            .map(|(index, r#type)| {
-                KernelParameter::whole_array(
-                    r#type,
-                    if index == 4 { KernelParameterAccess::WriteOnly } else { KernelParameterAccess::ReadOnly },
-                )
-                .unwrap()
-            })
-            .collect();
-        let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
-        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
-            let inputs = references[..4].iter().map(ReferenceRead::read).collect::<Result<Vec<_>, _>>()?;
-            let result = inputs[0]
-                .context()
-                .bind(
-                    ArrayIrOperation::Array(ArrayOperation::ScaledDot(ScaledDotOperation::new(
-                        DotOperation::matmul().dimensions().clone(),
-                        DataType::F32,
-                        true,
-                        true,
-                    ))),
-                    vec![],
-                    &inputs,
-                )?
-                .remove(0);
-            references[4].write(&result)
-        })
-        .unwrap();
+        let definition = scaled_definition();
 
         let mlir_context = Context::new();
         let target = Target::new(9, 0).unwrap();
@@ -2888,5 +2969,101 @@ mod tests {
         );
 
         assert_serializes(&module);
+    }
+
+    /// Stages scaled dot-product attention with a stable softmax. Rounding the probabilities to `F16` allows WGMMA to
+    /// compute both products.
+    #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
+    fn attention(
+        #[input(data_type = F16, rank = 2)] query: &Array,
+        #[input(data_type = F16, rank = 2)] key: &Array,
+        #[input(data_type = F16, rank = 2)] value: &Array,
+        #[output(data_type = F32, shape = [query.shape()[0], value.shape()[1]])] output: &mut Array,
+    ) {
+        let scores = query.load().dot::<f32>(key.load()) * 0.25f32;
+        let exponentials = (scores - scores.reduce_max_keep_dims([1])).exp();
+        let probabilities = (exponentials / exponentials.sum_keep_dims([1])) as f16;
+        output.store(probabilities.dot::<f32>(value.load()));
+    }
+
+    #[test]
+    fn test_lowering_wgmma_attention() {
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Wgmma);
+        let target = Target::new(9, 0).unwrap();
+
+        // The first case fits the default limit of XLA. The second product of the other case has four groups.
+        for (columns, products, target) in
+            [(16, 2, target.clone()), (64, 5, target.with_maximum_shared_memory_bytes(192 * 1024).unwrap())]
+        {
+            let [query, key, value] =
+                [[64, 16], [16, columns], [columns, 16]].map(|shape| ArrayType::new_static(DataType::F16, shape));
+            let definition = attention::definition(&query, &key, &value).unwrap();
+            let kernel = definition.verify().unwrap();
+            let mlir_context = Context::new();
+            let module =
+                Compiler.module(&mlir_context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
+            let operations = operations(&module);
+            let named = |name| operations.iter().filter(move |operation| is_named(operation, name));
+            assert_eq!(named("nvvm.wgmma.mma_async").count(), products);
+
+            // A single loop computes all exponentials, several of them in each iteration.
+            let mut loops =
+                named("math.exp").map(|operation| operation.parent_operation().unwrap()).collect::<Vec<_>>();
+            loops.dedup();
+            assert_eq!(loops.len(), 1);
+            assert_serializes(&module);
+        }
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a GPU with compute capability 9.0 and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_lowering_wgmma_gpu() {
+        // The values vary along every axis, and all partial sums are exact in `F32`.
+        let array = |r#type: &ArrayType, period: usize| {
+            let [rows, columns] = [0, 1].map(|axis| r#type.dimension(axis).value().unwrap());
+            let value = |index| ((index + index / 23 + index / 13) % period) as f32 - 3.0;
+            let values = Array::matrix(rows, columns, (0..rows * columns).map(value).collect()).unwrap();
+            values.convert_element_type(r#type.data_type()).unwrap()
+        };
+
+        let session = gpu_session();
+        let defaults = Options::default().with_launch(Launch::new(128).unwrap());
+        let options = defaults.clone().with_mma(Mma::Wgmma);
+        let dot = DotOperation::matmul().with_accumulation_type(DataType::F32);
+        let portable = KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(dot)));
+        let explicit = KernelOperation::Extension(GpuOperation::Wgmma { accumulate: false });
+        for (operation, options, data_type, contraction, stages) in [
+            (portable.clone(), &options, DataType::F16, 32, 1),
+            (portable.clone(), &options, DataType::F16, 32, 2),
+            // Three groups and two stages need a partial wait before the last group.
+            (portable, &options, DataType::BF16, 48, 2),
+            (explicit, &defaults, DataType::F16, 32, 8),
+        ] {
+            let definition = definition(operation, [data_type; 2], contraction, 8);
+            let types = definition.operation().parameter_input_types().cloned().collect::<Vec<_>>();
+            let inputs = [array(&types[0], 9), array(&types[1], 7)];
+            let schedule = KernelSchedule::default().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
+            let binding = gpu_binding(&session, options.clone(), schedule);
+            check_gpu_kernel(&session, &definition, binding, &inputs, 0.0);
+        }
+
+        // These scales round some `BF16` elements before the product.
+        let definition = scaled_definition();
+        let types = definition.operation().parameter_input_types().cloned().collect::<Vec<_>>();
+        let scales = |r#type: &ArrayType| {
+            let [rows, columns] = [0, 1].map(|axis| r#type.dimension(axis).value().unwrap());
+            let value = |index| (1.0 + (index % 5) as f32 / 128.0) * if index % 2 == 0 { 1.0 } else { -1.0 };
+            let values = Array::matrix(rows, columns, (0..rows * columns).map(value).collect()).unwrap();
+            values.convert_element_type(r#type.data_type()).unwrap()
+        };
+        let inputs = [array(&types[0], 9), array(&types[1], 7), scales(&types[2]), scales(&types[3])];
+        let binding = gpu_binding(&session, options.clone(), KernelSchedule::default());
+        check_gpu_kernel(&session, &definition, binding.clone(), &inputs, 0.0);
+
+        let inputs = attention_inputs(DataType::F16, 64, 16);
+        let [query, key, value] = inputs.each_ref().map(|input| input.r#type());
+        let definition = attention::definition(&query, &key, &value).unwrap();
+        check_gpu_kernel(&session, &definition, binding, &inputs, 2e-6);
     }
 }

@@ -13,7 +13,7 @@ use ryft::cuda::xla::{CuTileCustomCallAdapter, runtime_provider};
 use ryft::kernels::{KernelCompiler, KernelDefinition, KernelSchedule};
 use ryft::mosaic::kernels::gpu;
 use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
-use ryft::pjrt::{Client, ExecutableMemoryStatistics, Value as PjrtValue};
+use ryft::pjrt::{Client, ExecutableMemoryStatistics, Value as PjrtValue, protos};
 use ryft::triton::kernels as triton;
 use ryft::triton::xla::TritonCustomCallAdapter;
 use ryft::xla::{
@@ -29,6 +29,9 @@ use ryft::{
 use ryft::pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, load_cuda_13_plugin};
 
 use super::qualification::Sample;
+
+/// Keeps XLA from capturing any command. The Ryft CUDA launcher does not support capture by XLA.
+const NO_COMMAND_BUFFERS: &str = "--xla_gpu_enable_command_buffer=";
 
 /// A CUDA 13 adapter selected by its benchmark switch.
 #[derive(Copy, Clone, Debug)]
@@ -249,6 +252,18 @@ impl Program {
         self.reload_duration
     }
 
+    /// Resolve the last public result through the executable's boundary mapping. A forwarded result can have
+    /// no slot at all, and hidden outputs can follow the last public slot.
+    pub(super) fn last_output_layout(&self) -> Option<protos::Layout> {
+        let compiled = self.executable.compiled_program();
+        let invocation = compiled.invocation();
+        let last = invocation.output_count().checked_sub(1)?;
+        let &slot = invocation.boundary_mapping().output_mapping().get(last)?;
+        let executable = compiled.executable().executable().ok()?;
+        let layouts = executable.output_layouts().ok()?;
+        layouts.get(slot?)?.proto().ok()
+    }
+
     /// Temporary device storage reported for the whole executable.
     pub(super) fn scratch_bytes(&self) -> u64 {
         self.memory.unwrap().device_temporary_size_in_bytes as u64
@@ -344,8 +359,22 @@ pub(super) fn run(backend: Backend, test: impl FnOnce(&DeviceRunner)) {
     }
 }
 
+/// Run the selected adapter with the command buffer policy in `flags`. The caller must check that the adapter supports
+/// that policy.
+pub(super) fn run_with_flags(backend: Backend, flags: &str, test: impl FnOnce(&DeviceRunner)) {
+    let axis = MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap();
+    if let Some(runner) = create_runner(backend, axis, flags) {
+        test(&runner);
+    }
+}
+
 /// Check the visible device group before staging a program for its common target.
 pub(super) fn runner(backend: Backend, axis: MeshAxis) -> Option<DeviceRunner> {
+    create_runner(backend, axis, NO_COMMAND_BUFFERS)
+}
+
+/// Require `XLA_FLAGS` to equal `flags`, followed by the dump directory if one is requested.
+fn create_runner(backend: Backend, axis: MeshAxis, flags: &str) -> Option<DeviceRunner> {
     let switch = match backend {
         Backend::Triton => "RYFT_PJRT_RUN_TRITON_KERNELS",
         Backend::CuTile => "RYFT_PJRT_RUN_CUTILE_KERNELS",
@@ -357,7 +386,7 @@ pub(super) fn runner(backend: Backend, axis: MeshAxis) -> Option<DeviceRunner> {
     }
 
     // Profiling runs can also request an optimized HLO dump. Keep all other settings identical to timed runs.
-    let mut flags = String::from("--xla_gpu_enable_command_buffer=");
+    let mut flags = String::from(flags);
     if let Ok(directory) = env::var("RYFT_BENCHMARK_HLO") {
         assert!(!directory.is_empty() && !directory.contains(char::is_whitespace));
         flags.push_str(" --xla_dump_to=");

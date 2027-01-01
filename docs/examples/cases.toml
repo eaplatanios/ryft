@@ -74,6 +74,9 @@ ryft = { default-features = false, features = ["sequences"] }
 [dependency-sets.reference-cuda]
 ryft = { default-features = false, features = ["cuda"] }
 
+[dependency-sets.reference-ptx]
+ryft = { default-features = false, features = ["ptx"] }
+
 [dependency-sets.reference-rocm]
 ryft = { default-features = false, features = ["rocm"] }
 
@@ -2993,6 +2996,14 @@ rustfmt-exemption = """\
   The README wraps the `kernel.compile` call over several lines, and rustfmt at 120 columns joins it."""
 
 [[cases]]
+id = "cuda-ptx-kernels"
+owner = "ryft-cuda"
+markdown = { path = "crates/ryft-cuda/README.md", heading = "PTX Kernels", index = 1 }
+dependencies = "reference-ptx"
+group = "host"
+check = "run"
+
+[[cases]]
 id = "mosaic-running-a-kernel-on-cuda"
 owner = "ryft-mosaic"
 markdown = { path = "crates/ryft-mosaic/README.md", heading = "Running a Kernel on CUDA", index = 1 }
@@ -3259,6 +3270,13 @@ environment = """\
   `RYFT_CUTILE_TILEIRAS`"""
 
 [[cases]]
+id = "example-kernels-guided-attention"
+owner = "ryft"
+example = "kernels_guided_attention"
+group = "xla-cpu"
+check = "run"
+
+[[cases]]
 id = "example-kernels-loops"
 owner = "ryft"
 example = "kernels_loops"
@@ -3287,6 +3305,20 @@ group = "host"
 check = "run"
 
 [[cases]]
+id = "example-kernels-ptx-attention"
+owner = "ryft"
+example = "kernels_ptx_attention"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "example-kernels-ptx-matrix-product"
+owner = "ryft"
+example = "kernels_ptx_matrix_product"
+group = "host"
+check = "run"
+
+[[cases]]
 id = "example-kernels-rules"
 owner = "ryft"
 example = "kernels_rules"
@@ -3304,6 +3336,13 @@ check = "run"
 id = "example-kernels-mosaic"
 owner = "ryft"
 example = "kernels_mosaic"
+group = "xla-cpu"
+check = "run"
+
+[[cases]]
+id = "example-kernels-mosaic-batched"
+owner = "ryft"
+example = "kernels_mosaic_batched"
 group = "xla-cpu"
 check = "run"
 

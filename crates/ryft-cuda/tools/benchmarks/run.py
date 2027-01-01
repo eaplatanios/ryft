@@ -40,8 +40,8 @@ def prepare(workspace, baseline):
     for name in ("Cargo.lock", "rust-toolchain.toml", "clippy.toml"):
         shutil.copy2(ROOT / name, workspace)
 
-    # Cargo loads every listed member, even for a package-specific build. Resolve the member glob against the Ryft
-    # packages in this snapshot so an absent experimental crate cannot block it.
+    # Cargo loads every listed member, even for a package-specific build. A glob also matches the baseline launcher,
+    # which only this snapshot contains.
     root = (ROOT / "Cargo.toml").read_text()
     root, count = re.subn(r"(?ms)^members\s*=\s*\[.*?\]", 'members = ["crates/ryft*"]', root)
     if count != 1:
@@ -62,6 +62,24 @@ def prepare(workspace, baseline):
     earlier = current.rename(crates / "ryft-cuda-before")
     shutil.copytree(HERE.parents[1] / "src", current / "src")
     shutil.copytree(current / "src/kernels", earlier / "src/kernels")
+
+    # TODO(eaplatanios): Remove this once every useful baseline has `CudaKernelArtifact::with_cluster`. The shared
+    # compiler preserves cluster declarations, which earlier launchers cannot store. No benchmark declares a cluster.
+    artifacts = earlier / "src/artifacts.rs"
+    if "fn with_cluster(" not in artifacts.read_text():
+        with artifacts.open("a") as source:
+            source.write("""
+impl CudaKernelArtifact {
+    pub(crate) fn cluster(&self) -> Option<[u32; 3]> {
+        None
+    }
+
+    pub(crate) fn with_cluster(self, _: [u32; 3]) -> Result<Self, Error> {
+        Ok(self)
+    }
+}
+""")
+
     for name in ("Cargo.toml", "build.rs"):
         shutil.copy2(HERE.parents[1] / name, current)
         shutil.copy2(current / name, earlier)

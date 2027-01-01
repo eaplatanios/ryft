@@ -127,6 +127,7 @@ use crate::arrays::host::{HostUploadWorkers, ValueComparison, validate_mesh_devi
 use crate::arrays::placement::place_operation_bindings;
 use crate::arrays::retained::SessionConstant;
 use crate::arrays::statistics::ArrayTracker;
+use crate::compilation::authentication::CacheKey;
 use crate::compilation::keys::{EagerDispatchKey, EagerDispatchQuery};
 use crate::compilation::profiling::{ProfileGuidedOptimizationSingleProcessRegistry, validate_profile_guided_client};
 use crate::compilation::programs::EagerDispatch;
@@ -3057,6 +3058,13 @@ impl SessionBuilder {
     /// have mode `0700` and the key file must have mode `0600`. Missing authentication, an incompatible entry, or an
     /// unavailable key store results in a cache miss. A managed kernel still requires its live compiler binding.
     ///
+    /// Processes accept only entries that were signed with their own key. To share entries between machines or users
+    /// (e.g., through [`DiskCache::with_remote_directory`]), put the same 32 random bytes in a file on each of them and
+    /// pass its path to [`DiskCache::with_key_file`]. The file replaces `~/.ryft/cache.key`. It must belong to you, no
+    /// one else may have access to it, and it must not be in the directory of the cache. Otherwise, and on platforms
+    /// other than Unix, [`Self::build`] returns [`Error::Io`]. Everyone with the key can supply native code that your
+    /// processes run.
+    ///
     /// Executable writes follow [`DiskCache::with_write_thresholds`]. Kernel artifacts are auxiliary entries with
     /// a separate size limit. Authentication does not extend to arbitrary auxiliary entries, explicit imports or peer
     /// exchange. Use a trusted directory for the cache and protect its contents from disclosure.
@@ -3073,7 +3081,8 @@ impl SessionBuilder {
     ///
     ///   - If the variable is set, the compilation cache of the session also writes through to a disk cache in that
     ///     directory, exactly as if it had been passed to [`Self::disk_cache`]. The cache is capped when
-    ///     [`DiskCache::MAX_BYTES_ENV_VAR`] is set as well.
+    ///     [`DiskCache::MAX_BYTES_ENV_VAR`] is set as well. [`DiskCache::REMOTE_DIRECTORY_ENV_VAR`] adds a directory
+    ///     that several machines share, and [`DiskCache::KEY_FILE_ENV_VAR`] names the file with their key.
     ///   - If the variable is not set, this function has no effect, and the cache stays as it is otherwise
     ///     configured (i.e., in memory only, unless [`Self::compilation_cache`] supplied a disk cache of its own).
     ///
@@ -3081,8 +3090,8 @@ impl SessionBuilder {
     ///
     /// # Errors
     ///
-    /// This function itself cannot fail, but it makes [`Self::build`] return [`Error::Io`] if the variable is set
-    /// and its directory cannot be opened or the size cap is not a valid number of bytes.
+    /// This function itself cannot fail, but it makes [`Self::build`] return [`Error::Io`] for the errors of
+    /// [`DiskCache::from_env`] and for a key file that cannot be used.
     pub fn disk_cache_from_env(mut self) -> Self {
         self.disk_cache = Some(DiskCacheSource::Environment);
         self
@@ -3296,10 +3305,11 @@ impl SessionBuilder {
     /// Returns a [`SessionError`] if the requested platform is unavailable in this build or if client options were
     /// supplied for [`Platform::Auto`] or for a client that the caller created, [`Error::Pjrt`] if the plugin of the
     /// session cannot be loaded or initialized or its client cannot be created, [`Error::Io`] if the disk cache that
-    /// the environment configures is invalid, and the errors of [`Self::distributed_runtime`] for a session of a
-    /// distributed job, including [`ArrayError::DeviceProcessIndexMismatch`] if a device that another process
-    /// published is one that the client lists for a different process. Building a session only from [`Self::client`]
-    /// and resources that do not read the environment is infallible without a distributed runtime.
+    /// the environment configures is invalid or if the [key file](DiskCache::with_key_file) of the disk cache cannot
+    /// be used, and the errors of [`Self::distributed_runtime`] for a session of a distributed job, including
+    /// [`ArrayError::DeviceProcessIndexMismatch`] if a device that another process published is one that the client
+    /// lists for a different process. Building a session only from [`Self::client`] and resources that read neither
+    /// the environment nor a key file is infallible without a distributed runtime.
     pub fn build(self) -> Result<Session, Error> {
         let runtime = self.distributed_runtime;
         let client: &'static Client<'static> = match (self.client_source, self.client_options) {
@@ -3336,6 +3346,13 @@ impl SessionBuilder {
             Some(DiskCacheSource::Explicit(disk_cache)) => self.compilation_cache.with_disk_cache(disk_cache),
             Some(DiskCacheSource::Environment) => self.compilation_cache.with_disk_cache_from_env()?,
         };
+
+        // Without this check, an unusable key file would turn every lookup into a miss without any explanation.
+        if let Some(disk_cache) = compilation_cache.disk_cache()
+            && let Some(key_file) = disk_cache.key_file()
+        {
+            CacheKey::load_file(key_file, disk_cache)?;
+        }
 
         // Keep the declared devices of the other processes sorted by identifier, with repeated declarations removed.
         // A device of this process is not remote, and a declared process must agree with the process that the client
@@ -9346,6 +9363,22 @@ pub(crate) mod tests {
             .build()
             .unwrap();
         assert_eq!(session.compilation_cache().disk_cache().unwrap().directory(), expected_directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_session_builder_disk_cache_rejects_invalid_key_files() {
+        // A directory is not a key file.
+        let directory = tempfile::tempdir().unwrap();
+        let disk_cache = DiskCache::open(directory.path().join("cache")).unwrap().with_key_file(directory.path());
+        let message = format!(
+            "cannot use the key file `{}` of the compilation cache: it must be a regular file that only you can access",
+            directory.path().display(),
+        );
+        assert!(matches!(
+            Session::builder().client(execution_client()).disk_cache(disk_cache).build(),
+            Err(Error::Io(error)) if error.to_string() == message,
+        ));
     }
 
     #[test]

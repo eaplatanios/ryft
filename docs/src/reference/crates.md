@@ -24,11 +24,14 @@ entries.
 | `sequences` | `ryft-sequences` for tokenizing text and rendering conversations | `ryft::sequences` |
 | `zarr` and `zstd` | `checkpoints` with Zarr support and Zstandard compression | `ryft::checkpoints` |
 | `object-store` | The object store file system of `ryft-core`, which `checkpoints` and `datasets` can also use | `ryft::ObjectStoreFileSystem` |
+| `s3` | `object-store` and support for `s3://` URLs | `ryft::FileSystemPath::parse` |
 | `hugging-face` | The file system of `ryft-core` for repositories on the Hugging Face Hub, which `checkpoints` and `datasets` can also use | `ryft::HuggingFaceFileSystem` |
 | `cuda` and `rocm` | `ryft-cuda` and `ryft-rocm` | `ryft::cuda` and `ryft::rocm` |
 | `cuda-12`, `cuda-13` and `rocm-10` | `cuda` or `rocm`, `xla` and the matching PJRT plugin | `ryft::xla` with `Platform::Cuda` or `Platform::Rocm` |
 | `tpu`, `neuron`, `metal` and `mps` | `xla` and the matching PJRT plugin | `ryft::xla` with the matching `Platform` |
 | `cutile` | `cuda`, `xla` and the cuTile compiler of `ryft-cuda` | `ryft::cuda::kernels::cutile` |
+| `ptx` | `cuda` and [PTX generation](../kernels/cuda.md#writing-ptx-in-rust) without XLA | `ryft::cuda::kernels::ptx` |
+| `transformer-engine` | `cuda`, `xla` and NVFP4 quantization with NVIDIA Transformer Engine | `ryft::cuda::xla::TransformerEngineQuantizer` |
 | `mosaic` | `xla` and `ryft-mosaic` | `ryft::mosaic` |
 | `triton` | `ryft-triton` | `ryft::triton` |
 
@@ -53,7 +56,7 @@ commit.
 
 | Crate | Version | Purpose | Features | Guide | API |
 |---|---|---|---|---|---|
-| [`ryft-core`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md) | `0.0.5` | Arrays, tracing, composable program transformations, and file systems | `hugging-face`, `object-store` | [Backends and Contexts](../concepts/backends-and-contexts.md), [Transforms and Programs](../concepts/transforms-and-programs.md), [Differentiation](../differentiation/differentiation.md), [Batching](../batching/batching.md), [Built-In Operations](../operations/built-in-operations.md) | [`ryft_core`](../api/ryft_core/index.html) |
+| [`ryft-core`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md) | `0.0.5` | Arrays, tracing, composable program transformations, and file systems | `hugging-face`, `object-store`, `s3` | [Backends and Contexts](../concepts/backends-and-contexts.md), [Transforms and Programs](../concepts/transforms-and-programs.md), [Differentiation](../differentiation/differentiation.md), [Batching](../batching/batching.md), [Built-In Operations](../operations/built-in-operations.md) | [`ryft_core`](../api/ryft_core/index.html) |
 | [`ryft-macros`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md) | `0.0.5` | Procedural macros for parameters, operations, and kernels | | [Parameter Structures](../concepts/parameter-structures.md), [Adding a New Operation](../operations/adding-a-new-operation.md), [The Kernel Language](../kernels/kernel-language.md) | [`ryft_macros`](../api/ryft_macros/index.html) |
 
 ### Train and Run Models
@@ -85,7 +88,7 @@ that [API Reference](api-reference.md#coverage-and-features) gives.
 | Crate | Version | Purpose | Features | Guide | API |
 |---|---|---|---|---|---|
 | [`ryft-kernels`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md) | `0.0.3` | Writing and verifying portable compute kernels in Rust | | [The Kernel Language](../kernels/kernel-language.md), [Using Kernels in Programs](../kernels/using-kernels-in-programs.md) | [`ryft_kernels`](../api/ryft_kernels/index.html) |
-| [`ryft-cuda`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md) | `0.0.2` | CUDA kernel loading, compilation, and execution support | `collectives`, `cutile`, `xla`, `cuda-12` and `cuda-13` | [CUDA](../kernels/cuda.md), [Custom Calls and Native Code](../extending/custom-calls-and-native-code.md) | [`ryft_cuda`](../api/ryft_cuda/index.html) |
+| [`ryft-cuda`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md) | `0.0.2` | CUDA kernel loading, compilation, and execution support | `kernels`, `collectives`, `cutile`, `ptx`, `transformer-engine`, `xla`, `cuda-12` and `cuda-13` | [CUDA](../kernels/cuda.md), [Custom Calls and Native Code](../extending/custom-calls-and-native-code.md) | [`ryft_cuda`](../api/ryft_cuda/index.html) |
 | [`ryft-mosaic`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md) | `0.0.2` | Compiling and running Ryft kernels with Mosaic GPU | `xla` | [Mosaic GPU](../kernels/mosaic-gpu.md) | [`ryft_mosaic`](../api/ryft_mosaic/index.html) |
 | [`ryft-triton`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md) | `0.0.2` | Compiling and running Ryft kernels using Triton on NVIDIA and AMD GPUs | `cuda`, `rocm`, `xla`, `cuda-12`, `cuda-13` and `rocm-10` | [Triton](../kernels/triton.md) | [`ryft_triton`](../api/ryft_triton/index.html) |
 | [`ryft-rocm`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-rocm/README.md) | `0.0.2` | ROCm kernel loading and execution support | `xla` and `rocm-10` | [Triton](../kernels/triton.md) | [`ryft_rocm`](../api/ryft_rocm/index.html) |
@@ -127,7 +130,7 @@ enabled by the feature in parentheses. The dependencies point from the integrati
 | `ryft-mlir` | `ryft-xla-sys` | None |
 | `ryft-pjrt` | `ryft-xla-sys` | None |
 | `ryft-xla` | `ryft-core`, `ryft-kernels`, `ryft-macros`, `ryft-mlir`, `ryft-pjrt`, `ryft-xla-sys` | None |
-| `ryft-cuda` | None | `ryft-core`, `ryft-kernels` (`collectives`), `ryft-macros` (`cutile`), `ryft-pjrt`, `ryft-xla` (`xla`) |
+| `ryft-cuda` | None | `ryft-core`, `ryft-kernels`, `ryft-macros` (`kernels`), `ryft-pjrt`, `ryft-xla` (`xla`) |
 | `ryft-rocm` | None | `ryft-core`, `ryft-kernels`, `ryft-pjrt`, `ryft-xla` (`xla`) |
 | `ryft-mosaic` | `ryft-core`, `ryft-kernels`, `ryft-macros`, `ryft-mlir`, `ryft-xla-sys` | `ryft-pjrt`, `ryft-xla` (`xla`) |
 | `ryft-triton` | `ryft-core`, `ryft-kernels`, `ryft-macros`, `ryft-mlir`, `ryft-xla-sys` | `ryft-cuda` (`cuda`), `ryft-rocm` (`rocm`), `ryft-pjrt`, `ryft-xla` (`xla`) |

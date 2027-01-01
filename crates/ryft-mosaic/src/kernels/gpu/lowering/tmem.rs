@@ -13,9 +13,10 @@
 //!
 //! # Division of Work
 //!
-//! Warp zero of each block allocates and releases tensor memory collectively. One thread per block group issues matrix
-//! products and commits their completion barriers. The four computation warps move rows between tensor memory and
-//! registers. Explicit operations support three ways to divide one program among threads and blocks:
+//! The matrix warp in a custom product layout, or warp zero by default, allocates and releases tensor memory in each
+//! block. One thread per block group issues matrix products and commits their completion barriers. The four computation
+//! warps move rows between tensor memory and registers. Explicit operations support three ways to divide one program
+//! among threads and blocks:
 //!
 //!   | Step                     | One Block, 128 Threads | One Block, 192 Threads | Two Blocks, 128 Threads Each |
 //!   | ------------------------ | ---------------------- | ---------------------- | ---------------------------- |
@@ -249,7 +250,14 @@ use ryft_core::{
     ReductionKind, ReferenceAccessMode, ReferenceAccessOperation, ValueId,
 };
 use ryft_kernels::KernelOperation;
+use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
 use ryft_mlir::dialects::builtin::VectorTypeDimension;
+use ryft_mlir::dialects::nvvm::{
+    CtaGroupKind, SharedSpace, Tcgen05CpMulticast, Tcgen05CpShape, Tcgen05FenceKind, Tcgen05LdStShape, Tcgen05WaitKind,
+};
+use ryft_mlir::dialects::vector::{
+    BitCastArguments, CombiningKind, LoadArguments, ReductionArguments, ShuffleArguments, StoreArguments,
+};
 use ryft_mlir::dialects::{arith, gpu, llvm, math, memref, nvvm, scf, vector};
 use ryft_mlir::{Attribute, AttributeRef, Block, DetachedBlock, Operation, Type, TypeRef, UnknownLocationRef, Value};
 
@@ -263,6 +271,7 @@ use crate::kernels::gpu::lowering::{
     shape,
 };
 use crate::kernels::gpu::operations::{GpuExtension, GpuOperation};
+use crate::kernels::gpu::scheduling::WarpRole;
 use crate::kernels::gpu::synchronization::{StoreAction, SynchronizationEvent};
 use crate::kernels::gpu::tmem::{TmemAccess, TmemSlice, is_scale};
 use crate::kernels::gpu::{Error, Launch, SPECIALIZED_THREADS, Target, TmemOperation, tensor_issuer};
@@ -642,6 +651,9 @@ pub(super) enum ProductInput<'c, 't> {
 
     /// Tensor memory holds a prefix of each row. The shared descriptor starts at the next 32-byte group.
     Split {
+        /// Number of rows issued by the matrix instruction.
+        rows: usize,
+
         /// Pointer to the first tensor memory column.
         tensor: KernelValue<'c, 't>,
 
@@ -697,6 +709,9 @@ pub(super) struct Transport {
     /// the first buffer.
     packed_left: Option<usize>,
 
+    /// Both snapshots are ready for direct issue in eight-row cells.
+    cells: bool,
+
     /// Native layout of the right-hand side input if the instruction can read its shared copy directly, or [`None`]
     /// to pack it.
     tile: Option<TileLayout>,
@@ -708,7 +723,12 @@ pub(super) struct Transport {
 impl Transport {
     /// Packs both inputs into the shared buffers that `instruction` owns.
     pub(super) fn new(instruction: InstructionId) -> Self {
-        Self { instruction, packed_left: None, tile: None, transfers: None }
+        Self { instruction, packed_left: None, tile: None, transfers: None, cells: false }
+    }
+
+    pub(super) fn with_cells(mut self, cells: bool) -> Self {
+        self.cells = cells;
+        self
     }
 
     /// Reuses the packing buffer at `position`, which already holds the left-hand side input. [`None`] packs that
@@ -993,12 +1013,23 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(allocation)
     }
 
-    /// Emits `tcgen05.alloc` in warp zero and returns the address of the first column to every thread.
+    /// A product layout assigns allocation, permit and release to the same matrix warp in each block. Ordinary
+    /// allocations and the default schedules keep warp zero.
+    pub(super) fn allocation_warp(&self) -> Option<Range<usize>> {
+        self.warp_layout.as_ref()?.threads(WarpRole::Matrix)
+    }
+
+    /// Selects the matrix warp for an assigned layout and the first warp for an ordinary allocation.
+    fn allocation_participants(&self) -> Participants {
+        if self.allocation_warp().is_some() { Participants::Role(WarpRole::Matrix) } else { Participants::FirstWarp }
+    }
+
+    /// Emits `tcgen05.alloc` and returns the address of the first column to every thread.
     ///
     /// The instruction writes the native address to `address_slot`. A block barrier publishes the slot and every thread
     /// then loads it. The 32-bit address counts columns in its low 16 bits and rows in its high 16 bits. In a pair,
-    /// warp zero of both blocks allocates collectively, which requires that the blocks have met before. This function
-    /// does not record the lifetime of the columns, so pipelines that call it directly remain responsible for it.
+    /// the same warp of both blocks allocates collectively, which requires that the blocks have met before. This
+    /// function does not record the lifetime of the columns, so direct callers remain responsible for it.
     /// Release the columns with [`Self::tmem_release_columns`].
     ///
     /// An allocation of more than 512 columns leaves none for other blocks and owns the permit until its release.
@@ -1011,7 +1042,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let pointer = self.shared_pointer(block, address_slot)?;
         let is_exclusive = columns > 512;
         self.record_pair_event(SynchronizationEvent::AllocateTensorColumns)?;
-        self.with_participants(block, Participants::FirstWarp, |lowering, body| {
+        self.with_participants(block, self.allocation_participants(), |lowering, body| {
             let group = lowering.mlir_context.nvvm_cta_group_kind_attribute(lowering.tmem_group())?;
             let exclusive = lowering.mlir_context.boolean_attribute(is_exclusive);
             let columns = lowering.integer(body, 32, columns as u64)?;
@@ -1025,6 +1056,15 @@ impl<'c, 't> Lowering<'c, 't> {
             lowering.last_allocation = (!is_exclusive).then_some(allocation);
             Ok(())
         })?;
+
+        if let Some(issue) = self.prefetched_product {
+            // The allocation address, operand snapshots and completion slot are disjoint. Wait for each producer's
+            // copies before its proxy fence and common publication join.
+            let barrier = self.shared_pointer(block, self.storage[&issue].memref())?;
+            self.wait_groups(block, 0)?;
+            self.record_first_thread(SynchronizationEvent::ResetCompletionBarrier)?;
+            self.set_transaction_barriers(block, &[barrier])?;
+        }
 
         self.barrier(block)?;
 
@@ -1085,7 +1125,7 @@ impl<'c, 't> Lowering<'c, 't> {
         metadata: Option<&Tmem<'c, 't>>,
         is_joint: bool,
     ) -> Result<TmemToken<'c, 't>, Error> {
-        let Transport { instruction, packed_left, mut tile, transfers } = transport;
+        let Transport { instruction, packed_left, mut tile, transfers, cells } = transport;
         let data_type = right.buffer.r#type.data_type();
         let packed = data_type == DataType::U8;
         let element_bytes = data_type.bit_width() / 8;
@@ -1100,7 +1140,12 @@ impl<'c, 't> Lowering<'c, 't> {
         // Partition the left-hand side input by row and the right-hand side input by column. The right-hand side input
         // of a packed `NVFP4` product is transposed, so its output columns are on axis zero.
         let right_axis = usize::from(!packed);
-        let left_base = if let Some([rows, columns]) = transfers {
+        let left_base = if cells {
+            tile = Some(TileLayout::cells(right.buffer.owner, contraction));
+            let fields = (1 << 46) | (8 << 32) | (128 << 16);
+            let descriptor = self.mma_descriptor(block, left.reference().buffer.memref(), fields)?;
+            ProductInput::Shared { descriptor, rows: 128 }
+        } else if let Some([rows, columns]) = transfers {
             let [first, second, ..] = self.instruction_scratch[&instruction][..] else { unreachable!() };
             let left = self.partition_matrix(block, left.reference(), 0, rows)?;
             let right = self.partition_matrix(block, right, 1, columns)?;
@@ -1168,14 +1213,31 @@ impl<'c, 't> Lowering<'c, 't> {
             _ => left.reference().buffer.r#type.data_type(),
         };
 
-        // The issue of the second product initializes the barrier of a joint pair.
-        let product = (left_base, right_base, accumulate);
-        let (barrier, products) = if is_joint {
-            self.packed_product = Some(product);
-            (self.shared_pointer(block, barrier_slot)?, Vec::new())
+        // Both products share the cell geometry and the allocation join. Fence once after that join, before the two
+        // independent descriptors are used by the issuer.
+        let initialize = if self.prefetched_product == Some(owner) {
+            assert!(cells && is_joint && self.copy_groups.is_empty());
+            self.prefetched_product = None;
+            self.tmem_fence(block, Tcgen05FenceKind::After)?;
+            false
         } else {
-            let products = self.packed_product.take().into_iter().chain([product]).collect();
-            (self.tmem_issue_barrier(block, barrier_slot)?, products)
+            // A cell pair published both products during allocation. Ordinary joint products initialize and publish
+            // the barrier when the second pack finishes.
+            !cells && !is_joint
+        };
+
+        let barrier = if initialize {
+            self.tmem_issue_barrier(block, barrier_slot)?
+        } else {
+            self.shared_pointer(block, barrier_slot)?
+        };
+
+        let product = (left_base, right_base, accumulate);
+        let products = if is_joint {
+            self.packed_product = Some(product);
+            Vec::new()
+        } else {
+            self.packed_product.take().into_iter().chain([product]).collect()
         };
 
         // A cluster with 64 rows per block computes all columns with one instruction, which gives a half to each warp
@@ -1337,15 +1399,17 @@ impl<'c, 't> Lowering<'c, 't> {
     /// Packs an invariant left-hand side window of 16-bit elements into `transport` and returns its descriptor.
     ///
     /// The computation threads write the packed matrix. A pipeline calls this function before it publishes its shared
-    /// stores and initializes its barriers, so this function emits no barrier of its own.
+    /// stores and initializes its barriers, so this function emits no barrier of its own. The window has one or more
+    /// complete rows of `columns` elements per physical row.
     pub(super) fn tmem_product_input(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         window: &Reference<'c, 't>,
         transport: KernelValue<'c, 't>,
+        columns: usize,
     ) -> Result<KernelValue<'c, 't>, Error> {
-        self.tmem_pack(block, window, transport, 0, 32, None)?;
-        self.mma_descriptor(block, transport, matrix_descriptor(window.shape[1] * 2, 32))
+        self.tmem_pack_matrix(block, window, transport, 0, 32, None, columns)?;
+        self.mma_descriptor(block, transport, matrix_descriptor(columns * 2, 32))
     }
 
     /// Describes a 128-row left-hand side input of 16-bit elements that is already packed with the 32-byte swizzle.
@@ -1417,19 +1481,19 @@ impl<'c, 't> Lowering<'c, 't> {
         // Order all writers of shared inputs and readers of recycled tensor memory columns with the issuer. Only this
         // block participates, even when another block in the cluster runs a different product.
         self.fence_async_shared(block)?;
-        self.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)?;
+        self.tmem_fence(block, Tcgen05FenceKind::Before)?;
         block.append_operation(gpu::barrier(None, self.location)?)?;
 
         self.with_participants(block, Participants::FirstThread, |lowering, body| {
-            lowering.tmem_fence(body, nvvm::Tcgen05FenceKind::After)?;
+            lowering.tmem_fence(body, Tcgen05FenceKind::After)?;
             lowering.tmem_product(body, left, right, destination, layout, columns, [data_type; 2], accumulate)?;
             lowering.commit_product(body, barrier)?;
             lowering.await_transfer(body, barrier, phase)?;
-            lowering.tmem_fence(body, nvvm::Tcgen05FenceKind::Before)
+            lowering.tmem_fence(body, Tcgen05FenceKind::Before)
         })?;
 
         block.append_operation(gpu::barrier(None, self.location)?)?;
-        self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)
+        self.tmem_fence(block, Tcgen05FenceKind::After)
     }
 
     /// Retires the completion barrier of [`Self::tmem_local_product`] after the final product, including after a loop
@@ -1512,7 +1576,8 @@ impl<'c, 't> Lowering<'c, 't> {
     /// [`Self::issue_split_product`], only the elected thread of the first block issues and commits the product.
     ///
     /// A projection reads 128 rows of `left` in shared memory per block and replaces `destination` in tensor memory.
-    /// An update reads those rows from 64 packed tensor memory columns instead and adds to the running sum. In both
+    /// An update reads those rows from 64 packed tensor memory columns instead. Its accumulation predicate controls
+    /// only the first contraction slice. A projection always replaces the previous result. In both
     /// cases the shared tile `right` supplies 64 output columns per block.
     pub(super) fn issue_wide_product(
         &self,
@@ -1520,13 +1585,13 @@ impl<'c, 't> Lowering<'c, 't> {
         left: KernelValue<'c, 't>,
         right: MatrixInput<KernelValue<'c, 't>>,
         destination: KernelValue<'c, 't>,
-        update: bool,
+        update: Option<Accumulate<'c, 't>>,
     ) -> Result<(), Error> {
         let layout = right.layout();
         debug_assert!(self.pair_rank.is_some() && layout.swizzled() && layout.contraction() == 128);
-        debug_assert_eq!(layout.contiguous_columns(), update);
+        debug_assert_eq!(layout.contiguous_columns(), update.is_some());
 
-        let left = if update {
+        let left = if update.is_some() {
             ProductInput::Tensor(self.tmem_address(block, left, 0)?)
         } else {
             // Both inputs use the same descriptor. Only the advance to the next group of 64 columns differs.
@@ -1534,7 +1599,16 @@ impl<'c, 't> Lowering<'c, 't> {
             self.tmem_swizzled_input(block, address, layout)?
         };
         let right = self.product_address(block, right.data())?;
-        self.tmem_product(block, left, right, destination, layout, 128, [DataType::BF16; 2], update)
+        self.tmem_product(
+            block,
+            left,
+            right,
+            destination,
+            layout,
+            128,
+            [DataType::BF16; 2],
+            update.unwrap_or(Accumulate::Constant(false)),
+        )
     }
 
     /// Adds the product of two tiles that TMA copies left in swizzled shared memory to `destination`.
@@ -1623,7 +1697,7 @@ impl<'c, 't> Lowering<'c, 't> {
         mask: u16,
     ) -> Result<(), Error> {
         debug_assert!(self.pair_rank.is_some());
-        let group = self.mlir_context.nvvm_cta_group_kind_attribute(nvvm::CtaGroupKind::Cta2)?;
+        let group = self.mlir_context.nvvm_cta_group_kind_attribute(CtaGroupKind::Cta2)?;
         let mask = self.pair_mask(block, mask)?;
 
         block.append_operation(nvvm::tcgen05_commit(
@@ -1652,7 +1726,7 @@ impl<'c, 't> Lowering<'c, 't> {
         layout: TileLayout,
         columns: usize,
         data_types: [DataType; 2],
-        accumulate: bool,
+        accumulate: impl Into<Accumulate<'c, 't>>,
     ) -> Result<(), Error> {
         let pointer = self.mlir_context.llvm_pointer_type(6)?;
         let destination = append(block, llvm::inttoptr(destination, pointer, self.location)?)?;
@@ -1717,6 +1791,40 @@ impl<'c, 't> Lowering<'c, 't> {
         accumulate: Accumulate<'c, 't>,
         scales: Option<ProductScales<'c, 't>>,
     ) -> Result<(), Error> {
+        self.tmem_issue_range(
+            block,
+            left,
+            right_base,
+            destination,
+            tile,
+            data_types,
+            accumulation_type,
+            contraction,
+            columns,
+            accumulate,
+            scales,
+            None,
+        )
+    }
+
+    /// Issues a disjoint part of the product. A range counts native contraction instructions. Only the instruction at
+    /// the true start of the contraction can replace the destination.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn tmem_issue_range(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        left: ProductInput<'c, 't>,
+        right_base: KernelValue<'c, 't>,
+        destination: KernelValue<'c, 't>,
+        tile: Option<TileLayout>,
+        data_types: [DataType; 2],
+        accumulation_type: DataType,
+        contraction: usize,
+        columns: usize,
+        accumulate: Accumulate<'c, 't>,
+        scales: Option<ProductScales<'c, 't>>,
+        issued: Option<Range<usize>>,
+    ) -> Result<(), Error> {
         debug_assert_eq!(data_types[0].bit_width(), data_types[1].bit_width());
         let packed = data_types[0] == DataType::U8;
         let element_bytes = data_types[0].bit_width() / 8;
@@ -1725,7 +1833,8 @@ impl<'c, 't> Lowering<'c, 't> {
         let (local_rows, transpose_left) = match left {
             ProductInput::Shared { rows, .. } => (rows, false),
             ProductInput::Swizzled { rows, transpose, .. } => (rows, transpose),
-            ProductInput::Tensor(_) | ProductInput::Sparse { .. } | ProductInput::Split { .. } => (128, false),
+            ProductInput::Split { rows, .. } => (rows, false),
+            ProductInput::Tensor(_) | ProductInput::Sparse { .. } => (128, false),
         };
         let rows = if split_products { local_rows * 2 } else { local_rows };
 
@@ -1775,7 +1884,11 @@ impl<'c, 't> Lowering<'c, 't> {
             | ProductInput::Tensor(_)
             | ProductInput::Split { .. } => 0,
         };
-        for group in 0..groups {
+        let issued = issued.unwrap_or(0..groups);
+        if issued.is_empty() || issued.end > groups {
+            return Err(Error::Invalid { message: "the matrix fragment exceeds the contraction".into() });
+        }
+        for group in issued {
             // Scales reside in groups of four per row. An `MXFP8` instruction consumes one of them, so four
             // instructions share a group. An instruction with packed inputs consumes a whole group or, with 32 elements
             // per scale, the first or second half of it.
@@ -1906,13 +2019,13 @@ impl<'c, 't> Lowering<'c, 't> {
         let metadata = data_type == DataType::U8 && destination.input_type.is_none();
         let (shape, tiles, stride, columns, fields) = if metadata {
             self.tmem_pack_metadata(block, source, transport)?;
-            (nvvm::Tcgen05CpShape::Shape128x128b, source.shape[1], 128, 4, SCALE_DESCRIPTOR)
+            (Tcgen05CpShape::Shape128x128b, source.shape[1], 128, 4, SCALE_DESCRIPTOR)
         } else {
             let bytes = source.shape[1] * (data_type.bit_width() / 8);
             let (shape, width) = if bytes.is_multiple_of(32) {
-                (nvvm::Tcgen05CpShape::Shape128x256b, 32)
+                (Tcgen05CpShape::Shape128x256b, 32)
             } else {
-                (nvvm::Tcgen05CpShape::Shape128x128b, 16)
+                (Tcgen05CpShape::Shape128x128b, 16)
             };
             self.tmem_pack(block, source, transport, 0, width, None)?;
 
@@ -1974,10 +2087,8 @@ impl<'c, 't> Lowering<'c, 't> {
             let mut ordered = |pair| {
                 let first = append(body, arith::andi(pair, mask, location)?)?;
                 let second = append(body, arith::shrui(pair, two, location)?)?;
-                let valid = append(
-                    body,
-                    arith::cmpi(first, second, arith::IntegerComparisonPredicate::UnsignedLessThan, location)?,
-                )?;
+                let valid =
+                    append(body, arith::cmpi(first, second, IntegerComparisonPredicate::UnsignedLessThan, location)?)?;
                 append(body, arith::select(valid, pair, four, location)?)
             };
             let low = ordered(low)?;
@@ -2098,22 +2209,12 @@ impl<'c, 't> Lowering<'c, 't> {
             let column_bound = lowering.index(body, blocks)?;
             let valid_row = append(
                 body,
-                arith::cmpi(
-                    position,
-                    row_bound,
-                    arith::IntegerComparisonPredicate::UnsignedLessThan,
-                    lowering.location,
-                )?,
+                arith::cmpi(position, row_bound, IntegerComparisonPredicate::UnsignedLessThan, lowering.location)?,
             )?;
 
             let valid_column = append(
                 body,
-                arith::cmpi(
-                    column,
-                    column_bound,
-                    arith::IntegerComparisonPredicate::UnsignedLessThan,
-                    lowering.location,
-                )?,
+                arith::cmpi(column, column_bound, IntegerComparisonPredicate::UnsignedLessThan, lowering.location)?,
             )?;
 
             let valid = append(body, arith::andi(valid_row, valid_column, lowering.location)?)?;
@@ -2125,7 +2226,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let store = |block: &mut DetachedBlock<'c, 't>, base, index, value| -> Result<(), Error> {
                 if wide {
                     block.append_operation(vector::store(
-                        vector::StoreArguments {
+                        StoreArguments {
                             value_to_store: value,
                             base,
                             indices: vec![index],
@@ -2155,7 +2256,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 append(
                     &mut present,
                     vector::load(
-                        vector::LoadArguments {
+                        LoadArguments {
                             base: source.buffer.memref(),
                             indices: vec![source_index],
                             result_type: vector.as_ref(),
@@ -2277,16 +2378,13 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         let block_tiles = if matches!(layout, ScaleCopy::RowLanes) { blocks / 16 } else { blocks.div_ceil(4) };
         let (local_row_tiles, bytes, shape, multicast) = match layout {
-            ScaleCopy::RowLanes => (1, 128, nvvm::Tcgen05CpShape::Shape128x128b, nvvm::Tcgen05CpMulticast::None),
+            ScaleCopy::RowLanes => (1, 128, Tcgen05CpShape::Shape128x128b, Tcgen05CpMulticast::None),
             ScaleCopy::ColumnHalves => {
-                (1, 2 * SCALE_TILE_BYTES, nvvm::Tcgen05CpShape::Shape64x128b, nvvm::Tcgen05CpMulticast::Warpx20123)
+                (1, 2 * SCALE_TILE_BYTES, Tcgen05CpShape::Shape64x128b, Tcgen05CpMulticast::Warpx20123)
             }
-            ScaleCopy::Replicated | ScaleCopy::Partitioned => (
-                layout.row_tiles(rows),
-                SCALE_TILE_BYTES,
-                nvvm::Tcgen05CpShape::Shape32x128b,
-                nvvm::Tcgen05CpMulticast::Warpx4,
-            ),
+            ScaleCopy::Replicated | ScaleCopy::Partitioned => {
+                (layout.row_tiles(rows), SCALE_TILE_BYTES, Tcgen05CpShape::Shape32x128b, Tcgen05CpMulticast::Warpx4)
+            }
         };
         let group = self.mlir_context.nvvm_cta_group_kind_attribute(self.tmem_group())?;
         let shape = self.mlir_context.nvvm_tcgen05_cp_shape_attribute(shape)?;
@@ -2406,11 +2504,11 @@ impl<'c, 't> Lowering<'c, 't> {
             // Only this thread waits on the local barrier. Retire it before publishing completion so the same block
             // barrier also orders reuse of the barrier storage.
             body.append_operation(nvvm::mbarrier_inval(&[token.barrier], &[], &[], false, lowering.location)?)?;
-            lowering.tmem_fence(body, nvvm::Tcgen05FenceKind::Before)
+            lowering.tmem_fence(body, Tcgen05FenceKind::Before)
         })?;
 
         self.block_barrier(block)?;
-        self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)
+        self.tmem_fence(block, Tcgen05FenceKind::After)
     }
 
     /// Waits for the committed operation in every thread, so that the load that follows needs no block barrier.
@@ -2434,7 +2532,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let phase = self.integer(block, 32, 0)?;
         self.await_transfer(block, token.barrier, phase)?;
 
-        self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)
+        self.tmem_fence(block, Tcgen05FenceKind::After)
     }
 
     /// Loads an accumulator or a left-hand side input into an array, one row per computation thread, or half of
@@ -2606,17 +2704,17 @@ impl<'c, 't> Lowering<'c, 't> {
                 let mut loads = Vec::with_capacity(halves.len());
                 for &half in halves {
                     let address = ((16 * half) << 16) + group.start;
-                    let shape = nvvm::Tcgen05LdStShape::Shape16x256b;
+                    let shape = Tcgen05LdStShape::Shape16x256b;
                     loads.push((16 * half, self.tmem_issue_load(block, base, address, words, shape)?));
                 }
 
-                self.tmem_complete(block, nvvm::Tcgen05WaitKind::Load)?;
+                self.tmem_complete(block, Tcgen05WaitKind::Load)?;
 
                 for (half_row, loaded) in loads {
                     let elements = self.tmem_elements(block, loaded, words, DataType::F32)?;
                     for pair in 0..words / 2 {
                         let mask = [2 * pair, 2 * pair + 1].map(|word| word as i64);
-                        let arguments = vector::ShuffleArguments {
+                        let arguments = ShuffleArguments {
                             first: elements,
                             second: elements,
                             result_type: vector.as_ref(),
@@ -2634,7 +2732,7 @@ impl<'c, 't> Lowering<'c, 't> {
                             let offset = self.index(block, offset)?;
                             let index = append(block, arith::addi(start, offset, self.location)?)?;
                             block.append_operation(vector::store(
-                                vector::StoreArguments {
+                                StoreArguments {
                                     value_to_store: values,
                                     base,
                                     indices: vec![index],
@@ -2660,7 +2758,7 @@ impl<'c, 't> Lowering<'c, 't> {
             }
         }
 
-        self.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)
+        self.tmem_fence(block, Tcgen05FenceKind::Before)
     }
 
     /// Emits the body of [`Self::tmem_load`] for one computation thread, which transfers all of its columns in groups
@@ -2719,20 +2817,14 @@ impl<'c, 't> Lowering<'c, 't> {
                 let element = element_type(self.mlir_context, data_type)?;
                 let dimensions = [VectorTypeDimension::Fixed(width * elements_per_column)];
                 let elements = self.mlir_context.vector_type(element, &dimensions, self.location)?;
-                let arguments = vector::BitCastArguments { source: words, result_type: elements.as_ref() };
+                let arguments = BitCastArguments { source: words, result_type: elements.as_ref() };
                 append(block, vector::bit_cast(arguments, self.location)?)?
             } else if let Some(words) = next.take() {
                 self.tmem_elements(block, words, width, DataType::F32)?
             } else if pair && source.columns - column >= 2 * LOAD_WIDTH {
-                let words = self.tmem_issue_load(block, base, column, width, nvvm::Tcgen05LdStShape::Shape32x32b)?;
-                next = Some(self.tmem_issue_load(
-                    block,
-                    base,
-                    column + width,
-                    width,
-                    nvvm::Tcgen05LdStShape::Shape32x32b,
-                )?);
-                self.tmem_complete(block, nvvm::Tcgen05WaitKind::Load)?;
+                let words = self.tmem_issue_load(block, base, column, width, Tcgen05LdStShape::Shape32x32b)?;
+                next = Some(self.tmem_issue_load(block, base, column + width, width, Tcgen05LdStShape::Shape32x32b)?);
+                self.tmem_complete(block, Tcgen05WaitKind::Load)?;
                 self.tmem_elements(block, words, width, DataType::F32)?
             } else {
                 self.tmem_load_elements(block, base, column, width, source.accumulation_type)?
@@ -2768,7 +2860,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
             self.record_access(&output.buffer, ReferenceAccessMode::Write);
             block.append_operation(vector::store(
-                vector::StoreArguments {
+                StoreArguments {
                     value_to_store: values,
                     base: output.buffer.memref(),
                     indices: vec![index],
@@ -2785,7 +2877,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         // Each `wait::ld` completes only the issuing thread's loads. Order all four warps' reads before the first
         // rendezvous so a later issue or collective release cannot reuse columns while another warp is reading.
-        self.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)
+        self.tmem_fence(block, Tcgen05FenceKind::Before)
     }
 
     /// Reads the value of each column once for the given row and broadcasts it over the first group of elements.
@@ -2851,15 +2943,15 @@ impl<'c, 't> Lowering<'c, 't> {
             let values = self.tmem_load_elements(block, base, columns.start, columns.len(), data_type)?;
             let vector = if absolute { append(block, math::absf(values, self.location)?)? } else { values };
             let kind = match (data_type, kind) {
-                (DataType::I32, ReductionKind::Min) => vector::CombiningKind::MinimumSignedInteger,
-                (DataType::I32, ReductionKind::Max) => vector::CombiningKind::MaximumSignedInteger,
-                (DataType::U32, ReductionKind::Min) => vector::CombiningKind::MinimumUnsignedInteger,
-                (DataType::U32, ReductionKind::Max) => vector::CombiningKind::MaximumUnsignedInteger,
-                (_, ReductionKind::Min) => vector::CombiningKind::MinimumFloat,
-                (_, ReductionKind::Max) => vector::CombiningKind::MaximumFloat,
+                (DataType::I32, ReductionKind::Min) => CombiningKind::MinimumSignedInteger,
+                (DataType::I32, ReductionKind::Max) => CombiningKind::MaximumSignedInteger,
+                (DataType::U32, ReductionKind::Min) => CombiningKind::MinimumUnsignedInteger,
+                (DataType::U32, ReductionKind::Max) => CombiningKind::MaximumUnsignedInteger,
+                (_, ReductionKind::Min) => CombiningKind::MinimumFloat,
+                (_, ReductionKind::Max) => CombiningKind::MaximumFloat,
                 _ => unreachable!(),
             };
-            let arguments = vector::ReductionArguments {
+            let arguments = ReductionArguments {
                 vector,
                 accumulator: None,
                 result_type: scalar.as_ref(),
@@ -2902,7 +2994,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let values = extract(block, 0, vector.as_ref())?;
         let extremum = extract(block, 1, scalar.as_ref())?;
 
-        self.tmem_complete(block, nvvm::Tcgen05WaitKind::Load)?;
+        self.tmem_complete(block, Tcgen05WaitKind::Load)?;
 
         Ok((values, extremum))
     }
@@ -2998,7 +3090,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 // All threads of a warp must take part in each native load, so the bound only guards the stores.
                 let first_row = lowering.index(body, first_row)?;
                 let row = append(body, arith::addi(position, first_row, location)?)?;
-                let less = arith::IntegerComparisonPredicate::UnsignedLessThan;
+                let less = IntegerComparisonPredicate::UnsignedLessThan;
                 let present = append(body, arith::cmpi(row, bound, less, location)?)?;
                 lowering.when(body, present, |body| {
                     let row = match part {
@@ -3025,7 +3117,7 @@ impl<'c, 't> Lowering<'c, 't> {
             }
 
             // Order the reads of all warps before a later copy or release can reuse the columns.
-            lowering.tmem_fence(body, nvvm::Tcgen05FenceKind::Before)
+            lowering.tmem_fence(body, Tcgen05FenceKind::Before)
         })?;
 
         if layout.partitions_rows() && self.gathers_rows(output) {
@@ -3066,8 +3158,8 @@ impl<'c, 't> Lowering<'c, 't> {
         columns: usize,
         data_type: DataType,
     ) -> Result<KernelValue<'c, 't>, Error> {
-        let words = self.tmem_issue_load(block, base, start, columns, nvvm::Tcgen05LdStShape::Shape32x32b)?;
-        self.tmem_complete(block, nvvm::Tcgen05WaitKind::Load)?;
+        let words = self.tmem_issue_load(block, base, start, columns, Tcgen05LdStShape::Shape32x32b)?;
+        self.tmem_complete(block, Tcgen05WaitKind::Load)?;
         self.tmem_elements(block, words, columns, data_type)
     }
 
@@ -3075,13 +3167,13 @@ impl<'c, 't> Lowering<'c, 't> {
     /// determines the rows and columns of these words, which are consecutive columns of one row for `32x32b`.
     /// The calling warp must complete all of its loads with [`Self::tmem_complete`] before using any of the returned
     /// registers.
-    fn tmem_issue_load(
+    pub(super) fn tmem_issue_load(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         base: KernelValue<'c, 't>,
         start: usize,
         words: usize,
-        shape: nvvm::Tcgen05LdStShape,
+        shape: Tcgen05LdStShape,
     ) -> Result<KernelValue<'c, 't>, Error> {
         let address = self.tmem_address(block, base, start)?;
         let words = self.tmem_words(words)?;
@@ -3090,7 +3182,7 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Interprets the registers of a completed load as one element per column.
-    fn tmem_elements(
+    pub(super) fn tmem_elements(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         mut values: KernelValue<'c, 't>,
@@ -3196,10 +3288,10 @@ impl<'c, 't> Lowering<'c, 't> {
             let (_, row, base) = lowering.tmem_row(body, source, destination)?;
 
             // Order the overwrite after earlier readers. The wait covers every store issued by this thread.
-            lowering.tmem_fence(body, nvvm::Tcgen05FenceKind::After)?;
+            lowering.tmem_fence(body, Tcgen05FenceKind::After)?;
             lowering.tmem_store_rows(body, source, destination, row, base)?;
-            lowering.tmem_complete(body, nvvm::Tcgen05WaitKind::Store)?;
-            lowering.tmem_fence(body, nvvm::Tcgen05FenceKind::Before)
+            lowering.tmem_complete(body, Tcgen05WaitKind::Store)?;
+            lowering.tmem_fence(body, Tcgen05FenceKind::Before)
         })
     }
 
@@ -3253,7 +3345,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
 
                 let source = lowering.register_vector(body, &elements, data_type)?;
-                let arguments = vector::BitCastArguments { source, result_type: lowering.tmem_words(STORE_WIDTH)? };
+                let arguments = BitCastArguments { source, result_type: lowering.tmem_words(STORE_WIDTH)? };
                 let words = append(body, vector::bit_cast(arguments, lowering.location)?)?;
                 let integer = lowering.mlir_context.signless_integer_type(32);
                 let offset = append(body, arith::index_castui(column, integer, lowering.location)?)?;
@@ -3286,7 +3378,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let source = append(
                 block,
                 vector::load(
-                    vector::LoadArguments {
+                    LoadArguments {
                         base: source.buffer.memref(),
                         indices: vec![index],
                         result_type: values.as_ref(),
@@ -3302,7 +3394,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 let halves = append(block, arith::bitcast(source, halves, self.location)?)?;
                 append(block, arith::extui(halves, words, self.location)?)?
             } else {
-                let arguments = vector::BitCastArguments { source, result_type: words };
+                let arguments = BitCastArguments { source, result_type: words };
                 append(block, vector::bit_cast(arguments, self.location)?)?
             };
             pending.push_back((group.start, bits));
@@ -3333,7 +3425,7 @@ impl<'c, 't> Lowering<'c, 't> {
         values: KernelValue<'c, 't>,
     ) -> Result<(), Error> {
         let address = self.tmem_address(block, base, start)?;
-        let shape = self.mlir_context.nvvm_tcgen05_ld_st_shape_attribute(nvvm::Tcgen05LdStShape::Shape32x32b)?;
+        let shape = self.mlir_context.nvvm_tcgen05_ld_st_shape_attribute(Tcgen05LdStShape::Shape32x32b)?;
         block.append_operation(nvvm::tcgen05_st(
             &[address, values],
             &[],
@@ -3397,7 +3489,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 let factors = append(
                     body,
                     vector::load(
-                        vector::LoadArguments {
+                        LoadArguments {
                             base: column.memref(),
                             indices: vec![index],
                             result_type: row.r#type()?,
@@ -3436,9 +3528,9 @@ impl<'c, 't> Lowering<'c, 't> {
         self.record_tmem_load(sum)?;
         self.with_participants(block, Participants::Compute, |lowering, body| {
             let lane = lowering.tmem_row_base(body, sum)?;
-            lowering.tmem_fence(body, nvvm::Tcgen05FenceKind::After)?;
+            lowering.tmem_fence(body, Tcgen05FenceKind::After)?;
             lowering.store_outputs(body, lane, None, outputs, &[], values)?;
-            lowering.tmem_fence(body, nvvm::Tcgen05FenceKind::Before)
+            lowering.tmem_fence(body, Tcgen05FenceKind::Before)
         })?;
         self.barrier(block)
     }
@@ -3458,21 +3550,17 @@ impl<'c, 't> Lowering<'c, 't> {
         self.record_uniform_synchronization(SynchronizationEvent::StoreTensorMemory { value: sum.owner })?;
         self.with_participants(block, Participants::Compute, |lowering, body| {
             let lane = lowering.tmem_row_base(body, sum)?;
-            lowering.tmem_fence(body, nvvm::Tcgen05FenceKind::After)?;
+            lowering.tmem_fence(body, Tcgen05FenceKind::After)?;
             write(lowering, body, lane)?;
-            lowering.tmem_complete(body, nvvm::Tcgen05WaitKind::Store)?;
-            lowering.tmem_fence(body, nvvm::Tcgen05FenceKind::Before)
+            lowering.tmem_complete(body, Tcgen05WaitKind::Store)?;
+            lowering.tmem_fence(body, Tcgen05FenceKind::Before)
         })?;
         self.barrier(block)
     }
 
     /// Emits `tcgen05.wait`, which completes the outstanding tensor memory loads or stores of the calling thread. Other
     /// threads still need a tensor memory fence and a barrier before they can rely on the result.
-    pub(super) fn tmem_complete(
-        &self,
-        block: &mut DetachedBlock<'c, 't>,
-        kind: nvvm::Tcgen05WaitKind,
-    ) -> Result<(), Error> {
+    pub(super) fn tmem_complete(&self, block: &mut DetachedBlock<'c, 't>, kind: Tcgen05WaitKind) -> Result<(), Error> {
         let wait = self.mlir_context.nvvm_tcgen05_wait_kind_attribute(kind)?;
         block.append_operation(nvvm::tcgen05_wait(&[], &[], &[("kind", wait.as_ref())], false, self.location)?)?;
         Ok(())
@@ -3511,7 +3599,7 @@ impl<'c, 't> Lowering<'c, 't> {
             append(block, arith::truncf(floats, packed, self.location)?)?
         };
         let result_type = self.tmem_words(columns)?;
-        let words = append(block, vector::bit_cast(vector::BitCastArguments { source, result_type }, self.location)?)?;
+        let words = append(block, vector::bit_cast(BitCastArguments { source, result_type }, self.location)?)?;
         Ok((source, words))
     }
 
@@ -3601,7 +3689,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.tmem_deallocate(block, address, columns)
     }
 
-    /// Emits `tcgen05.dealloc` in warp zero of each block.
+    /// Emits `tcgen05.dealloc` in the allocating warp of each block.
     fn tmem_deallocate(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -3609,7 +3697,7 @@ impl<'c, 't> Lowering<'c, 't> {
         columns: usize,
     ) -> Result<(), Error> {
         self.record_pair_event(SynchronizationEvent::DeallocateTensorColumns)?;
-        self.with_participants(block, Participants::FirstWarp, |lowering, body| {
+        self.with_participants(block, self.allocation_participants(), |lowering, body| {
             let group = lowering.mlir_context.nvvm_cta_group_kind_attribute(lowering.tmem_group())?;
             let exclusive = lowering.mlir_context.boolean_attribute(columns > 512);
             let columns = lowering.integer(body, 32, columns as u64)?;
@@ -3630,8 +3718,8 @@ impl<'c, 't> Lowering<'c, 't> {
     /// so the others wait until it gives up the permit with `tcgen05.relinquish_alloc_permit`. It cannot allocate
     /// afterward, no matter which of its threads would do so, but its columns stay valid ([PTX ISA 9.5] §9.7.18.7.1).
     ///
-    /// Warp zero therefore executes the instruction right after its last allocation. If that is in a loop or a branch,
-    /// the block could allocate again or not at all, and warp zero executes the instruction at the end. No barrier
+    /// The allocating warp executes the instruction right after its last allocation. If that is in a loop or branch,
+    /// the block could allocate again or not at all, and that warp executes the instruction at the end. No barrier
     /// follows in either case because the instruction is synchronous (§9.7.18.6.1).
     ///
     /// [PTX ISA 9.5]: https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-alloc-dealloc-relinquish-alloc-permit-instructions
@@ -3651,7 +3739,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         let group = self.mlir_context.nvvm_cta_group_kind_attribute(self.tmem_group())?;
         let relinquish = relinquish(group.as_ref())?;
-        self.with_participants(block, Participants::FirstWarp, |_, body| {
+        self.with_participants(block, self.allocation_participants(), |_, body| {
             body.append_operation(relinquish)?;
             Ok(())
         })
@@ -3699,6 +3787,22 @@ impl<'c, 't> Lowering<'c, 't> {
         swizzle: usize,
         signs: Option<&ScaleSigns<'c, 't>>,
     ) -> Result<(), Error> {
+        self.tmem_pack_matrix(block, window, transport, major_axis, swizzle, signs, window.shape[1 - major_axis])
+    }
+
+    /// Packs a matrix with the given logical contraction. Only a complete, row-major left input can hold several
+    /// logical rows in a physical row. Each vector stays in one logical row because its width divides the contraction.
+    #[allow(clippy::too_many_arguments)]
+    fn tmem_pack_matrix(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        window: &Reference<'c, 't>,
+        transport: KernelValue<'c, 't>,
+        major_axis: usize,
+        swizzle: usize,
+        signs: Option<&ScaleSigns<'c, 't>>,
+        contraction: usize,
+    ) -> Result<(), Error> {
         let element_bytes = window.buffer.r#type.data_type().bit_width() / 8;
         let source = &window.buffer;
         let deferred = matches!(source.storage, Storage::View(_));
@@ -3711,8 +3815,9 @@ impl<'c, 't> Lowering<'c, 't> {
         // Either input can be a transposed view. Load along its contiguous axis and scatter the vector into
         // separate packed rows when its elements belong to different output rows or columns.
         let contraction_minor = window.strides[1 - major_axis] == 1;
-        let contraction = window.shape[1 - major_axis];
-        let local_major = window.shape[major_axis] / if self.pair_rank.is_some() { 2 } else { 1 };
+        let rows_per_major = window.shape[1 - major_axis] / contraction;
+        debug_assert!(rows_per_major == 1 || (major_axis == 0 && contraction_minor && signs.is_none()));
+        let local_major = window.shape[major_axis] * rows_per_major / if self.pair_rank.is_some() { 2 } else { 1 };
         let local_columns = if contraction_minor { contraction } else { local_major };
 
         // The swizzle preserves each 16-byte sector. Contiguous `MXFP8` rows can move a whole sector at a time. An
@@ -3777,7 +3882,12 @@ impl<'c, 't> Lowering<'c, 't> {
 
                     let (source_row, source_column) =
                         if major_axis == 0 { (source_major, reduction) } else { (reduction, source_major) };
-                    let source_index = lowering.tmem_source_index(body, window, source_row, source_column)?;
+                    let source_index = if rows_per_major == 1 {
+                        lowering.tmem_source_index(body, window, source_row, source_column)?
+                    } else {
+                        let start = lowering.reshaped_row(body, window, source_row, contraction)?;
+                        append(body, arith::addi(start, source_column, lowering.location)?)?
+                    };
                     lowering.record_access(source, ReferenceAccessMode::Read);
 
                     let mut value = if vector_width == 1 {
@@ -3788,7 +3898,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         append(
                             body,
                             vector::load(
-                                vector::LoadArguments {
+                                LoadArguments {
                                     base: source.memref(),
                                     indices: vec![source_index],
                                     result_type: vector.as_ref(),
@@ -3829,7 +3939,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         )?)?;
                     } else if contraction_minor {
                         body.append_operation(vector::store(
-                            vector::StoreArguments {
+                            StoreArguments {
                                 value_to_store: value,
                                 base: transport,
                                 indices: vec![swizzled],
@@ -3912,7 +4022,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let span = rows_per_cta * columns * bytes;
         let received = self.row_barrier(block)?.filter(|_| span != 0 && span < 1 << 20 && span.is_multiple_of(16));
         if let Some(barrier) = received {
-            self.fence_async_shared_space(block, nvvm::SharedSpace::Cluster)?;
+            self.fence_async_shared_space(block, SharedSpace::Cluster)?;
             self.initialize_barrier(block, barrier)?;
         } else {
             self.barrier(block)?;
@@ -4065,7 +4175,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let barrier = self.shared_pointer(block, slot)?;
         self.record_first_thread(SynchronizationEvent::ResetCompletionBarrier)?;
         self.initialize_barrier(block, barrier)?;
-        self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
+        self.tmem_fence(block, Tcgen05FenceKind::After)?;
         Ok(barrier)
     }
 
@@ -4074,11 +4184,7 @@ impl<'c, 't> Lowering<'c, 't> {
     /// [`nvvm::Tcgen05FenceKind::Before`] goes between earlier tensor memory operations and the barrier that publishes
     /// them. [`nvvm::Tcgen05FenceKind::After`] goes between a barrier and the tensor memory operations that depend on
     /// it. The fence does not wait for completion and does not cover ordinary shared memory accesses.
-    pub(super) fn tmem_fence(
-        &self,
-        block: &mut DetachedBlock<'c, 't>,
-        kind: nvvm::Tcgen05FenceKind,
-    ) -> Result<(), Error> {
+    pub(super) fn tmem_fence(&self, block: &mut DetachedBlock<'c, 't>, kind: Tcgen05FenceKind) -> Result<(), Error> {
         block.append_operation(nvvm::tcgen05_fence(
             &[],
             &[],
@@ -4091,8 +4197,8 @@ impl<'c, 't> Lowering<'c, 't> {
 
     /// Returns the native block group of the tensor memory instructions. The group is `cta_group::2` while the lowering
     /// cooperates with a peer block and `cta_group::1` otherwise.
-    pub(super) fn tmem_group(&self) -> nvvm::CtaGroupKind {
-        if self.pair_rank.is_some() { nvvm::CtaGroupKind::Cta2 } else { nvvm::CtaGroupKind::Cta1 }
+    pub(super) fn tmem_group(&self) -> CtaGroupKind {
+        if self.pair_rank.is_some() { CtaGroupKind::Cta2 } else { CtaGroupKind::Cta1 }
     }
 
     /// Records an operation of the tensor issuer in each participating block. The first thread represents
@@ -4473,6 +4579,11 @@ mod tests {
         KernelSchedule, KernelSetting, MappingExpression, ParameterWindow,
     };
     use ryft_macros::kernel;
+    use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
+    use ryft_mlir::dialects::nvvm::{
+        CtaGroupKind, Tcgen05CpMulticast, Tcgen05CpMulticastAttributeRef, Tcgen05CpShape, Tcgen05CpShapeAttributeRef,
+        Tcgen05FenceKindAttributeRef, Tcgen05LdStShape, Tcgen05WaitKind, Tcgen05WaitKindAttributeRef,
+    };
     use ryft_mlir::dialects::vector::CombiningKind;
     use ryft_mlir::{BlockArgumentRef, Context, Operation, OperationRef, Region};
 
@@ -4482,11 +4593,12 @@ mod tests {
     use crate::kernels::gpu::authoring::{tmem_matmul, tmem_matmul_sum, tmem_scaled_matmul, with_tmem_accumulator};
     use crate::kernels::gpu::interpretation::tests::packed_sparse_slice;
     use crate::kernels::gpu::lowering::memory::CopyRole;
+    use crate::kernels::gpu::lowering::module::build;
     use crate::kernels::gpu::lowering::tests::{
         assert_serializes, completion_wait, constant_offset, deserialize, evaluate, integer_constant, is_shared,
         lowering, producer,
     };
-    use crate::kernels::gpu::lowering::{Plan, SharedMemory, module, serialize};
+    use crate::kernels::gpu::lowering::{Plan, SharedMemory, serialize};
     use crate::kernels::gpu::operations::GpuOperation;
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
     use crate::kernels::gpu::scheduling::{LoopSchedule, LoopWork, Schedule};
@@ -5497,11 +5609,11 @@ mod tests {
                             .attribute("kind")
                             .unwrap()
                             .unwrap()
-                            .cast::<nvvm::Tcgen05WaitKindAttributeRef>()
+                            .cast::<Tcgen05WaitKindAttributeRef>()
                             .unwrap();
                         sequence.push(match kind.value().unwrap() {
-                            nvvm::Tcgen05WaitKind::Load => "wait::ld",
-                            nvvm::Tcgen05WaitKind::Store => "wait::st",
+                            Tcgen05WaitKind::Load => "wait::ld",
+                            Tcgen05WaitKind::Store => "wait::st",
                         });
                     }
                     "scf.for"
@@ -5771,12 +5883,12 @@ mod tests {
                 .filter(|operation| operation.name().as_str() == Ok("nvvm.tcgen05.cp"))
                 .map(|copy| {
                     let shape = copy.attribute("shape").unwrap().unwrap();
-                    shape.cast::<nvvm::Tcgen05CpShapeAttributeRef>().unwrap().value().unwrap()
+                    shape.cast::<Tcgen05CpShapeAttributeRef>().unwrap().value().unwrap()
                 })
                 .collect::<Vec<_>>();
             let count = |shape| copies.iter().filter(|&&copy| copy == shape).count();
-            assert_eq!(count(nvvm::Tcgen05CpShape::Shape128x256b), if product.left_in_tmem() { 2 } else { 0 });
-            assert_eq!(count(nvvm::Tcgen05CpShape::Shape128x128b), positions / 128);
+            assert_eq!(count(Tcgen05CpShape::Shape128x256b), if product.left_in_tmem() { 2 } else { 0 });
+            assert_eq!(count(Tcgen05CpShape::Shape128x128b), positions / 128);
             assert_serializes(&module);
         }
 
@@ -5808,10 +5920,10 @@ mod tests {
             // A single copy fills 128 lanes with 16 scales each. Only the right scales use warp multicast.
             let [left, right @ ..] = named_operations::<5>(&module, "nvvm.tcgen05.cp");
             let shape = left.attribute("shape").unwrap().unwrap();
-            let shape = shape.cast::<nvvm::Tcgen05CpShapeAttributeRef>().unwrap().value().unwrap();
-            assert_eq!(shape, nvvm::Tcgen05CpShape::Shape128x128b);
-            let none = context.nvvm_tcgen05_cp_multicast_attribute(nvvm::Tcgen05CpMulticast::None).unwrap();
-            let four = context.nvvm_tcgen05_cp_multicast_attribute(nvvm::Tcgen05CpMulticast::Warpx4).unwrap();
+            let shape = shape.cast::<Tcgen05CpShapeAttributeRef>().unwrap().value().unwrap();
+            assert_eq!(shape, Tcgen05CpShape::Shape128x128b);
+            let none = context.nvvm_tcgen05_cp_multicast_attribute(Tcgen05CpMulticast::None).unwrap();
+            let four = context.nvvm_tcgen05_cp_multicast_attribute(Tcgen05CpMulticast::Warpx4).unwrap();
             assert_eq!(left.attribute("multicast").unwrap(), Some(none.as_ref()));
             assert!(right.iter().all(|copy| copy.attribute("multicast").unwrap() == Some(four.as_ref())));
 
@@ -6274,7 +6386,8 @@ mod tests {
             lowering.pair_rank = Some(thread);
             let base = lowering.integer(&mut block, 32, 0).unwrap();
             let layout = TileLayout::swizzled_matrix(source, rows, columns, update, BF16);
-            lowering.issue_wide_product(&mut block, base, MatrixInput::new(layout, base), base, update).unwrap();
+            let first = update.then_some(Accumulate::Constant(true));
+            lowering.issue_wide_product(&mut block, base, MatrixInput::new(layout, base), base, first).unwrap();
 
             let issues = block
                 .operations()
@@ -6376,20 +6489,20 @@ mod tests {
             // An unswizzled eight-row atom spans eight descriptor units and fills four columns. A swizzled atom
             // doubles both counts. The selectors of 256 contraction positions form two separate tiles of 2 KiB.
             let (shape, fields, expected) = match row_bytes {
-                Some(16) => (nvvm::Tcgen05CpShape::Shape128x128b, (1u64 << 46) | (8 << 32) | (1 << 16), vec![(0, 0)]),
+                Some(16) => (Tcgen05CpShape::Shape128x128b, (1u64 << 46) | (8 << 32) | (1 << 16), vec![(0, 0)]),
                 Some(48) => {
                     let fields = (1u64 << 46) | (24 << 32) | (1 << 16);
-                    (nvvm::Tcgen05CpShape::Shape128x128b, fields, vec![(0, 0), (8, 4), (16, 8)])
+                    (Tcgen05CpShape::Shape128x128b, fields, vec![(0, 0), (8, 4), (16, 8)])
                 }
                 Some(128) => {
                     let fields = (6u64 << 61) | (1 << 46) | (64 << 32) | (1 << 16);
-                    (nvvm::Tcgen05CpShape::Shape128x256b, fields, vec![(0, 0), (16, 8), (32, 16), (48, 24)])
+                    (Tcgen05CpShape::Shape128x256b, fields, vec![(0, 0), (16, 8), (32, 16), (48, 24)])
                 }
                 Some(_) => unreachable!(),
-                None => (nvvm::Tcgen05CpShape::Shape128x128b, (1u64 << 46) | (8 << 32), vec![(0, 0), (128, 4)]),
+                None => (Tcgen05CpShape::Shape128x128b, (1u64 << 46) | (8 << 32), vec![(0, 0), (128, 4)]),
             };
             let shape = mlir_context.nvvm_tcgen05_cp_shape_attribute(shape).unwrap();
-            let group = if blocks == 2 { nvvm::CtaGroupKind::Cta2 } else { nvvm::CtaGroupKind::Cta1 };
+            let group = if blocks == 2 { CtaGroupKind::Cta2 } else { CtaGroupKind::Cta1 };
             let group = mlir_context.nvvm_cta_group_kind_attribute(group).unwrap();
             let mut copies = Vec::new();
             for operation in operations(&module) {
@@ -6416,7 +6529,7 @@ mod tests {
                     let order = producer(pair.operand_value(0).unwrap());
                     assert_eq!(
                         order.integer_attribute("predicate").unwrap().signless_value(),
-                        arith::IntegerComparisonPredicate::UnsignedLessThan as i64,
+                        IntegerComparisonPredicate::UnsignedLessThan as i64,
                     );
                     assert_eq!(integer_constant(pair.operand_value(2).unwrap()), 0b01_00);
                 }
@@ -6604,15 +6717,15 @@ mod tests {
                 .filter(|operation| operation.name().as_str() == Ok("nvvm.tcgen05.cp"))
                 .map(|copy| {
                     let shape = copy.attribute("shape").unwrap().unwrap();
-                    let shape = shape.cast::<nvvm::Tcgen05CpShapeAttributeRef>().unwrap().value().unwrap();
+                    let shape = shape.cast::<Tcgen05CpShapeAttributeRef>().unwrap().value().unwrap();
                     let multicast = copy.attribute("multicast").unwrap().unwrap();
-                    let multicast = multicast.cast::<nvvm::Tcgen05CpMulticastAttributeRef>().unwrap().value().unwrap();
+                    let multicast = multicast.cast::<Tcgen05CpMulticastAttributeRef>().unwrap().value().unwrap();
                     (shape, multicast)
                 })
                 .collect::<Vec<_>>();
             let groups = scales.1.div_ceil(4);
-            let left = vec![(nvvm::Tcgen05CpShape::Shape32x128b, nvvm::Tcgen05CpMulticast::Warpx4); groups];
-            let right = vec![(nvvm::Tcgen05CpShape::Shape64x128b, nvvm::Tcgen05CpMulticast::Warpx20123); groups];
+            let left = vec![(Tcgen05CpShape::Shape32x128b, Tcgen05CpMulticast::Warpx4); groups];
+            let right = vec![(Tcgen05CpShape::Shape64x128b, Tcgen05CpMulticast::Warpx20123); groups];
             assert_eq!(copies, [left, right].concat());
 
             // Both blocks together contribute 128 rows, and every group of four scales takes four columns.
@@ -6785,11 +6898,11 @@ mod tests {
 
         let restored_context = Context::new();
         let restored = deserialize(&restored_context, &serialize(&module).unwrap());
-        let group = restored_context.nvvm_cta_group_kind_attribute(nvvm::CtaGroupKind::Cta2).unwrap();
-        let shape = restored_context.nvvm_tcgen05_cp_shape_attribute(nvvm::Tcgen05CpShape::Shape32x128b).unwrap();
-        let multicast = restored_context.nvvm_tcgen05_cp_multicast_attribute(nvvm::Tcgen05CpMulticast::Warpx4).unwrap();
-        let load = restored_context.nvvm_tcgen05_ld_st_shape_attribute(nvvm::Tcgen05LdStShape::Shape16x256b).unwrap();
-        let wait = restored_context.nvvm_tcgen05_wait_kind_attribute(nvvm::Tcgen05WaitKind::Load).unwrap();
+        let group = restored_context.nvvm_cta_group_kind_attribute(CtaGroupKind::Cta2).unwrap();
+        let shape = restored_context.nvvm_tcgen05_cp_shape_attribute(Tcgen05CpShape::Shape32x128b).unwrap();
+        let multicast = restored_context.nvvm_tcgen05_cp_multicast_attribute(Tcgen05CpMulticast::Warpx4).unwrap();
+        let load = restored_context.nvvm_tcgen05_ld_st_shape_attribute(Tcgen05LdStShape::Shape16x256b).unwrap();
+        let wait = restored_context.nvvm_tcgen05_wait_kind_attribute(Tcgen05WaitKind::Load).unwrap();
 
         let mut sequence = Vec::new();
         for operation in operations(&restored) {
@@ -6808,12 +6921,8 @@ mod tests {
                 "nvvm.tcgen05.alloc" => sequence.push("allocate"),
                 "nvvm.fence.proxy" => sequence.push("proxy"),
                 "nvvm.tcgen05.fence" => {
-                    let kind = operation
-                        .attribute("kind")
-                        .unwrap()
-                        .unwrap()
-                        .cast::<nvvm::Tcgen05FenceKindAttributeRef>()
-                        .unwrap();
+                    let kind =
+                        operation.attribute("kind").unwrap().unwrap().cast::<Tcgen05FenceKindAttributeRef>().unwrap();
                     sequence.push(kind.value().unwrap().as_str());
                 }
                 "nvvm.tcgen05.cp" => {
@@ -7051,16 +7160,8 @@ mod tests {
         let shared = [(ArrayType::new_static(DataType::I64, [1]), 16)];
         let shared = SharedMemory::new(shared.into(), target.maximum_shared_memory_bytes()).unwrap();
         let launch = Launch::new(128).unwrap();
-        let module = module::build(
-            &mlir_context,
-            &target,
-            launch,
-            "reset",
-            &[],
-            &shared,
-            &[],
-            [1, 1, 1],
-            |block, _, shared, _| {
+        let module =
+            build(&mlir_context, &target, launch, "reset", &[], &shared, &[], [1, 1, 1], |block, _, shared, _| {
                 let mut lowering = lowering(&mlir_context, block.argument(3)?.as_ref(), block.argument(9)?.as_ref());
                 lowering.synchronization =
                     vec![CtaSynchronization::new(NonZeroU32::new(128).unwrap(), HashMap::new())?];
@@ -7083,9 +7184,8 @@ mod tests {
 
                 assert_eq!(resets, [1, 2, 4, 5]);
                 Ok(())
-            },
-        )
-        .unwrap();
+            })
+            .unwrap();
 
         let changes = operations(&module)
             .iter()
@@ -8329,7 +8429,7 @@ mod tests {
                             .attribute("kind")
                             .unwrap()
                             .unwrap()
-                            .cast::<nvvm::Tcgen05FenceKindAttributeRef>()
+                            .cast::<Tcgen05FenceKindAttributeRef>()
                             .unwrap();
                         sequence.push(kind.value().unwrap().as_str());
                     }
@@ -8760,7 +8860,7 @@ mod tests {
         let mlir_context = Context::new();
         let input = ArrayType::new_static(DataType::BF16, [128, 16]);
         let target = Target::new(10, 0).unwrap();
-        module::build(
+        build(
             &mlir_context,
             &target,
             Launch::new(128).unwrap(),
@@ -8819,7 +8919,7 @@ mod tests {
             (ArrayType::scalar(DataType::U32), 16),
             (ArrayType::scalar(DataType::U64), 16),
         ];
-        module::build(
+        build(
             &mlir_context,
             &target,
             Launch::new(128).unwrap(),
@@ -9305,7 +9405,7 @@ mod tests {
         let matrix = ArrayType::new_static(DataType::BF16, [512, 64]);
         let owner = ValueId::new(RegionId::new(0), AtomId::new(0));
         let target = Target::new(10, 0).unwrap();
-        module::build(
+        build(
             &mlir_context,
             &target,
             Launch::new(128).unwrap(),

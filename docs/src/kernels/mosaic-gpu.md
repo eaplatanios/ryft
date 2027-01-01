@@ -325,6 +325,25 @@ uses this path for a complete, contiguous tile of at least 32 KiB when the store
 parameter. The block waits for completion before reusing the tile. Products that write directly from tensor memory
 keep their direct stores.
 
+### Batching Products Without Enumerating the Grid
+
+The [batched product example][batched-example] compiles six shapes from attention and its pullback. Run it from the
+Ryft checkout with or without a GPU. Each line gives the batch size, the two matrix shapes and the shared memory per
+block for compute capability `10.0`.
+
+```sh
+cargo run -p ryft --no-default-features --features mosaic --example kernels_mosaic_batched
+```
+
+In the first case, 4,096 batches each multiply a `[256, 256]` matrix by a `[256, 1024]` matrix. Stack the batches along
+the first axis of each operand. Each program owns 128 rows and 128 columns of the output. For grid point `[row, col]`,
+the left window starts at row `128 * row`. The right window starts at row `256 * (row / 2)` and column `128 * col`.
+Integer division lets two consecutive row blocks share one right matrix. Both windows remain two-dimensional.
+
+`verify_with_limit(0)` requires a proof of the window bounds without visiting individual grid points. The loop reads
+64 contracting elements per step. Its first product initializes the `F32` accumulator and the next three add to it.
+The example requires an applied `product_loop` setting before compiling with three stages and 192 threads per block.
+
 ### Choosing a Loop Schedule
 
 The final part of the first program schedules `project` three ways on the same target. Start with
@@ -356,6 +375,59 @@ so the compiler rejects it for any other definition. `KernelDefinition::schedule
 the function that builds its schedule in one step. The [scheduling module][scheduling] lists every choice, and the
 [schedule example](https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/mosaic_schedule.rs) stages
 two loads of one loop.
+
+### Scheduling Attention and Its Pullback
+
+The [guided attention example][guided-example] computes causal attention with 32 query heads sharing eight key and
+value heads. Run it from the checkout to compare a handwritten pullback with one derived from the tile operations.
+Each version prints the output and three gradients for two tokens in the host interpreter, then compiles for 2,048,
+8,192 and 32,768 tokens on compute capability `10.0`. The launches and shared memory sizes describe those larger
+programs. Checking their numerical results requires a separate device run.
+
+```sh
+cargo run -p ryft --features mosaic --example kernels_guided_attention
+```
+
+Follow the two functions in [the example's schedule][attention-schedule].
+
+- `forward_schedule` uses `Schedule::single_block` with three stages. Calling `publish_prefix` with 96 lets the value
+  product start while the block packs the last 32 weights. The store warp releases each output panel as soon as the
+  transfer has read it. Check `independent_progress` in the compiler report to see whether the warps can advance
+  independently.
+- `backward_schedule` uses `Schedule::split_products` with two stages. A pair of blocks owns 256 keys. `MatrixOrder`
+  starts the next score projection after the value gradient product and the next probability gradient projection
+  after the key gradient product. The query gradient waits for both halves of the score derivative. Build the
+  schedule against each verified pullback so its instruction positions match.
+
+Use `Options::with_warp_layout` to assign physical warps to the work that each schedule requires. To change which
+programs are neighbors, use `with_grid_order`. For example, `[0, 2, 1]` advances axis zero first and axis one last.
+This order gives no guarantee about which program finishes first. `with_native_grid` sets the physical block counts
+along X, Y and Z. Include cluster padding in the total and fit each cluster along X.
+
+### Choosing the Arithmetic for Attention
+
+Keep the schedule fixed while checking the effect of rounding. `Options::with_exponential` selects a policy for
+default-accuracy `F32` exponentials. The compiler uses [`Exponential::Default`][exponential] unless you opt in. The
+example starts with `Approximate`, which multiplies by `log₂(e)` and uses the hardware `ex2.approx.ftz.f32` instruction.
+It flushes subnormal inputs and outputs to signed zero. The interpreter keeps the original exponentials.
+
+Append one of these choices to the command above. The example checks the report before compilation. To inspect all
+the settings, print `report.settings()` in [the example][guided-example].
+
+- `-- --fused` selects `FusedDifferences` for both passes. For paired rows of `exp(x - y)`, the compiler scales `y`
+  first and fuses the scaling of `x` with the subtraction. Check `fused_differences`. Both scaled operands must stay
+  finite, and even equal operands can give a non-zero exponent.
+- `-- --fused --base-two` selects `BaseTwoDifferences` for the pullback. Supply the saved log normalizer in base two
+  to the device kernel. Check `base_two_shift` to confirm that the compiler skipped the round trip through natural
+  units for the masked projection.
+- `-- --mixed` uses [`CubicExp2`][cubic] for eight pairs of columns per 128 in the forward pass. Check `mixed_exp2`
+  and `fused_log_add`. Keep unmasked base-two differences within `[-126, 126]` with room for rounding and the row
+  sums positive and normal. The constructor checks the polynomial's endpoints and monotonicity. Test its error
+  across your input range, including its effect on the saved output and gradients.
+
+For a single-block pipeline, `Options::with_row_reduction` chooses the order of `F32` row sums and maxima separately.
+The default folds columns in order. `RowReduction::Four` needs complete rows. The forward example uses eight partial
+accumulators, which can start reducing a prefix before the rest arrives. Check `reassociated_rows` in the report.
 
 ## Running on a GPU
 
@@ -389,6 +461,14 @@ pass the available bytes to `Target::with_maximum_shared_memory_bytes`. XLA chec
 least that much memory. Devices without a reported capacity retain the 48 KiB limit. The launch requests only the
 storage required by the kernel, including alignment gaps and barriers.
 
+### Exchanging Data Across Processes
+
+When processes share a machine with direct GPU memory access over NVLink, `MosaicGpuCustomCallAdapter::bind_peers`
+and `bind_multimem_peers` can bind a [peer protocol][peer-example] across processes. A remote device can access only
+outputs. XLA allocates the outputs and synchronization counters in collective memory, so even `bind_peers` needs
+multicast memory in this case. To share an input, publish it to an output first. When the devices lack direct access,
+use `KernelStagingContext::stage_peer_protocol` to exchange data through XLA collectives.
+
 ## Further Examples
 
 - The [`ryft-mosaic` README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md) explains how
@@ -397,11 +477,19 @@ storage required by the kernel, including alignment gaps and barriers.
   of `ryft-xla-sys` records the format versions and the plugin requirements of the Mosaic GPU runtime.
 - [CUDA](cuda.md) and [Triton](triton.md) compile the same kernel with the other two GPU compilers.
 
+[attention-schedule]:
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/guided_attention/schedule.rs
+[batched-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/mosaic_batched.rs
 [blocks-per-program]: ../api/ryft_mosaic/kernels/gpu/struct.Launch.html#method.with_blocks_per_program
+[cubic]: ../api/ryft_mosaic/kernels/gpu/struct.CubicExp2.html
+[exponential]: ../api/ryft_mosaic/kernels/gpu/enum.Exponential.html
 [global-scaling]: ../api/ryft_core/operations/quantization/enum.Nvfp4GlobalScaling.html
+[guided-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/guided_attention/main.rs
 [launch]: ../api/ryft_mosaic/kernels/gpu/struct.Launch.html
 [loop-schedule]: ../api/ryft_mosaic/kernels/gpu/scheduling/enum.LoopSchedule.html
 [loop-work]: ../api/ryft_mosaic/kernels/gpu/scheduling/struct.LoopWork.html#method.new
+[peer-example]:
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md#exchanging-data-between-devices
 [product-schedule]: ../api/ryft_mosaic/kernels/gpu/scheduling/enum.ProductSchedule.html
 [scale-selection]: ../api/ryft_core/operations/quantization/enum.Nvfp4ScaleSelection.html
 [schedule]: ../api/ryft_mosaic/kernels/gpu/scheduling/struct.Schedule.html

@@ -17,23 +17,36 @@
 //! Extending a run preserves the order of the existing issues. The first projection can start between the updates
 //! and the second between the last update and the reduction. Final drains only add sinks. The reachability relation
 //! on the last two iterations therefore suffices to check the next extension. These iterations cover both permutations
-//! of the split slots. [`Protocol::validate`] stops only at the bound or when the relation repeats with the same
-//! slot permutation.
+//! of the split slots. [`Protocol::validate`] stops only at the bound or when the relation repeats with the same slot
+//! permutation. A first-visit copy initializes an invariant slot once. Its acquisition precedes every later use in
+//! matrix issue order. Stores reuse that slot after the final rendezvous or once each block has acquired the final
+//! update and all uses of the slot have completed.
 
+use std::collections::VecDeque;
+use std::mem::replace;
 use std::ops::Range;
 
+use ryft_core::DataType;
+
 use crate::kernels::gpu::Error;
+use crate::kernels::gpu::lowering::dual::contiguous::{BYTES, GROUPS, SLOTS};
 use crate::kernels::gpu::lowering::dual::scaled::ScaledSources;
 use crate::kernels::gpu::lowering::dual::split_products::Protocol;
-use crate::kernels::gpu::lowering::dual::{DualProducts, PACKED_OFFSET, Sources, TILE_BYTES};
+use crate::kernels::gpu::lowering::dual::{DualProducts, Projection, Sources, SumOutput, TILE_BYTES};
 use crate::kernels::gpu::lowering::memory::Reduction;
 use crate::kernels::gpu::lowering::scaled::Tile;
 use crate::kernels::gpu::lowering::tmem::scale_width;
 use crate::kernels::gpu::scheduling::placement::{
     Completion, GROUP_COLUMNS, PROJECTION_COLUMNS, REDUCTION_COLUMN, SIGNALS, SUM_COLUMNS, TENSOR_COLUMNS,
 };
-use crate::kernels::gpu::scheduling::split_products::{CopyWait, Issue, Layout, REDUCTION_SLAB, SplitProductStep};
+use crate::kernels::gpu::scheduling::split_products::{
+    CopyAction, CopyWait, FragmentJoin, Issue, Layout, READERS_DONE, REDUCTION_SLAB, ROW_THREADS, SOURCE_RELEASED,
+    SplitProductStep,
+};
 use crate::kernels::gpu::synchronization::{MAXIMUM_EVENTS, SynchronizationError};
+
+/// The second row transfer has a private completion after the ordinary, permutable barriers.
+const SECOND_ROW: usize = SIGNALS;
 
 impl Protocol {
     /// Checks that the roles of both blocks cannot race, deadlock or leave work pending for any trip count of the loop.
@@ -69,15 +82,142 @@ impl Protocol {
             }
         }
 
+        if self.initialize_with_updates() {
+            let full = matches!(&products.sources, Sources::SplitProducts(inputs)
+                if inputs.wide() && inputs.layout().halves() == 1 && inputs.reduction.shape() == [256, 128]
+                    && inputs.reduction.data_type() == DataType::BF16);
+            if !verify
+                || !full
+                || products.channels != GROUP_COLUMNS
+                || !products.updates.iter().all(|update| update.initial.is_zero())
+                || self.updates().len() != 2
+                || self
+                    .updates()
+                    .iter()
+                    .any(|update| update.matrix().data_type() != DataType::BF16 || update.matrix().shape() != [128, 64])
+                || !self.setup().contains(&SplitProductStep::ClearSums)
+            {
+                return Err(Error::Invalid {
+                    message: "initializing sums with updates requires verified, full 256-by-128 \
+                              BF16 products and zero initial sums"
+                        .into(),
+                });
+            }
+        }
+
+        if self.overlapped_stores() {
+            let dense = matches!(&products.sources, Sources::SplitProducts(inputs)
+                if inputs.wide() && inputs.projections.iter().all(|source|
+                    matches!(source, Projection::Ordinary { fixed, .. } if fixed.data_type() == DataType::BF16)));
+            let updates = self.issues().iter().filter_map(|issue| match issue {
+                Issue::Update { slot } => Some(*slot),
+                _ => None,
+            });
+            if !verify
+                || !self.initialize_with_updates()
+                || !dense
+                || !updates.eq([0, 1])
+                || products.roles().rows.len() != ROW_THREADS.len()
+                || self.stores() != [1, 0]
+                || !products.updates.iter().all(|update| matches!(update.output, SumOutput::Add(_)))
+            {
+                return Err(Error::Invalid {
+                    message: "overlapped stores require verified dense BF16 products, initialization by updates \
+                              and two additions in order [1, 0]"
+                        .into(),
+                });
+            }
+        }
+
+        if self.grouped_copies() {
+            if !verify {
+                return Err(Error::Invalid { message: "copy transactions require dependency verification".into() });
+            }
+            self.validate_transactions(products)?;
+        }
+
+        if self.row_releases() && (!verify || self.row_copies().is_none()) {
+            return Err(Error::Invalid { message: "row releases require verified independent row copies".into() });
+        }
+        if let Some(indices) = self.row_copies() {
+            let mut rows = products.sources.row_loads(&products.copies);
+            let paired = match (rows.next(), rows.next(), rows.next()) {
+                (Some(a), Some(b), None) => {
+                    let valid = |bytes: usize| bytes != 0 && bytes < 1 << 20 && bytes.is_multiple_of(16);
+                    valid(a.bytes()) && valid(b.bytes()) && a.bytes() + b.bytes() == products.row_copy_bytes
+                }
+                _ => false,
+            };
+            let wide = matches!(&products.sources, Sources::SplitProducts(inputs)
+                if inputs.wide() && inputs.projections.iter().all(|source|
+                    matches!(source, Projection::Ordinary { fixed, .. } if fixed.data_type() == DataType::BF16)));
+            if !paired
+                || !matches!(indices, [0, 1] | [1, 0])
+                || !wide
+                || self.fragment_columns().is_none()
+                || self.signal_count() != SIGNALS + 1 + 2 * usize::from(self.row_releases())
+            {
+                return Err(Error::Invalid {
+                    message: "independent row copies require two staged inputs and fragmented 256-row BF16 products"
+                        .into(),
+                });
+            }
+        }
+
+        if self.release_by_warp() && self.fragment_columns().is_none() {
+            return Err(Error::Invalid { message: "a projection read release requires row fragments".into() });
+        }
+        if let Some(width) = self.fragment_columns() {
+            if !verify {
+                return Err(Error::Invalid { message: "row fragments require dependency verification".into() });
+            }
+            let threads = products.roles().rows.len();
+            let readers = if self.release_by_warp() { 2 * (threads / 32) } else { 2 };
+            if self.arrivals()[READERS_DONE.index()] != readers {
+                return Err(Error::Invalid {
+                    message: format!("expected {readers} arrivals from the first projection's readers"),
+                });
+            }
+            if width != 32
+                || threads != ROW_THREADS.len()
+                || self.arrivals()[Completion::Partial(1).index()] != 2 * (threads / 32)
+                || !self.publishes_early()
+                || !self.reader_handoff()
+                || !self.advances_second_projection()
+            {
+                return Err(Error::Invalid {
+                    message: "row fragments require both advances, early publication and one arrival per row warp"
+                        .into(),
+                });
+            }
+        }
+
+        if let Some(index) = products.placement.shared_projection() {
+            if !verify {
+                return Err(Error::Invalid {
+                    message: "shared reduction placement requires dependency verification".into(),
+                });
+            }
+            let required = self.reduction_projection();
+            if required != index {
+                return Err(Error::Invalid {
+                    message: format!(
+                        "matrix order requires reduction storage in projection {required}, requested {index}"
+                    ),
+                });
+            }
+        }
+
         if !verify {
             return Ok(());
         }
 
-        // A zero trip count issues nothing. Both blocks contribute to the same entry and exit rendezvous, and the
-        // stores read the zero-initialized sums. Even then, check the body that emission will put in the loop.
+        // With first-visit initialization the empty path alone executes the clear. Check it separately, then check the
+        // emitted loop body even when the bound is zero.
         let mut previous = [None, None];
         let mut work = 0;
-        for count in 1..=bound.max(1) {
+        let first = usize::from(!self.initialize_with_updates());
+        for count in first..=bound.max(1) {
             let graph = self.graph(products, count);
             work += graph.nodes.len();
             if work > MAXIMUM_EVENTS {
@@ -98,6 +238,53 @@ impl Protocol {
         Ok(())
     }
 
+    /// Whether a resident panel or an update has moved into a transaction on the copy warp.
+    fn grouped_copies(&self) -> bool {
+        self.reduction_copy().is_some() || (0..2).any(|i| self.first_copy(i) || self.joint_update(i).is_some())
+    }
+
+    /// Each projection transaction must fit both on the first visit and on subsequent visits. Its resident input covers
+    /// half the source rows, the reduction input half the source columns.
+    fn validate_transactions(&self, products: &DualProducts) -> Result<(), Error> {
+        let invalid = || SynchronizationError::Copy {
+            instruction: products.id,
+            reason: "requires complete, aligned split-product transactions from both copy warps",
+        };
+        let Sources::SplitProducts(inputs) = &products.sources else { return Err(invalid().into()) };
+        let layout = inputs.layout();
+        if !layout.wide() || !self.reader_handoff() || self.projections().len() != 2 {
+            return Err(invalid().into());
+        }
+        let valid = |bytes: usize| bytes != 0 && bytes < 1 << 20 && bytes.is_multiple_of(16);
+        for transfer in self.projections() {
+            let i = transfer.index();
+            let Projection::Ordinary { fixed, .. } = inputs.projections[i] else { return Err(invalid().into()) };
+            let mut bytes = transfer.bytes();
+            if bytes != 2 * layout.projection(i, 0).len() {
+                return Err(invalid().into());
+            }
+            if let Some(update) = self.joint_update(i) {
+                if update.bytes() != 2 * layout.update_inputs(0)[1].len()
+                    || self.update_completion(update.index()) != transfer.completion()
+                {
+                    return Err(invalid().into());
+                }
+                bytes += update.bytes();
+            }
+            if !valid(bytes)
+                || self.first_copy(i) && (fixed.bytes() != 2 * layout.fixed_bytes(i) || !valid(bytes + fixed.bytes()))
+            {
+                return Err(invalid().into());
+            }
+        }
+        if self.reduction_copy().is_some()
+            && (inputs.reduction.bytes() != 2 * layout.right().len() || !valid(inputs.reduction.bytes()))
+        {
+            return Err(invalid().into());
+        }
+        Ok(())
+    }
+
     /// Lists the actions of all roles in both blocks for the first `count` iterations and the final drain.
     fn graph(&self, products: &DualProducts, count: usize) -> Graph {
         let layout = match &products.sources {
@@ -106,20 +293,77 @@ impl Protocol {
         };
         let layout = layout.as_ref();
 
-        let mut graph = Graph::new(count, products.sources.row_offset()..products.bytes() - 8 * SIGNALS);
-        if let Some(layout) = layout {
+        let mut graph = Graph::new(count, products.sources.row_offset()..products.bytes() - 8 * self.signal_count());
+        if count == 0 {
+            // The zero stores complete before the first join. No role waits for an unissued product.
             for rank in 0..2 {
-                self.copies(&mut graph, products, layout, rank);
+                let clear = graph.step(Role::Rows(rank), 0);
+                for column in SUM_COLUMNS {
+                    graph.write(clear, clear, rank, Storage::tensor(column, GROUP_COLUMNS));
+                }
+            }
+        } else {
+            if let Some(layout) = layout {
+                for rank in 0..2 {
+                    self.copies(&mut graph, products, layout, rank);
+                }
+            }
+
+            self.products(&mut graph, products, layout);
+            for rank in 0..2 {
+                self.rows(&mut graph, products, layout, rank);
+                self.reductions(&mut graph, products, rank);
             }
         }
 
-        self.products(&mut graph, products, layout);
-        for rank in 0..2 {
-            self.rows(&mut graph, products, layout, rank);
-            self.reductions(&mut graph, products, rank);
+        let add = matches!(products.updates[0].output, SumOutput::Add(_));
+        if add || self.initialize_with_updates() {
+            self.finish_sums(&mut graph, layout.unwrap(), add);
         }
-
         graph
+    }
+
+    /// A final update covers the sum and the preceding uses of both fixed slots. With overlapped stores, each block
+    /// acquires that multicast locally, without ordering the stage after the reduction. A named row barrier publishes
+    /// the panels and another broadcasts the issuers' completion waits to every writer of the next sum.
+    fn finish_sums(&self, graph: &mut Graph, layout: &Layout, add: bool) {
+        if !self.overlapped_stores() || graph.count == 0 {
+            // The setup join already covers zero stores on an empty loop.
+            graph.join_rows();
+        }
+        for rank in 0..2 {
+            let role = Role::Rows(rank);
+            for sum in self.stores() {
+                if self.overlapped_stores() && graph.count != 0 {
+                    graph.wait(role, graph.count, rank, CopyWait::Previous(Completion::Updated(1 - sum)));
+                }
+                let stage = graph.step(role, graph.count);
+                graph.read(stage, stage, rank, Storage::tensor(SUM_COLUMNS[sum], GROUP_COLUMNS));
+                if !add {
+                    continue;
+                }
+                let panels = [0, 1].map(|panel| layout.fixed(panel));
+                for panel in panels {
+                    graph.write(stage, stage, rank, Storage::shared(panel, TILE_BYTES));
+                }
+
+                let publish = graph.step(role, graph.count);
+                let writes = panels.map(|panel| {
+                    let read = graph.completion(publish);
+                    graph.read(publish, read, rank, Storage::shared(panel, TILE_BYTES));
+                    let write = graph.completion(read);
+                    graph.additions.push(write);
+                    write
+                });
+                let drain = graph.step(role, graph.count);
+                for write in writes {
+                    graph.order(write, drain);
+                }
+            }
+        }
+        if self.overlapped_stores() {
+            graph.join_rows();
+        }
     }
 
     /// The matrix transfers credit the leader. Each block transfers its own row inputs to alternating
@@ -127,45 +371,111 @@ impl Protocol {
     fn copies(&self, graph: &mut Graph, products: &DualProducts, layout: &Layout, rank: usize) {
         let role = Role::Copy(rank);
         for generation in 0..graph.count {
-            for (update, transfers) in [(false, self.projections()), (true, self.updates())] {
-                for transfer in transfers {
-                    graph.wait(role, generation, rank, transfer.wait());
-                    let start = graph.step(role, generation);
-                    let end = graph.completion(start);
-                    let index = transfer.index();
-                    let offset = if self.split() {
-                        let half = if update { 1 - rank } else { transfer.panel() };
-                        layout.changing(index ^ (generation % 2)) + layout.projection(index, half).start
-                    } else if update {
-                        layout.update(index)
-                    } else {
-                        layout.changing(index)
-                    };
-
-                    graph.write(start, end, rank, Storage::shared(offset, transfer.matrix().bytes()));
-
-                    if let Some(fixed) = transfer.fixed() {
-                        graph.write(start, end, rank, Storage::shared(layout.fixed(index), fixed.bytes()));
+            // Each local barrier has only one phase per generation, even with alternating data slots. Unless the rows
+            // release it directly, update i proves that all readers acquired the preceding phase of input i. Only an
+            // actual update can also release its matrix slot.
+            let mut acquired = [false; 2];
+            let mut wait = |graph: &mut Graph, dependency| {
+                if self.row_copies().is_some()
+                    && let CopyWait::Previous(Completion::Updated(i)) = dependency
+                    && replace(&mut acquired[i], true)
+                {
+                    return;
+                }
+                graph.wait(role, generation, rank, dependency);
+            };
+            for action in self.copy_actions() {
+                let (transfer, update) = match action {
+                    CopyAction::Projection(transfer) => (transfer, false),
+                    CopyAction::Update(transfer) => (transfer, true),
+                    CopyAction::Reduction(signal) => {
+                        // The reduction input has only one barrier phase for the entire loop.
+                        if generation == 0 {
+                            let start = graph.step(role, generation);
+                            let end = graph.completion(start);
+                            let right = layout.right();
+                            graph.write(start, end, rank, Storage::shared(right.start, right.len()));
+                            graph.arrive(end, 0, signal, usize::from(rank == 0));
+                        }
+                        continue;
                     }
+                };
+                let index = transfer.index();
+                let joint = if update { None } else { self.joint_update(index) };
+                wait(graph, transfer.wait());
+                if let Some(other) = joint {
+                    wait(graph, other.wait());
+                }
+                let start = graph.step(role, generation);
+                let end = graph.completion(start);
+                if !update && generation == 0 && self.first_copy(index) {
+                    graph.write(start, end, rank, Storage::shared(layout.fixed(index), layout.fixed_bytes(index)));
+                }
+                let offset = if self.split() {
+                    let half = if update { 1 - rank } else { transfer.panel() };
+                    layout.changing(index ^ (generation % 2)) + layout.projection(index, half).start
+                } else if update {
+                    layout.update(index)
+                } else {
+                    layout.changing(index)
+                };
 
-                    graph.arrive(end, 0, transfer.completion(), usize::from(rank == 0));
+                graph.write(start, end, rank, Storage::shared(offset, transfer.matrix().bytes()));
 
-                    if products.row_copy_bytes != 0 && !update && index == 0 {
+                if let Some(fixed) = transfer.fixed() {
+                    graph.write(start, end, rank, Storage::shared(layout.fixed(index), fixed.bytes()));
+                }
+
+                if let Some(other) = joint {
+                    let offset = layout.update(other.index());
+                    graph.write(start, end, rank, Storage::shared(offset, other.matrix().bytes()));
+                }
+                graph.arrive(end, 0, transfer.completion(), usize::from(rank == 0));
+
+                if let Some(rows) = self.row_copies() {
+                    if !update {
+                        if self.row_releases() {
+                            if generation > 0 {
+                                graph.wait_slot(role, generation, rank, generation - 1, SECOND_ROW + 1 + index);
+                            }
+                        } else {
+                            wait(graph, CopyWait::Previous(Completion::Updated(index)));
+                        }
                         let start = graph.step(role, generation);
                         let end = graph.completion(start);
-                        let mut offset = graph.rows.start + generation % 2 * products.row_copy_bytes;
-                        for load in products.sources.row_loads(&products.copies) {
-                            graph.write(start, end, rank, Storage::shared(offset, load.bytes()));
-                            offset += load.bytes();
-                        }
-                        graph.arrive(end, rank, Completion::Partial(0), 1);
+                        let input = graph.row_input(products, generation, rows[index]);
+                        graph.write(start, end, rank, input);
+                        let slot = [Completion::Partial(0).index(), SECOND_ROW][index];
+                        graph.arrive_slot(end, rank, slot, 1);
                     }
+                    continue;
+                }
+                let release = CopyWait::Previous(Completion::Updated(0));
+                if products.row_copy_bytes != 0
+                    && (transfer.wait() == release || joint.is_some_and(|other| other.wait() == release))
+                {
+                    let start = graph.step(role, generation);
+                    let end = graph.completion(start);
+                    let mut offset = graph.rows.start + generation % 2 * products.row_copy_bytes;
+                    for load in products.sources.row_loads(&products.copies) {
+                        graph.write(start, end, rank, Storage::shared(offset, load.bytes()));
+                        offset += load.bytes();
+                    }
+                    graph.arrive(end, rank, Completion::Partial(0), 1);
                 }
             }
         }
 
         for &signal in self.drain() {
             graph.wait(role, graph.count - 1, rank, CopyWait::Current(signal));
+        }
+        if self.row_releases() {
+            for i in 0..2 {
+                graph.wait_slot(role, graph.count - 1, rank, graph.count - 1, SECOND_ROW + 1 + i);
+            }
+        }
+        if layout.wide() && rank == 0 {
+            graph.wait(role, graph.count - 1, rank, CopyWait::Current(SOURCE_RELEASED));
         }
     }
 
@@ -183,7 +493,12 @@ impl Protocol {
         for generation in 0..graph.count {
             for &issue in self.issues() {
                 match issue {
-                    Issue::Wait(wait) => graph.wait(Role::Matrix, generation, 0, wait),
+                    Issue::Wait(wait) => {
+                        if layout.is_some_and(Layout::wide) && wait == CopyWait::Current(Completion::Ready) {
+                            graph.wait(Role::Matrix, generation, 0, CopyWait::Current(Completion::Received));
+                        }
+                        graph.wait(Role::Matrix, generation, 0, wait);
+                    }
                     Issue::Project { advance, .. } => {
                         let next = generation + usize::from(advance);
                         if next < graph.count {
@@ -247,12 +562,12 @@ impl Protocol {
 
                         for half in 0..halves {
                             let start = graph.consume(generation, rows);
-                            graph.inputs.push((start, Completion::Staged(slot)));
+                            graph.inputs.push((start, self.update_completion(slot)));
                             let end = graph.completion(start);
                             let [left, right] = layout.update_inputs(half);
                             for rank in 0..2 {
                                 if layout.wide() {
-                                    let column = products.projection_columns()[slot] + PACKED_OFFSET;
+                                    let column = products.projection_columns()[slot] + products.packed_offset();
                                     graph.read(start, end, rank, Storage::tensor(column, 64));
                                 } else {
                                     let offset = layout.transformed(i).start + left.start;
@@ -260,7 +575,14 @@ impl Protocol {
                                 }
                                 graph.read(start, end, rank, Storage::shared(input + right.start, right.len()));
                                 let columns = if layout.wide() { products.channels } else { width };
-                                graph.accumulate(start, end, rank, Storage::tensor(SUM_COLUMNS[i], columns));
+                                // One issue models the full contraction. Only its first K slice can replace the
+                                // destination and every later slice accumulates.
+                                let sum = Storage::tensor(SUM_COLUMNS[i], columns);
+                                if self.initialize_with_updates() && generation == 0 {
+                                    graph.write(start, end, rank, sum);
+                                } else {
+                                    graph.accumulate(start, end, rank, sum);
+                                }
                             }
 
                             let signal =
@@ -270,8 +592,18 @@ impl Protocol {
                         }
                     }
                     Issue::Reduce => {
+                        let first = self.reduction_copy().filter(|_| generation == 0);
+                        if let Some(signal) = first {
+                            graph.wait(Role::Matrix, generation, 0, CopyWait::Current(signal));
+                        }
+                        if self.reader_handoff() && generation + 1 < graph.count {
+                            graph.wait(Role::Matrix, generation, 0, CopyWait::Current(READERS_DONE));
+                        }
                         let layout = layout.unwrap();
                         let start = graph.consume(generation, Completion::Ready);
+                        if let Some(signal) = first {
+                            graph.inputs.push((start, signal));
+                        }
                         let end = graph.completion(start);
                         for rank in 0..2 {
                             for input in [layout.exchange(), layout.right()] {
@@ -291,8 +623,12 @@ impl Protocol {
         let Issue::Project { index, panel, complete, .. } = issue else { unreachable!() };
         let column = products.projection_columns()[index];
         for half in 0..layout.halves() {
-            graph.wait(Role::Matrix, generation, 0, CopyWait::Current(Completion::Load(panel + half, index)));
+            let signal = Completion::Load(panel + half, index);
+            graph.wait(Role::Matrix, generation, 0, CopyWait::Current(signal));
             let start = graph.step(Role::Matrix, generation);
+            if self.grouped_copies() {
+                graph.inputs.push((start, signal));
+            }
             let end = graph.completion(start);
             let slot = if self.split() { index ^ (generation % 2) } else { index };
             let input = layout.projection(index, half);
@@ -316,7 +652,7 @@ impl Protocol {
 
     /// A publication ends at a join of all eight warps. With 256 projection rows the first publication only writes
     /// tensor memory. The second also stages the quadrants in shared memory. The peer copy completes on the destination's
-    /// barrier, where the reduction warp waits for it. With 128 projection rows the sending thread waits instead.
+    /// barrier. The matrix warps acquire both transfers. With 128 projection rows the sending thread waits instead.
     fn rows(&self, graph: &mut Graph, products: &DualProducts, layout: Option<&Layout>, rank: usize) {
         let role = Role::Rows(rank);
         let packed = products.sources.scaled();
@@ -328,11 +664,50 @@ impl Protocol {
             let mut early = self.publishes_early();
             for &step in self.row_steps() {
                 if let SplitProductStep::Acquire(signal) = step {
-                    graph.wait(role, generation, rank, CopyWait::Current(signal));
+                    if self.fragment_join() != FragmentJoin::Shared || signal != Completion::Projected(1) {
+                        graph.wait(role, generation, rank, CopyWait::Current(signal));
+                    }
+
+                    if self.row_copies().is_some() && signal == Completion::Projected(1) {
+                        graph.wait_slot(role, generation, rank, generation, SECOND_ROW);
+                    }
+
+                    if self.fragment_columns().is_some() {
+                        // The two previous-generation waits move to the actual shared writes.
+                        continue;
+                    }
+
+                    if wide && rank == 0 && signal == Completion::Projected(1) {
+                        graph.wait(role, generation, rank, CopyWait::Previous(SOURCE_RELEASED));
+                    }
+
                     if signal == Completion::Projected(1) && self.advances_second_projection() {
                         graph.wait(role, generation, rank, CopyWait::Previous(Completion::Reduced));
                     }
+
                     continue;
+                }
+
+                if let Some(width) = self.fragment_columns() {
+                    match step {
+                        SplitProductStep::PublishRows => {
+                            let start = graph.step(role, generation);
+                            graph.fragment_rows(start, products, layout.unwrap(), early, width, self);
+
+                            if self.row_releases() {
+                                let release = graph.step(role, generation);
+                                graph.arrive_slot(release, rank, SECOND_ROW + 1 + usize::from(!early), 1);
+                            }
+
+                            early = false;
+                            continue;
+                        }
+                        SplitProductStep::Arrive(Completion::Partial(1)) => {
+                            // Each row warp signals inside the second publication, before the outgoing stores.
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
 
                 let node = graph.step(role, generation);
@@ -365,7 +740,7 @@ impl Protocol {
                     SplitProductStep::PublishRows if early => {
                         early = false;
                         if wide {
-                            graph.pack_rows(node, rank, columns[0]);
+                            graph.pack_rows(node, rank, columns[0], products.packed_offset(), self.reader_handoff());
                         } else {
                             let rows = layout.unwrap().transformed(1);
                             graph.read(node, node, rank, Storage::tensor(columns[0], 64));
@@ -375,7 +750,7 @@ impl Protocol {
                     SplitProductStep::PublishRows => {
                         for &column in &columns[usize::from(self.publishes_early())..] {
                             if wide {
-                                graph.pack_rows(node, rank, column);
+                                graph.pack_rows(node, rank, column, products.packed_offset(), false);
                             } else {
                                 graph.read(node, node, rank, Storage::tensor(column, 64));
                             }
@@ -417,7 +792,20 @@ impl Protocol {
                         let end = graph.completion(node);
                         let [source, destination] = [peer, rank].map(|rank| layout.quadrant(rank));
                         let offset = layout.transformed(0).start + if wide { 0 } else { source.start };
-                        graph.read(node, end, rank, Storage::shared(offset, source.len()));
+                        // The leader acquires one transfer directly. For the other transfer the relay's first arrival
+                        // only publishes its destination. Reserve the leader's source until the full release, so the
+                        // path through the reduction cannot by itself authorize reuse.
+                        let released = if wide && rank == 0 {
+                            graph.wait(Role::Relay, generation, peer, CopyWait::Current(Completion::Received));
+                            let ready = graph.step(Role::Relay, generation);
+                            graph.arrive(ready, 0, Completion::Ready, 1);
+                            let released = graph.step(Role::Relay, generation);
+                            graph.arrive(released, 0, SOURCE_RELEASED, 1);
+                            released
+                        } else {
+                            end
+                        };
+                        graph.read(node, released, rank, Storage::shared(offset, source.len()));
                         let offset = layout.exchange().start + destination.start;
                         graph.write(node, end, peer, Storage::shared(offset, destination.len()));
                         // The local thread contributes the arrival and the peer supplies the bytes.
@@ -434,7 +822,7 @@ impl Protocol {
                         graph.arrive(local, 0, signal, 1);
                     }
                     SplitProductStep::Arrive(Completion::Ready) if wide => {
-                        // The reduction warp signals this after receiving the peer's quadrant.
+                        // The peer's matrix warp handles this signal in the exchange above.
                     }
                     SplitProductStep::Arrive(signal) => graph.arrive(node, 0, signal, 1),
                     _ => unreachable!(),
@@ -443,10 +831,51 @@ impl Protocol {
         }
     }
 
+    /// The read wait after each commit permits three pending groups. Only the corresponding shared read, never the
+    /// global add, has to complete before the next overwrite. The final full wait covers all global adds, including the
+    /// last three shared reads.
+    fn fragment_groups(&self, graph: &mut Graph, products: &DualProducts, rank: usize) {
+        let role = Role::Reduction(rank);
+        let base = graph.rows.start - SLOTS * BYTES;
+        let mut sources = VecDeque::new();
+        let mut writes = Vec::new();
+        for generation in 0..graph.count {
+            graph.wait(role, generation, rank, CopyWait::Current(Completion::Reduced));
+            let read = graph.step(role, generation);
+            graph.read(read, read, rank, Storage::tensor(products.reduction_column(), 64));
+            let release = graph.step(role, generation);
+            graph.arrive(release, 0, Completion::Released, 1);
+            for group in 0..GROUPS {
+                let slot = base + group % SLOTS * BYTES;
+                let stage = graph.step(role, generation);
+                graph.write(stage, stage, rank, Storage::shared(slot, BYTES));
+                let issue = graph.step(role, generation);
+                let end = graph.completion(issue);
+                graph.read(issue, end, rank, Storage::shared(slot, BYTES));
+                sources.push_back(end);
+                let write = graph.completion(end);
+                graph.additions.push(write);
+                writes.push(write);
+                let wait = graph.step(role, generation);
+                if sources.len() == SLOTS {
+                    graph.order(sources.pop_front().unwrap(), wait);
+                }
+            }
+        }
+        let drain = graph.step(role, graph.count - 1);
+        for write in writes {
+            graph.order(write, drain);
+        }
+    }
+
     /// Each bulk group transfers one or two pairs of slabs. The source can be reused after its reads finish.
     /// With paired slabs the warps join after both the last tensor read and the preceding group's shared reads.
     /// The final drain also waits for the global writes.
     fn reductions(&self, graph: &mut Graph, products: &DualProducts, rank: usize) {
+        if products.contiguous {
+            self.fragment_groups(graph, products, rank);
+            return;
+        }
         let column = products.reduction_column();
         let paired = products.sources.paired_reduction();
         let role = Role::Reduction(rank);
@@ -456,12 +885,6 @@ impl Protocol {
         let mut pending = None;
         let mut writes = Vec::new();
         for generation in 0..graph.count {
-            if matches!(&products.sources, Sources::SplitProducts(inputs) if inputs.wide()) {
-                graph.wait(role, generation, rank, CopyWait::Current(Completion::Received));
-                let node = graph.step(role, generation);
-                graph.arrive(node, 0, Completion::Ready, 1);
-            }
-
             graph.wait(role, generation, rank, CopyWait::Current(Completion::Reduced));
             let mut staged = false;
             for &step in steps {
@@ -515,8 +938,7 @@ impl Protocol {
     }
 }
 
-/// A role advances independently of the other roles. Only one elected thread issues the matrix instructions.
-/// All other roles have a separate instance in each block.
+/// A role advances independently of the other roles. The matrix issuer and relay each run in a single block.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Role {
     /// Warp that copies ordinary matrices to shared memory in the block with the given cluster rank.
@@ -524,6 +946,9 @@ enum Role {
 
     /// Thread in the first block that issues every product and scale copy on behalf of both blocks.
     Matrix,
+
+    /// Thread in the second block that publishes its incoming quadrant and releases the first block's source.
+    Relay,
 
     /// Eight warps that compute and publish the transformed rows in the block with the given cluster rank.
     Rows(usize),
@@ -540,6 +965,7 @@ impl Role {
             Self::Matrix => 2,
             Self::Rows(rank) => 3 + rank,
             Self::Reduction(rank) => 5 + rank,
+            Self::Relay => 7,
         }
     }
 }
@@ -667,7 +1093,7 @@ struct Phase {
 /// Dependencies of a finite prefix and its guarded drain. The seven program counters and the outstanding tensor
 /// instructions are independent. In particular, a commit never makes an asynchronous operation synchronous.
 struct Graph {
-    /// Number of loop iterations in the prefix, which is at least one whenever the protocol is validated.
+    /// Number of loop iterations in the prefix. Zero models the empty initialization path.
     count: usize,
 
     /// Shared memory bytes of the tiles with one value per row, relative to the pipeline's allocation. The range is
@@ -679,14 +1105,18 @@ struct Graph {
     nodes: Vec<Node>,
 
     /// Index in `nodes` of the latest step of each role, at the position that [`Role::index`] returns.
-    last: [Option<usize>; 7],
+    last: [Option<usize>; 8],
 
     /// Indices in `nodes` of the asynchronous matrix work that the next commit covers. After a commit, its completed
     /// prefix stands for all earlier work.
     tensor: Vec<usize>,
 
+    /// Global completion nodes, independent of shared-source read completion.
+    additions: Vec<usize>,
+
     /// Barrier phases, indexed by generation, cluster rank of the block and [`Completion::index`].
-    phases: Vec<[[Phase; SIGNALS]; 2]>,
+    /// The optional local slots hold the second row completion and the two publication releases.
+    phases: Vec<[[Phase; SIGNALS + 3]; 2]>,
 
     /// Reservations of shared and tensor memory by all roles in both blocks.
     accesses: Vec<Access>,
@@ -703,8 +1133,9 @@ impl Graph {
             count,
             rows,
             nodes: Vec::new(),
-            last: [None; 7],
+            last: [None; 8],
             tensor: Vec::new(),
+            additions: Vec::new(),
             phases: (0..count).map(|_| Default::default()).collect(),
             accesses: Vec::new(),
             inputs: Vec::new(),
@@ -717,6 +1148,17 @@ impl Graph {
         let predecessors = self.last[role.index()].replace(index).into_iter().collect();
         self.nodes.push(Node { role, generation, predecessors });
         index
+    }
+
+    /// Orders the row roles of both blocks after all participants of the cluster rendezvous.
+    fn join_rows(&mut self) {
+        let last = self.last;
+        for rank in 0..2 {
+            let joined = self.step(Role::Rows(rank), self.count);
+            for end in last.into_iter().flatten() {
+                self.order(end, joined);
+            }
+        }
     }
 
     /// Records an input publication that must already precede this issue in the graph. The same shared bytes can
@@ -746,7 +1188,12 @@ impl Graph {
 
     /// Adds a contribution to a barrier on the destination block.
     fn arrive(&mut self, node: usize, rank: usize, signal: Completion, arrivals: usize) {
-        let phase = &mut self.phases[self.nodes[node].generation][rank][signal.index()];
+        self.arrive_slot(node, rank, signal.index(), arrivals);
+    }
+
+    /// Credits an ordinary completion or the private local slot.
+    fn arrive_slot(&mut self, node: usize, rank: usize, slot: usize, arrivals: usize) {
+        let phase = &mut self.phases[self.nodes[node].generation][rank][slot];
         phase.arrivals += arrivals;
         phase.producers.push(node);
     }
@@ -777,8 +1224,21 @@ impl Graph {
             CopyWait::Previous(signal) => (generation - 1, signal),
             CopyWait::Current(signal) => (generation, signal),
         };
+        self.wait_slot(role, generation, rank, source, signal.index());
+    }
+
+    /// Registers a consumer against one specific phase of the destination barrier.
+    fn wait_slot(&mut self, role: Role, generation: usize, rank: usize, source: usize, slot: usize) {
         let node = self.step(role, generation);
-        self.phases[source][rank][signal.index()].waits.push(node);
+        self.phases[source][rank][slot].waits.push(node);
+    }
+
+    /// The input order of the loop determines the addresses, independently of the copy order.
+    fn row_input(&self, products: &DualProducts, generation: usize, index: usize) -> Storage {
+        let mut loads = products.sources.row_loads(&products.copies);
+        let slot = self.rows.start + generation % 2 * products.row_copy_bytes;
+        let offset = loads.by_ref().take(index).map(|load| load.bytes()).sum::<usize>();
+        Storage::shared(slot + offset, loads.next().unwrap().bytes())
     }
 
     /// Reserves a read through the last consumer.
@@ -786,11 +1246,170 @@ impl Graph {
         self.accesses.push(Access { start, end, rank, storage, mode: AccessMode::Read });
     }
 
-    /// Each row warp waits for its own reads before packing its part of the update into those columns.
-    fn pack_rows(&mut self, node: usize, rank: usize, column: usize) {
+    /// The read ends at the cross-group join for a low-half pack. With centered packs, each group replaces only columns
+    /// from its own read. A handoff credits the preceding reduction, starting at phase zero for the read of the second
+    /// projection tile.
+    fn pack_rows(&mut self, node: usize, rank: usize, column: usize, offset: usize, release: bool) {
         self.read(node, node, rank, Storage::tensor(column, 128));
-        let store = self.step(Role::Rows(rank), self.nodes[node].generation);
-        self.write(store, store, rank, Storage::tensor(column + PACKED_OFFSET, 64));
+        let generation = self.nodes[node].generation;
+        if release && generation > 0 {
+            let ready = self.step(Role::Rows(rank), generation - 1);
+            self.arrive(ready, 0, READERS_DONE, 1);
+        }
+        let store = self.step(Role::Rows(rank), generation);
+        self.write(store, store, rank, Storage::tensor(column + offset, 64));
+    }
+
+    /// A warp reads the same rows in both stages. Its completed reads release the previous reduction independently of
+    /// all other warps. The lower columns remain protected by the join before packing.
+    fn release_reads(&mut self, start: usize, column: usize, width: usize, warps: usize) {
+        let Node { role, generation, .. } = self.nodes[start];
+        let Role::Rows(rank) = role else { unreachable!() };
+        let join = self.step(role, generation);
+        for warp in 0..warps {
+            let group = warp / (warps / 2);
+            let read = self.completion(start);
+            for stage in 0..2 {
+                let offset = (stage * 2 + group) * width;
+                self.read(start, read, rank, Storage::tensor(column + offset, width));
+            }
+            if generation == 0 {
+                self.order(read, join);
+            } else {
+                // The signal names the consumer's generation. This visit's cross-group join follows the signal. All
+                // warp completions independently precede the consumer's wait.
+                let signal = self.nodes.len();
+                self.nodes.push(Node { role, generation: generation - 1, predecessors: vec![read] });
+                self.arrive(signal, 0, READERS_DONE, 1);
+                self.order(signal, join);
+            }
+        }
+    }
+
+    /// Each group reads one fragment per stage. Both groups join before a packed write can replace either group's
+    /// columns. With a shared join, the first publication covers the lower half of the second projection. Its upper
+    /// half stays live through the last packed store.
+    fn fragment_rows(
+        &mut self,
+        start: usize,
+        products: &DualProducts,
+        layout: &Layout,
+        early: bool,
+        width: usize,
+        protocol: &Protocol,
+    ) {
+        let Node { role, generation, .. } = self.nodes[start];
+        let Role::Rows(rank) = role else { unreachable!() };
+        let column = products.projection_columns()[usize::from(!early)];
+        let reads = |graph: &mut Self, fragments: Range<usize>| {
+            let load = graph.step(role, generation);
+            let join = graph.step(role, generation);
+            for fragment in fragments {
+                let end = graph.completion(load);
+                graph.read(load, end, rank, Storage::tensor(column + fragment * width, width));
+                graph.order(end, join);
+            }
+        };
+
+        // Either pass can load shared inputs after its tensor readers join. Reserve those inputs throughout each
+        // publication, including the evaluation between the two stages.
+        let inputs = |graph: &mut Self, end| {
+            if let Some([first, second]) = protocol.row_copies() {
+                // Only the first input can be referenced by the early expression. The second expression can still read
+                // it, so protect both through its last store.
+                graph.read(start, end, rank, graph.row_input(products, generation, first));
+                if !early {
+                    graph.read(start, end, rank, graph.row_input(products, generation, second));
+                }
+            } else if !graph.rows.is_empty() {
+                let bytes = graph.rows.len() - products.row_copy_bytes;
+                let offset = graph.rows.start + generation % 2 * products.row_copy_bytes;
+                graph.read(start, end, rank, Storage::shared(offset, bytes));
+            }
+        };
+
+        if early {
+            if protocol.release_by_warp() {
+                self.release_reads(start, column, width, products.roles().rows.len() / 32);
+            } else {
+                reads(self, 0..4);
+                if generation > 0 {
+                    let ready = self.step(role, generation - 1);
+                    self.arrive(ready, 0, READERS_DONE, 1);
+                }
+            }
+
+            let store = self.step(role, generation);
+            let published = if protocol.fragment_join() == FragmentJoin::Shared {
+                self.wait(role, generation, rank, CopyWait::Current(Completion::Projected(1)));
+                let load = self.step(role, generation);
+                let joined = self.step(role, generation);
+                self.read(load, joined, rank, Storage::tensor(products.projection_columns()[1], 2 * width));
+                joined
+            } else {
+                store
+            };
+
+            inputs(self, published);
+            self.write(store, published, rank, Storage::tensor(column, 2 * width));
+
+            return;
+        }
+
+        // The first store covers only the first 32 columns. The second load still reads the high 64. Only the local
+        // stage writes the exchange tile. Its previous reader is the reduction.
+        let stores = [0, 1].map(|stage| {
+            if protocol.fragment_join() != FragmentJoin::Shared {
+                reads(self, 2 * stage..2 * stage + 2);
+            }
+
+            if stage == 0 {
+                self.wait(role, generation, rank, CopyWait::Previous(Completion::Reduced));
+            }
+
+            let store = self.step(role, generation);
+            if stage == rank {
+                let quadrant = layout.quadrant(rank);
+                let offset = layout.exchange().start + quadrant.start;
+                self.write(store, store, rank, Storage::shared(offset, quadrant.len()));
+            }
+
+            store
+        });
+
+        // Each warp waits for both of its stores. The matrix issuer needs every warp's arrival. It does not wait for
+        // the outgoing writes or the join preceding the peer transfer.
+        let packed = self.step(role, generation);
+        inputs(self, packed);
+
+        if protocol.fragment_join() == FragmentJoin::Shared {
+            // No second cross-warp join. Keep the upper half live through the last packed store.
+            self.read(start, packed, rank, Storage::tensor(column + 2 * width, 2 * width));
+        }
+
+        for (stage, store) in stores.into_iter().enumerate() {
+            self.write(store, packed, rank, Storage::tensor(column + stage * width, width));
+        }
+
+        let arrivals = (0..products.roles().rows.len() / 32)
+            .map(|_| {
+                let warp = self.completion(packed);
+                self.arrive(warp, 0, Completion::Partial(1), 1);
+                warp
+            })
+            .collect::<Vec<_>>();
+
+        if rank == 0 {
+            self.wait(role, generation, rank, CopyWait::Previous(SOURCE_RELEASED));
+        }
+
+        let outgoing = self.step(role, generation);
+        let join = self.step(role, generation);
+        let source = layout.transformed(0);
+        self.write(outgoing, join, rank, Storage::shared(source.start, source.len()));
+        for warp in arrivals {
+            self.order(warp, join);
+        }
     }
 
     /// Reserves a write through the last producer.
@@ -808,19 +1427,263 @@ impl Graph {
         self.accesses.push(Access { start, end, rank, storage, mode: AccessMode::Accumulate });
     }
 
+    /// Only the leader contributes an arrival, so counting arrivals cannot detect a missing peer copy. Match both
+    /// ranks' writes independently against the layout before ordering the consumers.
+    fn validate_copy_members(&self, protocol: &Protocol, layout: &Layout) -> Result<(), Error> {
+        for (generation, blocks) in self.phases.iter().enumerate() {
+            let check = |signal: Completion, slots: [Option<Range<usize>>; 3]| {
+                let invalid = || Error::Invalid {
+                    message: format!("incomplete copy transaction `{signal:?}` in generation {generation}"),
+                };
+                let producers = &blocks[0][signal.index()].producers;
+                if producers.len() != 2 {
+                    return Err(invalid());
+                }
+                for rank in 0..2 {
+                    let end = producers
+                        .iter()
+                        .copied()
+                        .find(|&id| self.nodes[id].role == Role::Copy(rank) && self.nodes[id].generation == generation)
+                        .ok_or_else(invalid)?;
+                    let writes = self
+                        .accesses
+                        .iter()
+                        .filter(|a| a.end == end && a.rank == rank && !a.storage.tensor && a.mode == AccessMode::Write);
+                    if !writes.map(|a| &a.storage.range).eq(slots.iter().flatten()) {
+                        return Err(invalid());
+                    }
+                }
+                Ok(())
+            };
+            for i in 0..2 {
+                let fixed = (generation == 0 && protocol.first_copy(i))
+                    .then(|| layout.fixed(i)..layout.fixed(i) + layout.fixed_bytes(i));
+                let changing = layout.changing(i)..layout.changing(i) + layout.projection(i, 0).len();
+                let update = protocol.joint_update(i).map(|other| {
+                    let start = layout.update(other.index());
+                    start..start + layout.update_inputs(0)[1].len()
+                });
+                check(Completion::Load(0, i), [fixed, Some(changing), update])?;
+            }
+            if generation == 0
+                && let Some(signal) = protocol.reduction_copy()
+            {
+                check(signal, [Some(layout.right()), None, None])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Check complete physical sum groups, including the last reader. Native accumulation orders successive issues to
+    /// the same destination. Before the common join the reader must acquire its own block's final multicast directly,
+    /// even if another role also waits on that phase.
+    fn validate_initialization(
+        &self,
+        products: &DualProducts,
+        overlapped: bool,
+        precedes: impl Fn(usize, usize) -> bool,
+    ) -> Result<(), Error> {
+        for rank in 0..2 {
+            for (sum, column) in SUM_COLUMNS.into_iter().enumerate() {
+                let invalid = || Error::Invalid {
+                    message: format!(
+                        "sum {sum} on block {rank} requires one complete initialization, ordered \
+                         updates and a final read"
+                    ),
+                };
+                let storage = Storage::tensor(products.placement.column(column), GROUP_COLUMNS);
+                let accesses = self.accesses.iter().filter(|a| a.rank == rank && a.storage.overlaps(&storage));
+                let mut reads = accesses.clone().filter(|a| a.mode == AccessMode::Read);
+                let store = reads.next().ok_or_else(invalid)?;
+                let writes = accesses.filter(|a| a.mode != AccessMode::Read);
+                if reads.next().is_some()
+                    || store.storage.range != storage.range
+                    || self.nodes[store.start].role != Role::Rows(rank)
+                    || self.nodes[store.start].generation != self.count
+                    || writes.clone().count() != self.count.max(1)
+                {
+                    return Err(invalid());
+                }
+
+                if overlapped && self.count != 0 {
+                    let phase = &self.phases[self.count - 1][rank][Completion::Updated(1 - sum).index()];
+                    let [wait] = self.nodes[store.start].predecessors.as_slice() else { return Err(invalid()) };
+                    if self.nodes[*wait].role != Role::Rows(rank)
+                        || self.nodes[*wait].generation != self.count
+                        || !phase.waits.contains(wait)
+                    {
+                        return Err(invalid());
+                    }
+                }
+
+                let mut previous = None;
+                for generation in 0..self.count.max(1) {
+                    let write =
+                        writes.clone().find(|a| self.nodes[a.start].generation == generation).ok_or_else(invalid)?;
+                    let mode = if generation == 0 { AccessMode::Write } else { AccessMode::Accumulate };
+                    if write.mode != mode || write.storage.range != storage.range || !precedes(write.end, store.start) {
+                        return Err(invalid());
+                    }
+                    if self.count == 0 {
+                        if self.nodes[write.start].role != Role::Rows(rank) {
+                            return Err(invalid());
+                        }
+                        continue;
+                    }
+                    let phase = &self.phases[generation][rank][Completion::Updated(1 - sum).index()];
+                    let [arrival] = phase.producers.as_slice() else { return Err(invalid()) };
+                    if self.nodes[write.start].role != Role::Matrix
+                        || previous.is_some_and(|start| !precedes(start, write.start))
+                        || !precedes(write.end, *arrival)
+                        || !precedes(*arrival, store.start)
+                    {
+                        return Err(invalid());
+                    }
+                    previous = Some(write.start);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Each local completion can advance once its row readers have joined. The first payload remains live through the
+    /// late pass, so a later visit must still use the alternate slot. Check the two reads independently of the release
+    /// and let the storage proof check both lifetimes.
+    fn validate_row_releases(
+        &self,
+        products: &DualProducts,
+        protocol: &Protocol,
+        precedes: impl Fn(usize, usize) -> bool,
+    ) -> Result<(), Error> {
+        let rows = protocol.row_copies().unwrap();
+        let Sources::SplitProducts(inputs) = &products.sources else { unreachable!() };
+        let outgoing = inputs.layout().transformed(0);
+        for (generation, blocks) in self.phases.iter().enumerate() {
+            for (rank, signals) in blocks.iter().enumerate() {
+                for (i, ready) in [Completion::Partial(0).index(), SECOND_ROW].into_iter().enumerate() {
+                    let invalid = || Error::Invalid {
+                        message: format!("invalid row release {i} on block {rank} in generation {generation}"),
+                    };
+                    let phase = &signals[SECOND_ROW + 1 + i];
+                    let ([release], [wait]) = (phase.producers.as_slice(), phase.waits.as_slice()) else {
+                        return Err(invalid());
+                    };
+                    let [join] = self.nodes[*release].predecessors.as_slice() else { return Err(invalid()) };
+                    if self.nodes[*release].role != Role::Rows(rank)
+                        || self.nodes[*release].generation != generation
+                        || self.nodes[*wait].role != Role::Copy(rank)
+                        || self.nodes[*wait].generation != (generation + 1).min(self.count - 1)
+                    {
+                        return Err(invalid());
+                    }
+
+                    // The early store ends the first publication. The late publication joins after the outgoing shared
+                    // writes, beyond the packed tensor stores.
+                    let input = self.row_input(products, generation, rows[i]);
+                    let reads = self.accesses.iter().filter(|a| {
+                        a.rank == rank
+                            && a.mode == AccessMode::Read
+                            && !a.storage.tensor
+                            && a.storage.range == input.range
+                            && self.nodes[a.start].generation == generation
+                    });
+                    let acquired = signals[ready].waits[0];
+                    let published = if i == 0 {
+                        reads.clone().any(|a| a.end == *join) && reads.clone().any(|a| precedes(*release, a.start))
+                    } else {
+                        reads.clone().any(|a| precedes(a.end, *join))
+                            && self.accesses.iter().any(|a| {
+                                a.rank == rank
+                                    && a.end == *join
+                                    && a.mode == AccessMode::Write
+                                    && !a.storage.tensor
+                                    && a.storage.range == outgoing
+                            })
+                    };
+                    if !published
+                        || reads.clone().count() != 2 - i
+                        || !reads.clone().all(|a| precedes(acquired, a.start))
+                    {
+                        return Err(invalid());
+                    }
+
+                    if let Some(next) = self.phases.get(generation + 1) {
+                        let copy = next[rank][ready].producers[0];
+                        let [issue] = self.nodes[copy].predecessors.as_slice() else { return Err(invalid()) };
+                        if self.nodes[*issue].predecessors.as_slice() != [*wait] {
+                            return Err(invalid());
+                        }
+                    } else {
+                        // Both final acquisitions must follow the matrix drain, even if no later transfer would make
+                        // reusing a stale phase observable.
+                        let prior =
+                            if i == 0 { protocol.drain().last().ok_or_else(invalid)?.index() } else { SECOND_ROW + 1 };
+                        if !signals[prior]
+                            .waits
+                            .iter()
+                            .any(|&id| self.nodes[id].role == Role::Copy(rank) && precedes(id, *wait))
+                        {
+                            return Err(invalid());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Resolves each wait and proves that every pair of overlapping accesses with a writer is ordered. No edges are
     /// added for conflicts. In particular, a missing wait cannot turn into a valid schedule by visiting the writer
     /// before the reader.
     fn validate(mut self, protocol: &Protocol, products: &DualProducts, summarize: bool) -> Result<Vec<bool>, Error> {
         let invalid = |reason: String| Error::Invalid { message: format!("split-product loop {reason}") };
+        if protocol.grouped_copies() {
+            let Sources::SplitProducts(inputs) = &products.sources else { unreachable!() };
+            self.validate_copy_members(protocol, &inputs.layout())?;
+        }
+        let physical = |slot| {
+            if slot >= SIGNALS { slot as u8 } else { products.placement.slots()[slot] }
+        };
         for (generation, blocks) in self.phases.iter().enumerate() {
             for (rank, signals) in blocks.iter().enumerate() {
                 for (slot, phase) in signals.iter().enumerate() {
-                    if phase.producers.is_empty() && phase.waits.is_empty() {
+                    if let Some(rows) = protocol.row_copies()
+                        && (slot == Completion::Partial(0).index() || slot == SECOND_ROW)
+                    {
+                        let missing = || {
+                            invalid(format!(
+                                "requires one local copy and wait on block {rank} barrier {} generation {generation}",
+                                physical(slot)
+                            ))
+                        };
+                        let ([end], [wait]) = (phase.producers.as_slice(), phase.waits.as_slice()) else {
+                            return Err(missing());
+                        };
+                        let index = rows[usize::from(slot == SECOND_ROW)];
+                        let input = self.row_input(products, generation, index);
+                        if self.nodes[*end].role != Role::Copy(rank)
+                            || self.nodes[*wait].role != Role::Rows(rank)
+                            || self.nodes[*end].generation != generation
+                            || self.nodes[*wait].generation != generation
+                            || !self.accesses.iter().any(|a| {
+                                a.end == *end
+                                    && a.rank == rank
+                                    && a.mode == AccessMode::Write
+                                    && !a.storage.tensor
+                                    && a.storage.range == input.range
+                            })
+                        {
+                            return Err(missing());
+                        }
+                    }
+                    if phase.producers.is_empty() && phase.waits.is_empty() && phase.arrivals == 0 {
                         continue;
                     }
-                    let expected = protocol.arrivals()[slot];
-                    let slot = products.placement.slots()[slot];
+                    if slot >= protocol.signal_count() {
+                        return Err(invalid("uses an unallocated row barrier".into()));
+                    }
+                    let expected = protocol.arrivals().get(slot).copied().unwrap_or(1);
+                    let slot = physical(slot);
                     if phase.arrivals != expected {
                         return Err(invalid(format!(
                             "has {} arrivals on block {rank} barrier {slot} generation {generation}, \
@@ -875,7 +1738,11 @@ impl Graph {
 
         let precedes = |a: usize, b: usize| ancestors[b * words + a / 64] & (1 << (a % 64)) != 0;
 
-        for (issue, signal) in self.inputs {
+        if protocol.row_releases() {
+            self.validate_row_releases(products, protocol, precedes)?;
+        }
+
+        for &(issue, signal) in &self.inputs {
             let generation = self.nodes[issue].generation;
             let producers = &self.phases[generation][0][signal.index()].producers;
             if producers.is_empty() || producers.iter().any(|&producer| !precedes(producer, issue)) {
@@ -887,6 +1754,9 @@ impl Graph {
 
         // An uncommitted product has no path to a role's final action.
         let drained = |end| self.last.iter().flatten().any(|&last| precedes(end, last));
+        if self.additions.iter().any(|&end| !drained(end)) {
+            return Err(invalid("exits with a pending global addition".to_owned()));
+        }
         if self.tensor.iter().any(|&end| !drained(end)) {
             return Err(invalid("exits with a pending matrix operation".to_owned()));
         }
@@ -905,6 +1775,10 @@ impl Graph {
                 let start = products.placement.column(range.start);
                 *range = start..start + range.len();
             }
+        }
+
+        if protocol.initialize_with_updates() {
+            self.validate_initialization(products, protocol.overlapped_stores(), precedes)?;
         }
 
         let shared = self.rows.end;
@@ -947,7 +1821,7 @@ impl Graph {
                         self.nodes[second.start].role == Role::Matrix && second.storage.range.start != reduction
                     }
                     Role::Reduction(_) => true,
-                    Role::Copy(_) | Role::Matrix => false,
+                    Role::Copy(_) | Role::Matrix | Role::Relay => false,
                 };
                 if a.generation == b.generation
                     && first.storage.tensor
@@ -991,7 +1865,7 @@ impl Graph {
         // Once a generation is complete, all consumers must acquire it before the next completion can change parity.
         for (generation, pair) in self.phases.windows(2).enumerate() {
             for rank in 0..2 {
-                for slot in 0..SIGNALS {
+                for slot in 0..protocol.signal_count() {
                     let phase = &pair[0][rank][slot];
                     let next = &pair[1][rank][slot];
                     if !next.producers.is_empty()
@@ -1001,7 +1875,7 @@ impl Graph {
                                 .iter()
                                 .any(|&wait| next.producers.iter().any(|&producer| !precedes(wait, producer))))
                     {
-                        let slot = products.placement.slots()[slot];
+                        let slot = physical(slot);
                         return Err(invalid(format!(
                             "reuses block {rank} barrier {slot} before all waits on generation {generation}",
                         )));
@@ -1040,36 +1914,50 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::bf16;
-    use ryft_kernels::{KernelDefinition, KernelSchedule};
+    use ryft_kernels::{KernelCompiler, KernelCompilerConfiguration, KernelDefinition, KernelSchedule};
     use ryft_mlir::dialects::nvvm::{SharedSpace, Tcgen05FenceKind};
-    use ryft_mlir::{Block, Context, Operation, OperationRef, Region};
+    use ryft_mlir::{Block, Context, Operation, OperationRef, Region, Value};
 
     use crate::kernels::gpu::lowering::dual::scaled::tests::scaled_definition;
     use crate::kernels::gpu::lowering::dual::tests::{
-        cluster_options, mixed_definition, project_definition, project_rows_definition, scaled_projection_definition,
-        target,
+        bounded_rows_definition, cluster_options, fragment_definition, mixed_definition, paired_rows_definition,
+        project_definition, project_rows_definition, scaled_projection_definition, target, terminal_definition,
     };
-    use crate::kernels::gpu::lowering::tests::{Site, thread_sites};
+    use crate::kernels::gpu::lowering::tests::{
+        Site, assert_serializes, evaluate, integer_constant, producer, thread_sites,
+    };
     use crate::kernels::gpu::lowering::{EntrySchedule, Plan};
     use crate::kernels::gpu::scheduling::split_products::SPLIT_PRODUCT_THREADS;
     use crate::kernels::gpu::scheduling::split_products::tests::{drain_mut, issues_mut, replace_first_panel};
-    use crate::kernels::gpu::scheduling::{LoopSchedule, ProductSchedule};
-    use crate::kernels::gpu::tests::{named_operations, operations};
-    use crate::kernels::gpu::{Compiler, GpuExtension};
+    use crate::kernels::gpu::scheduling::{
+        LoopSchedule, LoopWork, MatrixOrder, ProductSchedule, RowPublication, Schedule, SplitProductPlacement,
+        TensorColumn, TensorView, WarpAssignments, WarpLayout, WarpRole, WorkLoop, WorkProduct,
+    };
+    use crate::kernels::gpu::tests::{is_named, named_operations, operations};
+    use crate::kernels::gpu::{Compiler, GpuExtension, Launch, Options};
 
     use super::*;
 
     /// Lists the sites of one thread from the initialization of the barriers to their retirement. The dependency
     /// graph supplies every action of the two issuing warps. The other warps follow the protocol's steps.
-    fn verified_sites(products: &DualProducts, count: usize, rank: usize, thread: usize) -> Vec<Site> {
+    fn verified_sites(
+        products: &DualProducts,
+        count: usize,
+        rank: usize,
+        thread: usize,
+        drain: Option<usize>,
+    ) -> Vec<Site> {
         let protocol = products.protocol.as_ref().unwrap();
         let placement = &products.placement;
+        let roles = products.roles();
+        let row_thread = thread.wrapping_sub(roles.rows.start);
         let layout = match &products.sources {
             Sources::SplitProducts(inputs) => Some(inputs.layout()),
             _ => None,
         };
         let wide = layout.as_ref().is_some_and(Layout::wide);
         let other = |name: &str| Site::Other(name.to_owned());
+        let shared_release = || other("llvm.nvvm.fence.release.sync_restrict.space.cta.scope.cluster");
         let wait = |signal: Completion, generation: usize| Site::Wait {
             barrier: [rank, signal.index()],
             parity: generation % 2,
@@ -1083,28 +1971,50 @@ mod tests {
         if thread == 0 {
             let initialize = |(signal, &arrivals)| Site::Initialize { barrier: [rank, signal], arrivals };
             sites.extend(protocol.arrivals().iter().enumerate().map(initialize));
+            for slot in SIGNALS..protocol.signal_count() {
+                sites.push(Site::Initialize { barrier: [rank, slot], arrivals: 1 });
+            }
             sites.push(other("nvvm.fence.mbarrier.init"));
         }
-        if thread < 128 {
+        if row_thread < 128 && (count == 0 || !protocol.initialize_with_updates()) {
             sites.extend([Site::Fence(Tcgen05FenceKind::After), Site::Fence(Tcgen05FenceKind::Before)]);
         }
         sites.push(Site::Publish(SharedSpace::Cta));
         sites.extend(rendezvous.clone());
 
-        if thread < 256 {
+        if roles.rows.contains(&thread) {
             for generation in 0..count {
                 let mut early = protocol.publishes_early();
                 for &step in protocol.row_steps() {
                     match step {
-                        SplitProductStep::PackProjections if thread < 128 => {
+                        SplitProductStep::PackProjections if row_thread < 128 => {
                             sites.push(Site::Publish(SharedSpace::Cta))
                         }
                         SplitProductStep::StageRows if products.row_copy_bytes != 0 => {
                             sites.push(wait(Completion::Partial(0), generation));
                         }
-                        SplitProductStep::StageRows => sites.push(join(row_join, 256)),
+                        SplitProductStep::StageRows => sites.push(join(row_join, roles.rows.len())),
                         SplitProductStep::Acquire(signal) => {
-                            sites.extend([wait(signal, generation), Site::Fence(Tcgen05FenceKind::After)]);
+                            if protocol.fragment_join() != FragmentJoin::Shared || signal != Completion::Projected(1) {
+                                sites.extend([wait(signal, generation), Site::Fence(Tcgen05FenceKind::After)]);
+                            }
+
+                            if protocol.row_copies().is_some() && signal == Completion::Projected(1) {
+                                sites.push(Site::Wait {
+                                    barrier: [rank, SECOND_ROW],
+                                    parity: generation % 2,
+                                    cluster: true,
+                                });
+                            }
+
+                            if protocol.fragment_columns().is_some() {
+                                continue;
+                            }
+
+                            if wide && rank == 0 && signal == Completion::Projected(1) && generation > 0 {
+                                sites.push(wait(SOURCE_RELEASED, generation - 1));
+                            }
+
                             if signal == Completion::Projected(1)
                                 && protocol.advances_second_projection()
                                 && generation > 0
@@ -1115,21 +2025,92 @@ mod tests {
                                 ]);
                             }
                         }
-                        SplitProductStep::PublishRows => {
+                        SplitProductStep::PublishRows if !early && protocol.fragment_columns().is_some() => {
+                            for stage in 0..2 {
+                                if protocol.fragment_join() != FragmentJoin::Shared {
+                                    sites.extend([
+                                        Site::Fence(Tcgen05FenceKind::Before),
+                                        join(row_join, roles.rows.len()),
+                                    ]);
+                                }
+
+                                if stage == 0 && generation > 0 {
+                                    sites.extend([
+                                        wait(Completion::Reduced, generation - 1),
+                                        Site::Fence(Tcgen05FenceKind::After),
+                                    ]);
+                                }
+                            }
+
                             sites.push(Site::Fence(Tcgen05FenceKind::Before));
+
+                            if row_thread.is_multiple_of(32) {
+                                sites.push(shared_release());
+                                sites
+                                    .push(Site::Arrive { barrier: [0, Completion::Partial(1).index()], relaxed: true });
+                            }
+
+                            if rank == 0 && generation > 0 {
+                                sites.push(wait(SOURCE_RELEASED, generation - 1));
+                            }
+
+                            sites.extend([
+                                Site::Fence(Tcgen05FenceKind::Before),
+                                Site::Publish(SharedSpace::Cta),
+                                join(row_join, roles.rows.len()),
+                            ]);
+
+                            if protocol.row_releases() && row_thread == 0 {
+                                sites.push(Site::Arrive { barrier: [rank, SECOND_ROW + 2], relaxed: false });
+                            }
+                        }
+                        SplitProductStep::PublishRows => {
+                            if protocol.reader_handoff() {
+                                let release = early && generation > 0;
+                                if release && protocol.release_by_warp() {
+                                    sites.push(Site::Fence(Tcgen05FenceKind::Before));
+                                    if row_thread.is_multiple_of(32) {
+                                        sites.push(shared_release());
+                                        sites.push(Site::Arrive { barrier: [0, READERS_DONE.index()], relaxed: true });
+                                    }
+                                }
+
+                                sites.extend([Site::Fence(Tcgen05FenceKind::Before), join(row_join, roles.rows.len())]);
+
+                                if release && !protocol.release_by_warp() && row_thread == 0 {
+                                    sites.push(Site::Arrive { barrier: [0, READERS_DONE.index()], relaxed: false });
+                                }
+                            }
+
+                            if early && protocol.fragment_join() == FragmentJoin::Shared {
+                                sites.extend([
+                                    wait(Completion::Projected(1), generation),
+                                    Site::Fence(Tcgen05FenceKind::After),
+                                ]);
+                            }
+
+                            sites.push(Site::Fence(Tcgen05FenceKind::Before));
+
                             if !wide || !early {
                                 let space = if layout.is_some() { SharedSpace::Cta } else { SharedSpace::Cluster };
                                 sites.push(Site::Publish(space));
                             }
-                            sites.push(join(row_join, 256));
+
+                            sites.push(join(row_join, roles.rows.len()));
+
+                            if protocol.row_releases() && row_thread == 0 {
+                                sites.push(Site::Arrive { barrier: [rank, SECOND_ROW + 1], relaxed: false });
+                            }
+
                             early = false;
                         }
-                        SplitProductStep::Exchange if thread == 128 => {
+                        SplitProductStep::Exchange if row_thread == 128 => {
                             let layout = layout.as_ref().unwrap();
                             let [source, destination] = [1 - rank, rank].map(|rank| layout.quadrant(rank));
                             let bytes = source.len();
                             let received = Completion::Received.index();
                             let peer = 1 - rank;
+
                             sites.extend([
                                 Site::Expect { barrier: [rank, received], bytes },
                                 Site::Exchange {
@@ -1139,29 +2120,50 @@ mod tests {
                                     bytes,
                                 },
                             ]);
+
                             if !wide {
                                 sites.push(wait(Completion::Received, generation));
                             }
                         }
+                        SplitProductStep::Arrive(Completion::Partial(1)) if protocol.fragment_columns().is_some() => {}
                         SplitProductStep::Arrive(Completion::Ready) if wide => {}
                         SplitProductStep::Arrive(signal) => {
                             let sender = if layout.is_some() && signal == Completion::Ready { 128 } else { 0 };
-                            if thread == sender {
-                                sites.push(Site::Arrive { barrier: [0, signal.index()] });
+                            if row_thread == sender {
+                                if wide {
+                                    sites.push(shared_release());
+                                }
+                                sites.push(Site::Arrive { barrier: [0, signal.index()], relaxed: wide });
                             }
                         }
                         _ => {}
                     }
                 }
             }
-        } else if thread < 384 {
-            let issuer = thread == 256;
+        } else if roles.reductions.contains(&thread) {
+            let issuer = thread == roles.reductions.start;
             for generation in 0..count {
-                if wide && issuer {
-                    sites.push(wait(Completion::Received, generation));
-                    sites.push(Site::Arrive { barrier: [0, Completion::Ready.index()] });
-                }
                 sites.extend([wait(Completion::Reduced, generation), Site::Fence(Tcgen05FenceKind::After)]);
+                if products.contiguous {
+                    sites.push(Site::Fence(Tcgen05FenceKind::Before));
+                    sites.push(join(reduction_join, roles.reductions.len()));
+                    if issuer {
+                        sites.push(shared_release());
+                        sites.push(Site::Arrive { barrier: [0, Completion::Released.index()], relaxed: true });
+                    }
+                    for group in 0..GROUPS {
+                        sites.push(Site::Publish(SharedSpace::Cta));
+                        sites.push(join(reduction_join, roles.reductions.len()));
+                        if issuer {
+                            let slot = layout.as_ref().unwrap().exchange().end + group % SLOTS * BYTES;
+                            sites.push(Site::Contiguous { slot, bytes: BYTES });
+                            sites.push(other("nvvm.cp.async.bulk.commit.group"));
+                            sites.push(Site::ReleaseStores { remaining: SLOTS - 1 });
+                        }
+                        sites.push(join(reduction_join, roles.reductions.len()));
+                    }
+                    continue;
+                }
                 let paired = products.sources.paired_reduction();
                 let mut staged = false;
                 for &step in protocol.reduction_steps() {
@@ -1171,9 +2173,13 @@ mod tests {
                             if paired && issuer {
                                 sites.push(Site::WaitStores { reads_only: true });
                             }
-                            sites.push(join(reduction_join, 128));
+                            sites.push(join(reduction_join, roles.reductions.len()));
                             if issuer {
-                                sites.push(Site::Arrive { barrier: [0, Completion::Released.index()] });
+                                if wide {
+                                    sites.push(shared_release());
+                                }
+                                let barrier = [0, Completion::Released.index()];
+                                sites.push(Site::Arrive { barrier, relaxed: wide });
                             }
                         }
                         SplitProductStep::Reduce(_) => {
@@ -1186,9 +2192,12 @@ mod tests {
                                 if issuer {
                                     sites.push(Site::WaitStores { reads_only: true });
                                 }
-                                sites.push(join(reduction_join, 128));
+                                sites.push(join(reduction_join, roles.reductions.len()));
                             }
-                            sites.extend([Site::Publish(SharedSpace::Cta), join(reduction_join, 128)]);
+                            sites.extend([
+                                Site::Publish(SharedSpace::Cta),
+                                join(reduction_join, roles.reductions.len()),
+                            ]);
                             if issuer {
                                 let reduce = other("llvm.nvvm.cp.async.bulk.tensor.reduce.tile.3d");
                                 sites.extend(std::iter::repeat_n(reduce, if paired { 4 } else { 2 }));
@@ -1202,15 +2211,22 @@ mod tests {
             if issuer {
                 sites.push(Site::WaitStores { reads_only: false });
             }
-            sites.push(join(reduction_join, 128));
+            sites.push(join(reduction_join, roles.reductions.len()));
+        } else if wide && rank == 1 && thread == 32 * roles.relay {
+            for generation in 0..count {
+                sites.push(wait(Completion::Received, generation));
+                sites.push(shared_release());
+                sites.push(Site::Arrive { barrier: [0, Completion::Ready.index()], relaxed: true });
+                sites.push(Site::Arrive { barrier: [0, SOURCE_RELEASED.index()], relaxed: false });
+            }
         } else if count != 0 {
             let graph = protocol.graph(products, count);
-            let copies = thread == 32 * placement.copy_warp();
+            let copies = thread == 32 * roles.copy;
             for (index, node) in graph.nodes.iter().enumerate() {
                 let active = if copies {
                     node.role == Role::Copy(rank)
                 } else {
-                    node.role == Role::Matrix && rank == 0 && thread == 32 * placement.matrix_warp()
+                    node.role == Role::Matrix && rank == 0 && thread == 32 * roles.matrix
                 };
                 if !active {
                     continue;
@@ -1245,7 +2261,7 @@ mod tests {
                 let column = |access: &Access| placement.column(access.storage.range.start);
                 if copies {
                     if let &[barrier] = arrivals.as_slice() {
-                        if barrier[1] == Completion::Partial(0).index() {
+                        if barrier[1] == Completion::Partial(0).index() || barrier[1] == SECOND_ROW {
                             let bytes = accesses.iter().map(|access| access.storage.range.len()).sum();
                             sites.push(Site::Expect { barrier, bytes });
                         } else if rank == 0 {
@@ -1284,29 +2300,95 @@ mod tests {
             }
         }
 
-        sites.extend(rendezvous);
-        if thread < 256 {
-            sites.extend([Site::Fence(Tcgen05FenceKind::After), Site::Fence(Tcgen05FenceKind::Before)]);
+        let finish_sums = |sites: &mut Vec<Site>| {
+            if !roles.rows.contains(&thread) {
+                return;
+            }
+            if !protocol.overlapped_stores() {
+                sites.push(Site::Fence(Tcgen05FenceKind::After));
+            }
+            for sum in protocol.stores() {
+                if protocol.overlapped_stores() {
+                    if count != 0 {
+                        sites.push(wait(Completion::Updated(1 - sum), count - 1));
+                    }
+                    sites.push(Site::Fence(Tcgen05FenceKind::After));
+                }
+                if matches!(products.updates[sum].output, SumOutput::Add(_)) {
+                    sites.push(Site::Publish(SharedSpace::Cta));
+                    sites.push(join(row_join, roles.rows.len()));
+                    if row_thread.is_multiple_of(128) {
+                        for panel in 0..2 {
+                            let bytes = TILE_BYTES / 2;
+                            let slot = layout.as_ref().unwrap().fixed(panel) + row_thread / 128 * bytes;
+                            sites.push(Site::Contiguous { slot, bytes });
+                        }
+                        sites.push(other("nvvm.cp.async.bulk.commit.group"));
+                        sites.push(Site::WaitStores { reads_only: false });
+                    }
+                    sites.push(join(row_join, roles.rows.len()));
+                }
+            }
+            sites.push(Site::Fence(Tcgen05FenceKind::Before));
+        };
+        if protocol.overlapped_stores() {
+            finish_sums(&mut sites);
+        }
+        if let Some(active) = drain {
+            if thread >= active {
+                sites.push(Site::Exit);
+                return sites;
+            }
+            sites.push(join(0, active));
+            sites.extend_from_slice(&rendezvous[1..]);
+        } else {
+            sites.extend(rendezvous);
+        }
+        if !protocol.overlapped_stores() {
+            finish_sums(&mut sites);
         }
         if thread == 0 {
-            sites.extend((0..SIGNALS).map(|signal| Site::Retire { barrier: [rank, signal] }));
+            sites.extend((0..protocol.signal_count()).map(|signal| Site::Retire { barrier: [rank, signal] }));
         }
         sites
     }
 
     /// Compares every synchronizing operation of each thread role with the sequence that the proof covers.
     #[track_caller]
-    fn assert_emits_verified_sites<Extension: GpuExtension>(definition: &KernelDefinition<Extension>) {
-        let kernel = definition.verify().unwrap();
-        let target = target();
+    fn assert_emits_verified_sites<Extension: GpuExtension>(
+        definition: &KernelDefinition<Extension>,
+        schedule: &KernelSchedule,
+    ) {
         let options = cluster_options(SPLIT_PRODUCT_THREADS)
             .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
-        let schedule = KernelSchedule::new();
-        let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+        check_sites(definition, schedule, options, 2);
+    }
+
+    /// Checks that the emitted sites match the verified protocol with the default drain.
+    fn check_sites<Extension: GpuExtension>(
+        definition: &KernelDefinition<Extension>,
+        schedule: &KernelSchedule,
+        options: Options,
+        maximum: usize,
+    ) {
+        check_drain(definition, schedule, options, maximum, None)
+    }
+
+    /// Checks synchronization for every participating thread, including the requested drain.
+    fn check_drain<Extension: GpuExtension>(
+        definition: &KernelDefinition<Extension>,
+        schedule: &KernelSchedule,
+        options: Options,
+        maximum: usize,
+        drain: Option<usize>,
+    ) {
+        let kernel = definition.verify().unwrap();
+        let target = target();
+        let plan = Plan::new(&kernel, &target, &options, schedule).unwrap();
         let EntrySchedule::Dual(products) = plan.entry else { panic!("expected split products") };
 
         let context = Context::new();
-        let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+        let module = Compiler.module(&context, &kernel, &target, &options, schedule).unwrap();
         let [launch] = named_operations(&module, "gpu.launch");
         let body = launch.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
         let steps = body.operations().unwrap().collect::<Result<Vec<_>, _>>().unwrap();
@@ -1326,20 +2408,26 @@ mod tests {
             .operand_value(1)
             .unwrap();
 
+        let signals = products.protocol.as_ref().unwrap().signal_count();
+        let mut slots = products.placement.slots().to_vec();
+        slots.extend((SIGNALS..signals).map(|slot| slot as u8));
+
         // These are all trip counts of the test kernels. Two iterations use both parities and both slot permutations.
-        for count in 0..=2 {
+        for count in 0..=maximum {
             for rank in 0..2 {
-                for index in [0, 32, 128, 256, 288, 384, 385, 416, 417] {
+                let threads =
+                    products.warp_layout.as_ref().map_or(SPLIT_PRODUCT_THREADS as usize, |l| l.threads_per_block());
+                for index in (0..threads).step_by(32).flat_map(|start| [start, start + 1]) {
                     let sites = thread_sites(
                         body,
                         &steps[first..=last],
                         rank,
                         index,
-                        products.bytes() - 8 * SIGNALS,
-                        products.placement.slots(),
+                        products.bytes() - 8 * signals,
+                        &slots,
                         Some((limit, count)),
                     );
-                    let expected = verified_sites(&products, count, rank, index);
+                    let expected = verified_sites(&products, count, rank, index, drain);
                     assert_eq!(sites, expected, "thread {index} of block {rank} with {count} iterations");
                 }
             }
@@ -1357,15 +2445,1107 @@ mod tests {
         products
     }
 
+    /// Issue the two projections of the next iteration before the current reduction.
+    fn advanced_order(step: &WorkLoop<'_>) -> MatrixOrder {
+        advance_before(step, &step.body().only_reduction().unwrap().product().unwrap())
+    }
+
+    /// A reduction may store the product through a transposed view.
+    fn advance_before(step: &WorkLoop<'_>, reduction: &WorkProduct<'_>) -> MatrixOrder {
+        let body = step.body();
+        MatrixOrder::new(step, |issuer| {
+            issuer.wait(Completion::Staged(0))?;
+            issuer.wait(Completion::Transformed)?;
+            issuer.product(&body.update(1)?.product(), 0)?;
+            issuer.wait_previous(Completion::Released)?;
+            issuer.advance(&body.product(0)?)?;
+            issuer.wait(Completion::Staged(1))?;
+            issuer.wait(Completion::Partial(1))?;
+            issuer.product(&body.update(0)?.product(), 0)?;
+            issuer.advance(&body.product(1)?)?;
+            issuer.wait(Completion::Ready)?;
+            issuer.product(reduction, 0)?;
+            issuer.commit(Completion::Reduced)
+        })
+        .unwrap()
+    }
+
+    /// Dropping one warp, either pre-overwrite wait, or a reader join must invalidate the proof.
+    fn check_fragment_dependencies(products: &DualProducts) {
+        let protocol = products.protocol.as_ref().unwrap();
+        let signal = Completion::Partial(1).index();
+        let warps = products.roles().rows.len() / 32;
+        assert_eq!(protocol.arrivals()[signal], 2 * warps);
+        for rank in 0..2 {
+            let role = Role::Rows(rank);
+            let mut graph = protocol.graph(products, 3);
+            let phase = &mut graph.phases[1][0][signal];
+            assert_eq!(phase.producers.iter().filter(|&&id| graph.nodes[id].role == role).count(), warps);
+            let missing = phase.producers.iter().position(|&id| graph.nodes[id].role == role).unwrap();
+            phase.producers.remove(missing);
+            phase.arrivals -= 1;
+            let error = graph.validate(protocol, products, false).unwrap_err();
+            assert!(error.to_string().contains("arrivals"), "{error}");
+
+            let mut graph = protocol.graph(products, 3);
+            let phase = &mut graph.phases[0][rank][Completion::Reduced.index()];
+            phase.waits.retain(|&id| graph.nodes[id].role != role);
+            let error = graph.validate(protocol, products, false).unwrap_err();
+            assert!(error.to_string().contains("unordered"), "{error}");
+
+            // Delay the read until the final row step. The first store would then overwrite unread columns.
+            for column in products.projection_columns() {
+                let mut graph = protocol.graph(products, 2);
+                let read = graph
+                    .accesses
+                    .iter()
+                    .find(|access| {
+                        access.mode == AccessMode::Read
+                            && access.rank == rank
+                            && access.storage.tensor
+                            && access.storage.range == (column..column + 32)
+                            && graph.nodes[access.start].role == role
+                    })
+                    .unwrap()
+                    .end;
+                for node in &mut graph.nodes {
+                    node.predecessors.retain(|&id| id != read);
+                }
+                let last = graph.last[role.index()].unwrap();
+                graph.order(read, last);
+                let error = graph.validate(protocol, products, false).unwrap_err();
+                assert!(error.to_string().contains("unordered"), "{error}");
+            }
+
+            // Keep the arrival count but release every warp of this block before the second store has completed.
+            let mut graph = protocol.graph(products, 2);
+            let column = products.projection_columns()[1];
+            let store = graph
+                .accesses
+                .iter()
+                .find(|access| {
+                    access.mode == AccessMode::Write
+                        && access.rank == rank
+                        && access.storage.tensor
+                        && access.storage.range == (column..column + 32)
+                        && graph.nodes[access.start].role == role
+                })
+                .unwrap()
+                .start;
+            for &id in &graph.phases[0][0][signal].producers {
+                if graph.nodes[id].role == role {
+                    graph.nodes[id].predecessors = vec![store];
+                }
+            }
+            let error = graph.validate(protocol, products, false).unwrap_err();
+            assert!(error.to_string().contains("unordered"), "{error}");
+        }
+
+        let mut graph = protocol.graph(products, 3);
+        graph.phases[0][0][SOURCE_RELEASED.index()].waits.clear();
+        let error = graph.validate(protocol, products, false).unwrap_err();
+        assert!(error.to_string().contains("unordered"), "{error}");
+    }
+
+    /// Move both groups of row warps away from the first thread of the block.
+    fn fragment_layout() -> WarpLayout {
+        WarpLayout::new(|roles| {
+            roles.assign(WarpRole::Reduction, 0..4)?;
+            roles.assign(WarpRole::Rows, 4..12)?;
+            roles.assign(WarpRole::Matrix, 12..13)?;
+            roles.assign(WarpRole::Copy, 13..14)?;
+            roles.assign(WarpRole::Relay, 14..15)?;
+            roles.assign(WarpRole::Reserve, 15..16)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn test_protocol_contiguous_reduction() {
+        let options = cluster_options(SPLIT_PRODUCT_THREADS)
+            .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
+        let schedule = KernelSchedule::new();
+        let definition = fragment_definition::<256, 128, 4, 1>();
+        let kernel = definition.verify().unwrap();
+        let plan = Plan::new(&kernel, &target(), &options, &schedule).unwrap();
+        let EntrySchedule::Dual(products) = plan.entry else { panic!("expected split products") };
+        assert!(products.contiguous);
+        assert!(products.reduction().is_none());
+        let protocol = products.protocol.as_ref().unwrap();
+        protocol.validate(&products, i32::MAX as usize, true).unwrap();
+        check_sites(&definition, &schedule, options.clone(), 4);
+        for invalid in [
+            fragment_definition::<256, 128, 4, 2>(),
+            fragment_definition::<256, 128, 4, 3>(),
+            fragment_definition::<256, 128, 4, 4>(),
+        ] {
+            assert!(Plan::new(&invalid.verify().unwrap(), &target(), &options, &schedule).is_err());
+        }
+
+        // Remove the source wait preceding first reuse, then the one preceding loop wrap. A final drain cannot
+        // substitute for either of these reader dependencies.
+        for rank in 0..2 {
+            for index in [0, GROUPS - SLOTS] {
+                let mut graph = protocol.graph(&products, 2);
+                let read = graph
+                    .accesses
+                    .iter()
+                    .filter(|access| {
+                        access.rank == rank
+                            && !access.storage.tensor
+                            && access.mode == AccessMode::Read
+                            && graph.nodes[access.start].role == Role::Reduction(rank)
+                    })
+                    .nth(index)
+                    .unwrap()
+                    .end;
+                for node in &mut graph.nodes {
+                    if node.predecessors.len() > 1 {
+                        node.predecessors.retain(|&before| before != read);
+                    }
+                }
+                let reason = graph.validate(protocol, &products, false).unwrap_err();
+                assert!(reason.to_string().contains("unordered"), "{reason}");
+            }
+        }
+        let mut graph = protocol.graph(&products, 2);
+        let last = *graph.additions.last().unwrap();
+        for node in &mut graph.nodes {
+            node.predecessors.retain(|&before| before != last);
+        }
+        let reason = graph.validate(protocol, &products, false).unwrap_err();
+        assert!(reason.to_string().contains("pending global addition"), "{reason}");
+    }
+
+    #[test]
+    fn test_protocol_terminal_accumulations() {
+        let options = cluster_options(SPLIT_PRODUCT_THREADS)
+            .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
+        let schedule = KernelSchedule::new();
+        let valid = terminal_definition::<0>();
+        let kernel = valid.verify().unwrap();
+        let plan = Plan::new(&kernel, &target(), &options, &schedule).unwrap();
+        let EntrySchedule::Dual(products) = plan.entry else { panic!("expected split products") };
+        let protocol = products.protocol.as_ref().unwrap();
+        protocol.validate(&products, i32::MAX as usize, true).unwrap();
+        check_sites(&valid, &schedule, options, 4);
+        // A missing wait before the second sum risks overwriting the first source. Redirect that dependency to the final
+        // wait so the launch still drains all global writes on exit.
+        let mut graph = protocol.graph(&products, 2);
+        let waits = graph.additions.len();
+        let first = graph.additions[waits - 4];
+        let last = graph.additions[waits - 1];
+        for node in &mut graph.nodes {
+            node.predecessors.retain(|&before| before != first);
+            if node.predecessors.contains(&last) {
+                node.predecessors.push(first);
+            }
+        }
+        let reason = graph.validate(protocol, &products, false).unwrap_err();
+        assert!(reason.to_string().contains("unordered"), "{reason}");
+
+        let mut graph = protocol.graph(&products, 2);
+        let last = *graph.additions.last().unwrap();
+        for node in &mut graph.nodes {
+            node.predecessors.retain(|&before| before != last);
+        }
+        let reason = graph.validate(protocol, &products, false).unwrap_err();
+        assert!(reason.to_string().contains("pending global addition"), "{reason}");
+    }
+
+    #[test]
+    fn test_protocol_projection_read_release() {
+        let definition = bounded_rows_definition::<256, 128, 8>();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let first = body.product(0).unwrap();
+        let second = body.product(1).unwrap();
+        let plan = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default())
+            .unwrap()
+            .with_matrix_order(advanced_order(&step))
+            .unwrap()
+            .with_row_fragments([&first, &second], 32)
+            .unwrap()
+            .with_projection_read_release(&first)
+            .unwrap();
+        let options = cluster_options(512).with_warp_layout(fragment_layout()).with_loop_schedule(plan);
+        let schedule = KernelSchedule::new();
+        let plan = Plan::new(&kernel, &target(), &options, &schedule).unwrap();
+        let EntrySchedule::Dual(products) = plan.entry else { panic!("expected split products") };
+        let protocol = products.protocol.as_ref().unwrap();
+        assert!(protocol.release_by_warp());
+        assert!(protocol.order().contains("first projection read release per warp"));
+        assert_eq!(protocol.arrivals()[READERS_DONE.index()], 16);
+        protocol.validate(&products, i32::MAX as usize, true).unwrap();
+        assert!(protocol.validate(&products, 2, false).is_err());
+        let incomplete = WarpLayout::new(|roles| {
+            roles.assign(WarpRole::Reduction, 0..4)?;
+            roles.assign(WarpRole::Rows, 4..11)?;
+            roles.assign(WarpRole::Matrix, 11..12)?;
+            roles.assign(WarpRole::Copy, 12..13)?;
+            roles.assign(WarpRole::Reserve, 13..16)
+        })
+        .unwrap();
+        assert!(products.validate_warps(&incomplete).is_err());
+
+        // With n visits there are n - 1 reader releases. The final reduction has no future readers. The first release
+        // and the first reuse of its parity must each cover all warps of both ranks.
+        let graph = protocol.graph(&products, 4);
+        let slot = READERS_DONE.index();
+        for (generation, blocks) in graph.phases.iter().enumerate() {
+            let phase = &blocks[0][slot];
+            assert_eq!(phase.waits.len(), usize::from(generation < 3));
+            assert_eq!(phase.arrivals, if generation < 3 { 16 } else { 0 });
+            assert_eq!(phase.producers.len(), phase.arrivals);
+            for rank in 0..2 {
+                let mut readers = Vec::new();
+                for &signal in &phase.producers {
+                    if graph.nodes[signal].role != Role::Rows(rank) {
+                        continue;
+                    }
+                    let [read] = graph.nodes[signal].predecessors[..] else { panic!("expected one warp") };
+                    assert!(!readers.contains(&read));
+                    readers.push(read);
+                    assert_eq!(graph.nodes[read].generation, generation + 1);
+                    let columns = graph
+                        .accesses
+                        .iter()
+                        .filter(|access| access.end == read && access.storage.tensor && access.mode == AccessMode::Read)
+                        .map(|access| access.storage.range.start - products.projection_columns()[0])
+                        .collect::<Vec<_>>();
+                    let offset = if readers.len() <= 4 { 0 } else { 32 };
+                    assert_eq!(columns, [offset, offset + 64]);
+                }
+                assert_eq!(readers.len(), phase.arrivals / 2);
+            }
+        }
+        for generation in [0, 2] {
+            let mut graph = protocol.graph(&products, 4);
+            graph.phases[generation][0][slot].waits.clear();
+            assert!(graph.validate(protocol, &products, false).is_err());
+
+            for rank in 0..2 {
+                let mut graph = protocol.graph(&products, 4);
+                let phase = &mut graph.phases[generation][0][slot];
+                let index = phase.producers.iter().position(|&id| graph.nodes[id].role == Role::Rows(rank)).unwrap();
+                let signal = phase.producers.remove(index);
+                phase.arrivals -= 1;
+                let error = graph.validate(protocol, &products, false).unwrap_err();
+                assert!(error.to_string().contains("arrivals"), "{error}");
+
+                // Crediting a neighbor twice leaves the same count but one warp's upper columns unprotected.
+                let mut graph = protocol.graph(&products, 4);
+                let phase = &mut graph.phases[generation][0][slot];
+                phase.producers[index] = phase.producers[index + 1];
+                let error = graph.validate(protocol, &products, false).unwrap_err();
+                assert!(error.to_string().contains("unordered"), "{error}");
+
+                // Preserve the count but signal before this warp's reads finish. Keep the reads ordered before the
+                // packed store so that only the reduction can race them.
+                let mut graph = protocol.graph(&products, 4);
+                let read = graph.nodes[signal].predecessors[0];
+                let join = graph.nodes.iter().position(|node| node.predecessors.contains(&signal)).unwrap();
+                graph.nodes[signal].predecessors[0] = graph.nodes[read].predecessors[0];
+                graph.order(read, join);
+                let error = graph.validate(protocol, &products, false).unwrap_err();
+                assert!(error.to_string().contains("unordered"), "{error}");
+
+                // The matrix acquire cannot protect destructive writes from the other row warps.
+                let mut graph = protocol.graph(&products, 4);
+                graph.nodes[join].predecessors.retain(|&id| id != signal);
+                let error = graph.validate(protocol, &products, false).unwrap_err();
+                assert!(error.to_string().contains("unordered"), "{error}");
+            }
+        }
+
+        check_sites(&definition, &schedule, options.clone(), 8);
+        let context = Context::new();
+        let module = Compiler.module(&context, &kernel, &target(), &options, &schedule).unwrap();
+        // Both warp signals need a full mask after the tensor fence. The first one must fall after both loads and
+        // before the first packed store, regardless of the generated arithmetic.
+        let [read, update] = named_operations(&module, "nvvm.bar.warp.sync");
+        for sync in [read, update] {
+            let mask = integer_constant(sync.operand_value(0).unwrap());
+            assert_eq!(mask as u32, u32::MAX);
+        }
+        let operations = operations(&module);
+        let index = |op| operations.iter().position(|&current| current == op).unwrap();
+        let loads = named_operations::<7>(&module, "nvvm.tcgen05.ld");
+        let stores = named_operations::<8>(&module, "nvvm.tcgen05.st");
+        assert!(index(loads[1]) < index(read) && index(read) < index(stores[4]));
+        assert!(index(stores[7]) < index(update));
+    }
+
+    #[test]
+    fn test_protocol_row_fragments() {
+        let definition = bounded_rows_definition::<256, 128, 8>();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let first = body.product(0).unwrap();
+        let second = body.product(1).unwrap();
+        let order = advanced_order(&step);
+        let layout = fragment_layout();
+        let placement = SplitProductPlacement::sharing_reduction(0, |pins| {
+            pins.tensor(TensorView::Projection(0), TensorColumn::new(384)?)?;
+            pins.tensor(TensorView::Projection(1), TensorColumn::new(0)?)?;
+            pins.tensor(TensorView::Sum(0), TensorColumn::new(128)?)?;
+            pins.tensor(TensorView::Sum(1), TensorColumn::new(256)?)
+        })
+        .unwrap();
+        let plan = Schedule::split_products(&step, RowPublication::Early, placement)
+            .unwrap()
+            .with_matrix_order(order)
+            .unwrap();
+        let schedule = KernelSchedule::new();
+        let options = cluster_options(512).with_warp_layout(layout);
+        let update = body.update(1).unwrap().product();
+        for pair in [[&second, &first], [&first, &update]] {
+            let wrong = options.clone().with_loop_schedule(plan.clone().with_row_fragments(pair, 32).unwrap());
+            let error = Plan::new(&kernel, &target(), &wrong, &schedule).err().unwrap();
+            assert!(error.to_string().contains("both projections in publication order"), "{error}");
+        }
+        let ordinary =
+            Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
+        let wrong = options.clone().with_loop_schedule(ordinary.with_row_fragments([&first, &second], 32).unwrap());
+        let error = Plan::new(&kernel, &target(), &wrong, &schedule).err().unwrap();
+        assert!(error.to_string().contains("advancing both dense"), "{error}");
+
+        let plan = plan.with_row_fragments([&first, &second], 32).unwrap();
+        let masked = options.clone().with_loop_schedule(plan.clone().with_projection_mask(&first).unwrap());
+        let error = Plan::new(&kernel, &target(), &masked, &schedule).err().unwrap();
+        assert!(error.to_string().contains("masking requires a single-use projection"), "{error}");
+
+        let joined = options.clone().with_loop_schedule(plan.clone().with_fragment_read_joins().unwrap());
+        let options = options.with_loop_schedule(plan);
+        let plan = Plan::new(&kernel, &target(), &options, &schedule).unwrap();
+        let EntrySchedule::Dual(products) = plan.entry else { panic!("expected split products") };
+        let protocol = products.protocol.as_ref().unwrap();
+        assert_eq!(protocol.fragment_columns(), Some(32));
+        assert_eq!(protocol.fragment_join(), FragmentJoin::AfterEvaluation);
+        assert!(!protocol.release_by_warp());
+        assert_eq!(protocol.arrivals()[READERS_DONE.index()], 2);
+        assert!(protocol.order().contains("32-column row fragments"));
+        protocol.validate(&products, i32::MAX as usize, true).unwrap();
+        let error = protocol.validate(&products, 2, false).unwrap_err();
+        assert!(error.to_string().contains("row fragments require dependency verification"), "{error}");
+        check_fragment_dependencies(&products);
+        check_sites(&definition, &schedule, options.clone(), 8);
+
+        // Check every transfer in both stages of both projections, including after displacement of the row warps.
+        let context = Context::new();
+        let module = Compiler.module(&context, &kernel, &target(), &options, &schedule).unwrap();
+        let immediate = Compiler.module(&context, &kernel, &target(), &joined, &schedule).unwrap();
+        check_sites(&definition, &schedule, joined, 8);
+        // Only the second projection needs a shared input here. Each join still separates the tensor load from the
+        // destructive store, even when the shared input moves past the join.
+        for (variant, expected) in [(&module, ["shared", "tensor", "join"]), (&immediate, ["tensor", "join", "shared"])]
+        {
+            let stores = named_operations::<8>(variant, "nvvm.tcgen05.st");
+            let ops = operations(variant);
+            let index = |op| ops.iter().position(|&current| current == op).unwrap();
+            for stage in 0..2 {
+                let span = &ops[index(stores[5 + stage]) + 1..index(stores[6 + stage])];
+                let mut order = Vec::new();
+                for op in span {
+                    if is_named(op, "llvm.load") {
+                        order.push("shared");
+                    } else if is_named(op, "nvvm.tcgen05.ld") {
+                        order.push("tensor");
+                    } else if is_named(op, "llvm.nvvm.barrier.cta.sync.count") && order.contains(&"tensor") {
+                        order.push("join");
+                    }
+                }
+                assert_eq!(order, expected);
+            }
+        }
+        // The representative lane may arrive only after all lanes have fenced both stores.
+        let [sync] = named_operations(&module, "nvvm.bar.warp.sync");
+        let mask = integer_constant(sync.operand_value(0).unwrap());
+        assert_eq!(mask as u32, u32::MAX);
+        let [launch] = named_operations(&module, "gpu.launch");
+        let block = launch.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+        let thread = block.argument(3).unwrap().as_ref();
+        let loads = named_operations::<7>(&module, "nvvm.tcgen05.ld");
+        let stores = named_operations::<8>(&module, "nvvm.tcgen05.st");
+        for warp in 0..4 {
+            let address = |operation: OperationRef<'_, '_, '_>, group: usize| {
+                let lane = group * 128 + warp * 32;
+                evaluate(operation.operand_value(0).unwrap(), vec![(thread, lane)]) - ((warp * 32) << 16)
+            };
+            for (group, reads, writes) in [
+                (1, [384, 448, 0, 64, 448, 128, 256], [128, 192, 256, 320, 384, 416, 0, 32]),
+                (2, [416, 480, 32, 96, 448, 192, 320], [128, 192, 256, 320, 400, 432, 16, 48]),
+            ] {
+                for (i, &op) in loads.iter().enumerate() {
+                    assert_eq!(address(op, if i == 4 { 0 } else { group }), reads[i]);
+                }
+                for (i, &op) in stores.iter().enumerate() {
+                    assert_eq!(address(op, if i < 4 { 1 } else { group }), writes[i]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_protocol_overlapped_stores() {
+        let definition = terminal_definition::<0>();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let plan = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default())
+            .unwrap()
+            .with_matrix_order(advance_before(&step, &body.product(4).unwrap()))
+            .unwrap()
+            .with_row_fragments([&body.product(0).unwrap(), &body.product(1).unwrap()], 32)
+            .unwrap()
+            .initialize_with_updates([&body.update(0).unwrap().product(), &body.update(1).unwrap().product()])
+            .unwrap()
+            .with_overlapped_stores()
+            .unwrap();
+        let options = cluster_options(512).with_warp_layout(fragment_layout()).with_loop_schedule(plan);
+        let schedule = KernelSchedule::new();
+        let plan = Plan::new(&kernel, &target(), &options, &schedule).unwrap();
+        let EntrySchedule::Dual(products) = plan.entry else { panic!("expected split products") };
+        let protocol = products.protocol.as_ref().unwrap();
+        assert!(protocol.overlapped_stores());
+        assert_eq!(protocol.stores(), [1, 0]);
+        assert!(protocol.validate(&products, 1, false).is_err());
+        for bound in [0, 1, 3, i32::MAX as usize] {
+            protocol.validate(&products, bound, true).unwrap();
+        }
+        check_sites(&definition, &schedule, options, 4);
+
+        // Each row group needs its own final acquisition. The copy warp still waits on the same signal, including at
+        // the first wrap, so an exit drain alone cannot detect this.
+        for count in [1, 3] {
+            for rank in 0..2 {
+                for slot in 0..2 {
+                    let mut graph = protocol.graph(&products, count);
+                    let phase = &mut graph.phases[count - 1][rank][Completion::Updated(slot).index()];
+                    let total = phase.waits.len();
+                    phase.waits.retain(|&id| graph.nodes[id].role != Role::Rows(rank));
+                    assert_eq!(phase.waits.len() + 1, total);
+                    let reason = graph.validate(protocol, &products, false).unwrap_err();
+                    assert!(reason.to_string().contains("final read"), "{reason}");
+                }
+            }
+        }
+
+        // The final reduction still reads its right input. Using it for the first staging panel would require an
+        // additional dependency despite the completed update.
+        let Sources::SplitProducts(inputs) = &products.sources else { unreachable!() };
+        let mut graph = protocol.graph(&products, 3);
+        let panel = graph
+            .accesses
+            .iter_mut()
+            .find(|a| {
+                !a.storage.tensor && a.mode == AccessMode::Write && graph.nodes[a.start].generation == graph.count
+            })
+            .unwrap();
+        panel.storage.range = inputs.layout().right();
+        let reason = graph.validate(protocol, &products, false).unwrap_err();
+        assert!(reason.to_string().contains("unordered"), "{reason}");
+
+        let mut graph = protocol.graph(&products, 3);
+        let last = *graph.additions.last().unwrap();
+        for node in &mut graph.nodes {
+            node.predecessors.retain(|&before| before != last);
+        }
+        let reason = graph.validate(protocol, &products, false).unwrap_err();
+        assert!(reason.to_string().contains("pending global addition"), "{reason}");
+
+        let direct = split_products(bounded_rows_definition::<256, 128, 4>());
+        let mut invalid = direct.protocol.as_ref().unwrap().clone();
+        invalid.configure_initialization();
+        invalid.enable_overlapped_stores().unwrap();
+        assert!(invalid.validate(&direct, 1, true).is_err());
+        let terminal = split_products(terminal_definition::<0>());
+        let mut invalid = terminal.protocol.as_ref().unwrap().clone();
+        invalid.enable_overlapped_stores().unwrap();
+        assert!(invalid.validate(&terminal, 1, true).is_err());
+    }
+
+    #[test]
+    fn test_protocol_initialize_with_updates() {
+        let definition = bounded_rows_definition::<256, 128, 4>();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let placement = SplitProductPlacement::sharing_reduction(0, |pins| {
+            pins.tensor(TensorView::Projection(0), TensorColumn::new(384)?)?;
+            pins.tensor(TensorView::Projection(1), TensorColumn::new(0)?)?;
+            pins.tensor(TensorView::Sum(0), TensorColumn::new(128)?)?;
+            pins.tensor(TensorView::Sum(1), TensorColumn::new(256)?)
+        })
+        .unwrap();
+        let plan = Schedule::split_products(&step, RowPublication::Early, placement)
+            .unwrap()
+            .with_matrix_order(advanced_order(&step))
+            .unwrap()
+            .with_row_fragments([&body.product(0).unwrap(), &body.product(1).unwrap()], 32)
+            .unwrap();
+        let clear = cluster_options(512).with_warp_layout(fragment_layout()).with_loop_schedule(plan.clone());
+        let plan = plan
+            .initialize_with_updates([&body.update(0).unwrap().product(), &body.update(1).unwrap().product()])
+            .unwrap();
+        let schedule = KernelSchedule::new();
+        let options = cluster_options(512).with_warp_layout(fragment_layout()).with_loop_schedule(plan);
+        let key = |options: &Options| {
+            let target = target();
+            let report = Compiler.report(&kernel, &target, options, &schedule);
+            Compiler.code_generation_key(&target, options, &report).unwrap()
+        };
+        assert_ne!(key(&clear), key(&options));
+        let plan = Plan::new(&kernel, &target(), &options, &schedule).unwrap();
+        let EntrySchedule::Dual(products) = plan.entry else { panic!("expected split products") };
+        let protocol = products.protocol.as_ref().unwrap();
+        assert!(protocol.initialize_with_updates());
+        assert!(protocol.validate(&products, 2, false).is_err());
+        for bound in [0, 1, i32::MAX as usize] {
+            protocol.validate(&products, bound, true).unwrap();
+        }
+        check_sites(&definition, &schedule, options.clone(), 4);
+
+        // The site trace groups the K slices of one product. Check its actual predicate on each slice, including the
+        // third visit where a parity test would overwrite the sum again.
+        let context = Context::new();
+        let module = Compiler.module(&context, &kernel, &target(), &options, &schedule).unwrap();
+        let updates = named_operations::<16>(&module, "llvm.nvvm.tcgen05.mma.tensor");
+        for (slot, product) in updates.as_chunks::<8>().0.iter().enumerate() {
+            for (slice, op) in product.iter().enumerate() {
+                let iteration = op.parent_block().unwrap().unwrap().argument(0).unwrap().as_ref();
+                let dst = evaluate(op.operand_value(0).unwrap(), vec![]);
+                assert_eq!(dst, products.placement.column(SUM_COLUMNS[1 - slot]));
+                for visit in 0..4 {
+                    let enabled = evaluate(op.operand_value(4).unwrap(), vec![(iteration, visit)]);
+                    assert_eq!(enabled != 0, slice != 0 || visit != 0);
+                }
+            }
+        }
+
+        // The four zero stores are still present under the empty-loop guard. Check their addresses against the same
+        // physical groups that the matrix instructions write.
+        let [launch] = named_operations(&module, "gpu.launch");
+        let block = launch.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+        let thread = block.argument(3).unwrap().as_ref();
+        let stores = named_operations::<8>(&module, "nvvm.tcgen05.st");
+        for (i, op) in stores[..4].iter().enumerate() {
+            let dst = evaluate(op.operand_value(0).unwrap(), vec![(thread, products.roles().rows.start)]);
+            assert_eq!(dst, products.placement.column(i * 64));
+            let value = producer(op.operand_value(1).unwrap());
+            assert_eq!(value.name().as_str(), Ok("vector.broadcast"));
+            assert_eq!(integer_constant(value.operand_value(0).unwrap()), 0);
+        }
+
+        for rank in 0..2 {
+            for (sum, column) in SUM_COLUMNS.into_iter().enumerate() {
+                let destination = |a: &Access| a.rank == rank && a.storage.tensor && a.storage.range.start == column;
+                let mut empty = protocol.graph(&products, 0);
+                empty.accesses.retain(|a| !destination(a) || a.mode != AccessMode::Write);
+                assert!(empty.validate(protocol, &products, false).is_err());
+
+                for (generation, mode) in [(0, AccessMode::Accumulate), (1, AccessMode::Write)] {
+                    let mut graph = protocol.graph(&products, 3);
+                    let write = graph
+                        .accesses
+                        .iter_mut()
+                        .find(|a| destination(a) && graph.nodes[a.start].generation == generation)
+                        .unwrap();
+                    write.mode = mode;
+                    assert!(graph.validate(protocol, &products, false).is_err());
+                }
+                let mut graph = protocol.graph(&products, 2);
+                let write = graph.accesses.iter_mut().find(|a| destination(a)).unwrap();
+                write.storage.range.end -= 1;
+                assert!(graph.validate(protocol, &products, false).is_err());
+
+                let mut graph = protocol.graph(&products, 2);
+                graph.phases[1][rank][Completion::Updated(1 - sum).index()].waits.clear();
+                assert!(graph.validate(protocol, &products, false).is_err());
+            }
+        }
+
+        let narrow = split_products(project_definition::<128>());
+        let mut invalid = narrow.protocol.as_ref().unwrap().clone();
+        invalid.configure_initialization();
+        assert!(invalid.validate(&narrow, 1, true).is_err());
+    }
+
+    #[test]
+    fn test_protocol_row_copies() {
+        let definition = paired_rows_definition();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let first = body.product(0).unwrap();
+        let second = body.product(1).unwrap();
+        let plan = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default())
+            .unwrap()
+            .with_matrix_order(advanced_order(&step))
+            .unwrap()
+            .with_joint_copy(&second, &body.update(1).unwrap().product())
+            .unwrap()
+            .with_row_fragments([&first, &second], 32)
+            .unwrap()
+            .with_row_copies([&body.load(2).unwrap(), &body.load(3).unwrap()])
+            .unwrap();
+        let released = plan.clone().with_row_releases().unwrap();
+        let shared = released.clone().with_shared_fragment_join().unwrap();
+        let schedule = KernelSchedule::new();
+
+        // Each fragment adds its own offsets before packing. Only the shared join moves the second fragment's
+        // additions ahead of the first packed store. The four initial stores clear the two sums.
+        for (choice, interleaved) in [(released.clone(), true), (shared.clone(), false)] {
+            let options = cluster_options(512).with_warp_layout(fragment_layout()).with_loop_schedule(choice);
+            let context = Context::new();
+            let module = Compiler.module(&context, &kernel, &target(), &options, &schedule).unwrap();
+            let stores = named_operations::<8>(&module, "nvvm.tcgen05.st");
+            let ops = operations(&module);
+            let index = |op| ops.iter().position(|&current| current == op).unwrap();
+            let adds = |slice: &[_]| slice.iter().any(|op| is_named(op, "arith.addf"));
+            assert!(adds(&ops[index(stores[3]) + 1..index(stores[4])]));
+            assert_eq!(adds(&ops[index(stores[4]) + 1..index(stores[5])]), interleaved);
+        }
+
+        let options = cluster_options(512).with_warp_layout(fragment_layout()).with_loop_schedule(plan);
+        let plan = Plan::new(&kernel, &target(), &options, &schedule).unwrap();
+        let EntrySchedule::Dual(products) = plan.entry else { panic!("expected split products") };
+        let protocol = products.protocol.as_ref().unwrap();
+        assert_eq!(protocol.row_copies(), Some([0, 1]));
+        assert_eq!(protocol.signal_count(), SIGNALS + 1);
+        for bound in [0, 1, i32::MAX as usize] {
+            protocol.validate(&products, bound, true).unwrap();
+        }
+        assert!(protocol.validate(&products, 2, false).is_err());
+        check_sites(&definition, &schedule, options, 7);
+
+        let mut duplicate = protocol.clone();
+        duplicate.configure_rows([1, 1]);
+        assert!(duplicate.validate(&products, 1, true).is_err());
+
+        let graph = protocol.graph(&products, 4);
+        let row_slots = [Completion::Partial(0).index(), SECOND_ROW];
+        for rank in 0..2 {
+            for (i, slot) in row_slots.into_iter().enumerate() {
+                for (generation, blocks) in graph.phases.iter().enumerate() {
+                    let projected = &blocks[0][Completion::Load(0, i).index()];
+                    let transfer =
+                        *projected.producers.iter().find(|&&id| graph.nodes[id].role == Role::Copy(rank)).unwrap();
+                    let row = &blocks[rank][slot];
+                    let start = graph.nodes[row.producers[0]].predecessors[0];
+                    let mut previous = graph.nodes[start].predecessors[0];
+                    if generation != 0 {
+                        let release = &graph.phases[generation - 1][rank][Completion::Updated(i).index()];
+                        assert_eq!(release.waits, [previous]);
+                        previous = graph.nodes[previous].predecessors[0];
+                    }
+                    assert_eq!(previous, graph.nodes[transfer].predecessors[0]);
+                }
+
+                // The final phase must be acquired even when no later copy reuses it.
+                let mut graph = protocol.graph(&products, 3);
+                graph.phases[2][rank][slot].waits.clear();
+                assert!(graph.validate(protocol, &products, false).is_err());
+
+                // The projection's completion alone cannot protect the local barrier's parity.
+                let mut graph = protocol.graph(&products, 3);
+                graph.phases[0][rank][Completion::Updated(i).index()].waits.clear();
+                assert!(graph.validate(protocol, &products, false).is_err());
+            }
+
+            // The early transfer can overlap the late pass of the previous iteration. A store into the previous slot
+            // would race a possible second read of the first input.
+            let mut graph = protocol.graph(&products, 2);
+            let end = graph.phases[1][rank][row_slots[0]].producers[0];
+            let start = graph.nodes[end].predecessors[0];
+            graph.write(start, end, rank, graph.row_input(&products, 0, 0));
+            let error = graph.validate(protocol, &products, false).unwrap_err();
+            assert!(error.to_string().contains("unordered"), "{error}");
+        }
+
+        let options = cluster_options(512).with_warp_layout(fragment_layout()).with_loop_schedule(released);
+        let plan = Plan::new(&kernel, &target(), &options, &schedule).unwrap();
+        let EntrySchedule::Dual(released) = plan.entry else { panic!("expected split products") };
+        let protocol = released.protocol.as_ref().unwrap();
+        assert!(protocol.row_releases());
+        assert_eq!(protocol.signal_count(), SIGNALS + 3);
+        assert_eq!(released.bytes(), products.bytes() + 16);
+        for bound in [0, 1, i32::MAX as usize] {
+            protocol.validate(&released, bound, true).unwrap();
+        }
+        for rank in 0..2 {
+            for signal in [SECOND_ROW + 1, SECOND_ROW + 2] {
+                for generation in 0..3 {
+                    let mut graph = protocol.graph(&released, 3);
+                    graph.phases[generation][rank][signal].waits.clear();
+                    assert!(graph.validate(protocol, &released, false).is_err());
+                    let mut graph = protocol.graph(&released, 3);
+                    graph.phases[generation][rank][signal].producers.clear();
+                    assert!(graph.validate(protocol, &released, false).is_err());
+                }
+            }
+            // Releasing the first completion does not permit overwriting its payload.
+            let mut graph = protocol.graph(&released, 2);
+            let end = graph.phases[1][rank][row_slots[0]].producers[0];
+            let start = graph.nodes[end].predecessors[0];
+            graph.write(start, end, rank, graph.row_input(&released, 0, 0));
+            assert!(graph.validate(protocol, &released, false).is_err());
+        }
+        check_sites(&definition, &schedule, options, 7);
+
+        let options = cluster_options(512).with_warp_layout(fragment_layout()).with_loop_schedule(shared);
+        let plan = Plan::new(&kernel, &target(), &options, &schedule).unwrap();
+        let EntrySchedule::Dual(shared) = plan.entry else { panic!("expected split products") };
+        let protocol = shared.protocol.as_ref().unwrap();
+        assert_eq!(protocol.fragment_join(), FragmentJoin::Shared);
+        for bound in [0, 1, i32::MAX as usize] {
+            protocol.validate(&shared, bound, true).unwrap();
+        }
+        check_sites(&definition, &schedule, options, 7);
+
+        // Neither a late statistic nor an earlier publication substitutes for the second projection's acquire.
+        for rank in 0..2 {
+            for generation in 0..3 {
+                for slot in [Completion::Projected(1).index(), SECOND_ROW] {
+                    let mut graph = protocol.graph(&shared, 3);
+                    graph.phases[generation][rank][slot].waits.retain(|&id| graph.nodes[id].role != Role::Rows(rank));
+                    assert!(graph.validate(protocol, &shared, false).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_protocol_copy_transactions() {
+        let definition = bounded_rows_definition::<256, 128, 8>();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let plan = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
+        let options = cluster_options(SPLIT_PRODUCT_THREADS)
+            .with_loop_schedule(plan.with_matrix_order(advanced_order(&step)).unwrap());
+        let schedule = KernelSchedule::new();
+        let plan = Plan::new(&kernel, &target(), &options, &schedule).unwrap();
+        let EntrySchedule::Dual(products) = plan.entry else { panic!("expected split products") };
+        let original = products.protocol.as_ref().unwrap();
+        for (first, joint) in [([true, false], [None, None]), ([false; 2], [None, Some(0)])] {
+            let mut protocol = original.clone();
+            protocol.configure_copies(first, joint, false).unwrap();
+            protocol.validate(&products, i32::MAX as usize, true).unwrap();
+            assert!(protocol.validate(&products, 2, false).is_err());
+        }
+
+        let mut protocol = original.clone();
+        protocol.configure_copies([true; 2], [None, Some(0)], true).unwrap();
+        for bound in [0, 1, i32::MAX as usize] {
+            protocol.validate(&products, bound, true).unwrap();
+        }
+        let right = protocol.reduction_copy().unwrap();
+        let joint = Completion::Load(0, 1);
+        assert_eq!(right, Completion::Staged(0));
+        assert_eq!(protocol.update_completion(0), joint);
+        assert_eq!(protocol.update_completion(1), Completion::Staged(1));
+
+        let graph = protocol.graph(&products, 4);
+        for (generation, blocks) in graph.phases.iter().enumerate() {
+            let initial = usize::from(generation == 0);
+            assert_eq!(blocks[0][right.index()].arrivals, initial);
+            assert_eq!(blocks[0][right.index()].waits.len(), initial);
+            for rank in 0..2 {
+                let producer = |signal: Completion| {
+                    *blocks[0][signal.index()]
+                        .producers
+                        .iter()
+                        .find(|&&i| graph.nodes[i].role == Role::Copy(rank))
+                        .unwrap()
+                };
+                let bytes = |signal| {
+                    let end = producer(signal);
+                    graph
+                        .accesses
+                        .iter()
+                        .filter(|a| a.end == end && a.rank == rank && a.mode == AccessMode::Write)
+                        .map(|a| 2 * a.storage.range.len())
+                        .sum::<usize>()
+                };
+                assert_eq!(bytes(Completion::Load(0, 0)), 32768 + 65536 * initial);
+                assert_eq!(bytes(joint), 65536 + 65536 * initial);
+                if generation == 0 {
+                    assert_eq!(bytes(right), 65536);
+                }
+
+                // The local row transfer still starts immediately after the joint copy issues.
+                let rows = &blocks[rank][Completion::Partial(0).index()];
+                assert_eq!(rows.arrivals, 1);
+                let row_start = graph.nodes[rows.producers[0]].predecessors[0];
+                let joint_start = graph.nodes[producer(joint)].predecessors[0];
+                assert_eq!(graph.nodes[row_start].predecessors, [joint_start]);
+            }
+        }
+
+        // A cropped panel has a valid individual byte count but does not cover the selected destination.
+        let mut cropped = protocol.clone();
+        let panel = cropped.projections()[0].matrix().panel([32, 128]);
+        replace_first_panel(&mut cropped, panel, 2 * panel.bytes());
+        let error = cropped.validate(&products, 1, true).unwrap_err();
+        assert!(matches!(error, Error::Synchronization(SynchronizationError::Copy { .. })));
+
+        // The peer contributes no arrival count. A missing member must still invalidate the transaction.
+        let mut graph = protocol.graph(&products, 3);
+        let phase = &graph.phases[1][0][joint.index()];
+        let peer = *phase.producers.iter().find(|&&i| graph.nodes[i].role == Role::Copy(1)).unwrap();
+        let update = graph.accesses.iter().rposition(|access| access.end == peer).unwrap();
+        graph.accesses.remove(update);
+        let error = graph.validate(&protocol, &products, false).unwrap_err();
+        assert!(error.to_string().contains("incomplete copy transaction"), "{error}");
+
+        let mut graph = protocol.graph(&products, 3);
+        graph.phases[0][0][right.index()].waits.clear();
+        let error = graph.validate(&protocol, &products, false).unwrap_err();
+        assert!(error.to_string().contains("before acquiring"), "{error}");
+
+        // Acquiring the projection alone does not free the update's destination on either rank.
+        for rank in 0..2 {
+            let mut graph = protocol.graph(&products, 3);
+            let phase = &mut graph.phases[0][rank][Completion::Updated(0).index()];
+            phase.waits.retain(|&id| graph.nodes[id].role != Role::Copy(rank));
+            assert!(graph.validate(&protocol, &products, false).is_err());
+        }
+    }
+
+    #[test]
+    fn test_protocol_advanced_projections() {
+        let definition = bounded_rows_definition::<256, 128, 8>();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let plan = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
+        let order = advanced_order(&step);
+        let options =
+            cluster_options(SPLIT_PRODUCT_THREADS).with_loop_schedule(plan.with_matrix_order(order.clone()).unwrap());
+        let schedule = KernelSchedule::new();
+        let plan = Plan::new(&kernel, &target(), &options, &schedule).unwrap();
+        let EntrySchedule::Dual(products) = plan.entry else { panic!("expected split products") };
+        let protocol = products.protocol.as_ref().unwrap();
+        assert!(protocol.reader_handoff());
+        assert_eq!(products.packed_offset(), 0);
+        assert_eq!(products.reduction_column(), products.projection_columns()[0] + 64);
+        protocol.validate(&products, i32::MAX as usize, true).unwrap();
+        check_sites(&definition, &schedule, options.clone(), 8);
+        let assign = |layout: &mut WarpAssignments, reversed: bool| {
+            layout.assign(WarpRole::Reduction, 0..4)?;
+            layout.assign(WarpRole::Rows, 4..12)?;
+            layout.assign(WarpRole::Matrix, if reversed { 13..14 } else { 12..13 })?;
+            layout.assign(WarpRole::Copy, if reversed { 12..13 } else { 13..14 })?;
+            layout.assign(WarpRole::Relay, 14..15)?;
+            layout.assign(WarpRole::Reserve, 15..16)
+        };
+        let plan_for = |reversed: bool, idle: Option<u16>| {
+            WarpLayout::new(|layout| {
+                assign(layout, reversed)?;
+                match idle {
+                    None => Ok(()),
+                    // SAFETY: This test inspects the compiled layout without launching it.
+                    Some(0) => unsafe { layout.registers([136, 136, 136, 104]) },
+                    Some(idle) => {
+                        let mut limits = [136; 16];
+                        limits[12..15].fill(104);
+                        limits[15] = idle;
+                        // SAFETY: The test never executes the non-uniform request, which violates the PTX contract.
+                        unsafe { layout.experimental_warp_registers(128, limits) }
+                    }
+                }
+            })
+            .unwrap()
+        };
+        for reversed in [false, true] {
+            let layout = plan_for(reversed, None);
+            let options = options
+                .clone()
+                .with_launch(
+                    Launch::new(layout.threads_per_block() as u32).unwrap().with_blocks_per_cluster(2).unwrap(),
+                )
+                .with_warp_layout(layout);
+            check_sites(&definition, &schedule, options, 8);
+        }
+        for idle in [0, 104, 24] {
+            let requested = options
+                .clone()
+                .with_launch(Launch::new(512).unwrap().with_blocks_per_cluster(2).unwrap())
+                .with_warp_layout(plan_for(false, Some(idle)));
+            check_drain(&definition, &schedule, requested.clone(), 8, Some(480));
+            let context = Context::new();
+            let module = Compiler.module(&context, &kernel, &target(), &requested, &schedule).unwrap();
+            assert!(module.verify().unwrap());
+            let [launch] = named_operations(&module, "gpu.launch");
+            let [_] = named_operations(&module, "nvvm.exit");
+            let mut requests = Vec::new();
+            let mut joins = 0;
+            let mut drains = 0;
+            for op in operations(&module) {
+                match op.name().as_str().unwrap() {
+                    "nvvm.setmaxregister" => {
+                        requests.push(op.integer_attribute("regCount").unwrap().signless_value());
+                        let parent = op.parent_operation().unwrap().unwrap();
+                        assert_eq!(parent.name().as_str(), Ok("scf.if"));
+                        let path = op.parent_block().unwrap().unwrap();
+                        let children = path.operations().unwrap().map(Result::unwrap).collect::<Vec<_>>();
+                        assert_eq!(children[0], op);
+                        if requests.last() == Some(&24) {
+                            assert_eq!(children.len(), 3);
+                            assert_eq!(children[1].name().as_str(), Ok("nvvm.exit"));
+                        } else {
+                            assert!(children.iter().any(|child| child.name().as_str() == Ok("scf.if")));
+                        }
+                    }
+                    "llvm.call_intrinsic"
+                        if op.string_attribute("intrin").unwrap().string().as_str()
+                            == Ok("llvm.nvvm.barrier.cta.sync.count") =>
+                    {
+                        if integer_constant(op.operand_value(0).unwrap()) == 0 {
+                            assert_eq!(integer_constant(op.operand_value(1).unwrap()), 480);
+                            drains += 1;
+                        }
+                    }
+                    name if name.starts_with("nvvm.cluster.") || name == "gpu.barrier" => {
+                        assert_eq!(op.parent_operation().unwrap().unwrap(), launch);
+                        joins += 1;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(joins > 0);
+            assert_eq!(drains, 3);
+            assert_eq!(requests, if idle == 24 { vec![136, 104, 24] } else { vec![136, 104] });
+            assert_serializes(&module);
+        }
+        // Rows span two different budgets. Redistribute before the common setup instead of selecting the path of the
+        // first row warp for the entire role.
+        let layout = WarpLayout::new(|layout| {
+            assign(layout, false)?;
+            // SAFETY: Emit and inspect the module without launching it.
+            unsafe { layout.registers([136, 144, 128, 104]) }
+        })
+        .unwrap();
+        let fallback = options
+            .clone()
+            .with_launch(Launch::new(512).unwrap().with_blocks_per_cluster(2).unwrap())
+            .with_warp_layout(layout);
+        check_sites(&definition, &schedule, fallback.clone(), 8);
+        let context = Context::new();
+        let module = Compiler.module(&context, &kernel, &target(), &fallback, &schedule).unwrap();
+        let before_setup = operations(&module)
+            .into_iter()
+            .take_while(|op| op.name().as_str() != Ok("gpu.barrier"))
+            .filter(|op| op.name().as_str() == Ok("nvvm.setmaxregister"))
+            .map(|op| op.integer_attribute("regCount").unwrap().signless_value())
+            .collect::<Vec<_>>();
+        assert_eq!(before_setup, [136, 144, 104]);
+
+        // Displace every group and put the second projection below the first. The reduction must occupy the upper half
+        // released by the first projection, regardless of physical order.
+        let pinned = |alias, issuer| {
+            let placement = SplitProductPlacement::sharing_reduction(alias, |pins| {
+                pins.matrix_warp(issuer)?;
+                pins.tensor(TensorView::Projection(0), TensorColumn::new(384)?)?;
+                pins.tensor(TensorView::Projection(1), TensorColumn::new(0)?)?;
+                pins.tensor(TensorView::Sum(0), TensorColumn::new(128)?)?;
+                pins.tensor(TensorView::Sum(1), TensorColumn::new(256)?)
+            })
+            .unwrap();
+            let plan = Schedule::split_products(&step, RowPublication::Early, placement).unwrap();
+            cluster_options(512)
+                .with_warp_layout(plan_for(false, None))
+                .with_loop_schedule(plan.with_matrix_order(order.clone()).unwrap())
+        };
+        let relocated = pinned(0, 12);
+        let plan = Plan::new(&kernel, &target(), &relocated, &schedule).unwrap();
+        let EntrySchedule::Dual(moved) = plan.entry else { panic!("expected split products") };
+        assert!(moved.placement(0).contains("sums at [128, 256], projections at [384, 0], reduction at 448"));
+        let proof = moved.protocol.as_ref().unwrap();
+        proof.validate(&moved, i32::MAX as usize, true).unwrap();
+        assert!(proof.validate(&moved, 2, false).is_err());
+        check_sites(&definition, &schedule, relocated.clone(), 8);
+        let context = Context::new();
+        let module = Compiler.module(&context, &kernel, &target(), &relocated, &schedule).unwrap();
+        let [launch] = named_operations(&module, "gpu.launch");
+        let block = launch.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+        let thread = block.argument(3).unwrap().as_ref();
+        // Check every emitted tensor memory transfer separately from the matrix and barrier sites. The first four
+        // stores clear the sums. The reduction uses the load between rows and outputs.
+        let loads = named_operations::<8>(&module, "nvvm.tcgen05.ld");
+        let stores = named_operations::<6>(&module, "nvvm.tcgen05.st");
+        for warp in 0..4 {
+            let address = |operation: OperationRef<'_, '_, '_>, group: usize| {
+                let lane = group * 128 + warp * 32;
+                evaluate(operation.operand_value(0).unwrap(), vec![(thread, lane)]) - ((warp * 32) << 16)
+            };
+            for (group, reads, writes) in [
+                (1, [384, 0, 16, 32, 48, 448, 128, 256], [128, 192, 256, 320, 384, 0]),
+                (2, [448, 64, 80, 96, 112, 448, 192, 320], [128, 192, 256, 320, 416, 32]),
+            ] {
+                for (i, &op) in loads.iter().enumerate() {
+                    assert_eq!(address(op, if i == 5 { 0 } else { group }), reads[i]);
+                }
+                for (i, &op) in stores.iter().enumerate() {
+                    assert_eq!(address(op, if i < 4 { 1 } else { group }), writes[i]);
+                }
+            }
+        }
+        for (invalid, reason) in [
+            (pinned(1, 12), "matrix order requires reduction storage in projection 0"),
+            (pinned(0, 13), "warp assignments conflict with the pinned issuer warps"),
+        ] {
+            let error = Plan::new(&kernel, &target(), &invalid, &schedule).err().unwrap();
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+        let misaligned = WarpLayout::new(|layout| {
+            layout.assign(WarpRole::Matrix, 0..1)?;
+            layout.assign(WarpRole::Rows, 1..9)?;
+            layout.assign(WarpRole::Reduction, 9..13)?;
+            layout.assign(WarpRole::Copy, 13..14)?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(products.validate_warps(&misaligned).is_err());
+
+        let mut graph = protocol.graph(&products, 2);
+        graph.phases[0][0][READERS_DONE.index()].waits.clear();
+        assert!(graph.validate(protocol, &products, false).is_err());
+        let mut graph = protocol.graph(&products, 3);
+        graph.phases[0][0][Completion::Released.index()].waits.clear();
+        assert!(graph.validate(protocol, &products, false).is_err());
+        for rank in 0..2 {
+            let mut graph = protocol.graph(&products, 3);
+            let phase = &mut graph.phases[0][rank][Completion::Reduced.index()];
+            phase.waits.retain(|&i| graph.nodes[i].role != Role::Rows(rank));
+            assert!(graph.validate(protocol, &products, false).is_err());
+        }
+    }
+
     #[test]
     fn test_protocol_graph_emitted_sites() {
-        assert_emits_verified_sites(&project_definition::<128>());
-        assert_emits_verified_sites(&project_definition::<256>());
-        assert_emits_verified_sites(&project_definition::<512>());
-        assert_emits_verified_sites(&project_rows_definition::<256, 128>());
-        assert_emits_verified_sites(&mixed_definition::<bf16>());
-        assert_emits_verified_sites(&scaled_projection_definition());
-        assert_emits_verified_sites(&scaled_definition::<0>());
+        let schedule = KernelSchedule::new();
+        assert_emits_verified_sites(&project_definition::<128>(), &schedule);
+        assert_emits_verified_sites(&project_definition::<256>(), &schedule);
+        assert_emits_verified_sites(&project_definition::<512>(), &schedule);
+        assert_emits_verified_sites(&mixed_definition::<bf16>(), &schedule);
+        assert_emits_verified_sites(&scaled_projection_definition(), &schedule);
+        assert_emits_verified_sites(&scaled_definition::<0>(), &schedule);
+
+        // Exercise both copy orders with row prefetch, then the compact layout with synchronous row staging.
+        let wide = project_rows_definition::<256, 128>();
+        assert_emits_verified_sites(&wide, &schedule);
+        for limit in [220 * 1024, 200 * 1024] {
+            assert_emits_verified_sites(&wide, &KernelSchedule::new().with_maximum_scratch_bytes(limit));
+        }
     }
 
     #[test]
@@ -1577,6 +3757,31 @@ mod tests {
         graph.phases[0][0][Completion::Received.index()].waits.clear();
         let error = graph.validate(&protocol, &products, false).unwrap_err();
         let expected = "split-product loop exits with a pending `Rows(1)` access";
+        assert!(matches!(error, Error::Invalid { message } if message == expected));
+
+        let mut graph = protocol.graph(&products, 1);
+        graph.phases[0][1][Completion::Received.index()].waits.clear();
+        let error = graph.validate(&protocol, &products, false).unwrap_err();
+        let expected = "split-product loop exits with a pending `Rows(0)` access";
+        assert!(matches!(error, Error::Invalid { message } if message == expected));
+
+        // Publication of the destination does not retire the source. The leader needs the full release both before
+        // writing its next outgoing quadrant and before invalidating the last barrier.
+        let mut graph = protocol.graph(&products, 2);
+        graph.phases[0][0][SOURCE_RELEASED.index()].waits.clear();
+        let error = graph.validate(&protocol, &products, false).unwrap_err();
+        let Sources::SplitProducts(inputs) = &products.sources else { unreachable!() };
+        let source = inputs.layout().transformed(0);
+        let expected = format!(
+            "split-product loop has unordered `Rows(0)` and `Rows(0)` accesses to block 0 shared bytes \
+             `{source:?}` at generations 1 and 0",
+        );
+        assert!(matches!(error, Error::Invalid { message } if message == expected));
+
+        let mut graph = protocol.graph(&products, 1);
+        graph.phases[0][0][SOURCE_RELEASED.index()].waits.clear();
+        let error = graph.validate(&protocol, &products, false).unwrap_err();
+        let expected = "split-product loop exits with a pending `Rows(0)` access";
         assert!(matches!(error, Error::Invalid { message } if message == expected));
 
         // The second projection overwrites the preceding reduction. The first iteration has no columns to reclaim.

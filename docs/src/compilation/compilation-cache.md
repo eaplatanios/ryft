@@ -83,10 +83,12 @@ thresholds before trying the next experiment.
 | Setting | Effect |
 |---|---|
 | [`SessionBuilder::disk_cache(cache)`](../api/ryft_xla/sessions/struct.SessionBuilder.html#method.disk_cache) | Writes new executables through to `cache` and restores them from it. |
-| [`SessionBuilder::disk_cache_from_env()`](../api/ryft_xla/sessions/struct.SessionBuilder.html#method.disk_cache_from_env) | Opens the directory in `RYFT_COMPILATION_CACHE_DIR` when the session is built, or keeps the cache in memory when the variable is unset. A directory that cannot be opened makes `build` return `Error::Io`. |
+| [`SessionBuilder::disk_cache_from_env()`](../api/ryft_xla/sessions/struct.SessionBuilder.html#method.disk_cache_from_env) | Opens the directory in `RYFT_COMPILATION_CACHE_DIR` when the session is built, or keeps the cache in memory when neither directory is set. An invalid location or a remote directory without a local one makes `build` return `Error::Io`. |
 | [`DiskCache::open(directory)`](../api/ryft/struct.DiskCache.html#method.open) | Creates the directory if needed. The cache has no size limit. |
 | [`DiskCache::with_max_bytes(directory, bytes)`](../api/ryft/struct.DiskCache.html#method.with_max_bytes) or `RYFT_COMPILATION_CACHE_MAX_BYTES` | Evicts the least recently used entries after a write that brings the cache above `bytes`. Reads and writes both count as uses. |
 | [`DiskCache::with_write_thresholds(duration, size)`](../api/ryft/struct.DiskCache.html#method.with_write_thresholds) | Writes only executables that took at least `duration` to compile and whose serialized size is at least `size` bytes. The defaults are one second and zero bytes. Reads are not affected. |
+| [`DiskCache::with_remote_directory(directory)`](../api/ryft/struct.DiskCache.html#method.with_remote_directory) or `RYFT_COMPILATION_CACHE_REMOTE_DIR` | Shares the entries through a second directory, such as `s3://bucket/compilations`. See [Sharing Entries Between Machines](#sharing-entries-between-machines). |
+| [`DiskCache::with_key_file(path)`](../api/ryft/struct.DiskCache.html#method.with_key_file) or `RYFT_COMPILATION_CACHE_KEY_FILE` | Signs and checks entries with the key in the file at `path` in place of `~/.ryft/cache.key`. See [Trusted Storage](#trusted-storage). |
 | [`SessionBuilder::compilation_cache(cache)`](../api/ryft_xla/sessions/struct.SessionBuilder.html#method.compilation_cache) | Replaces the in-memory cache, for example with one of another [capacity](../api/ryft/struct.CompilationCache.html#method.with_capacity) or with an [event reporter](../api/ryft/struct.CompilationCache.html#method.with_event_reporter) that receives every lookup, compilation and write. |
 
 Compiled Triton and cuTile kernels are stored in the same directory as auxiliary entries of at most 64 MiB, and a
@@ -147,6 +149,52 @@ The signature only proves that a process with your key wrote the entry. It does 
 cover tuning or profiling records. Keep the home directory and the key private, and put the cache in a directory that
 only you can write. Platforms other than Unix have no key store, so their sessions do not restore executables from a
 disk cache.
+
+To share a key, put the same 32 random bytes in a private file on each machine and set
+`RYFT_COMPILATION_CACHE_KEY_FILE` to its path. Use a regular file that you own outside the local cache directory,
+with mode `0600`. Anyone with the key can supply native code that your processes run. An explicit key file that is
+unreadable, insecure or the wrong size makes the session build fail. Only Unix supports explicit key files.
+
+## Sharing Entries Between Machines
+
+A remote directory lets several machines reuse the same executables. On a local miss, the cache checks the remote
+directory and keeps a local copy of any entry it downloads. If both lookups miss, the session compiles the program.
+New entries that meet the [write thresholds](../api/ryft/struct.DiskCache.html#method.with_write_thresholds) go to
+both directories. Adding a remote directory does not upload existing local entries.
+
+For Amazon S3, enable the `s3` feature of `ryft` and build the session with `disk_cache_from_env()`. The bucket must
+exist. Create the key once and copy it privately to every machine.
+
+```bash
+(set -C && umask 077 && head -c 32 /dev/urandom > "$HOME/compilations.key")
+```
+
+Set these variables before starting each process, substituting your bucket and region.
+
+```bash
+export RYFT_COMPILATION_CACHE_DIR="$HOME/.cache/compilations"
+export RYFT_COMPILATION_CACHE_REMOTE_DIR=s3://bucket/compilations
+export RYFT_COMPILATION_CACHE_KEY_FILE="$HOME/compilations.key"
+export AWS_REGION=us-east-1
+```
+
+[`FileSystemPath::parse`](../api/ryft_core/filesystems/struct.FileSystemPath.html#method.parse) lists the supported
+locations and credentials. For S3, grant `s3:GetObject` and `s3:ListBucket` for lookups and `s3:PutObject` for uploads.
+Without `s3:ListBucket`, S3 reports a missing entry as a failure and the cache stops using the remote directory.
+
+All machines need the same key. After a key change, a local entry with an old signature triggers recompilation even
+if the remote directory already has a replacement. Start with a fresh local directory to reuse those replacements.
+[Compatibility Checks](#compatibility-checks) apply to remote entries as well, so a job on two nodes does not reuse an
+executable that was compiled for one node.
+
+Tuning and profiling records are shared as well. They have no signature, so only let people whom you trust write to the
+bucket.
+
+Remote I/O failures never fail a compilation. For executables, the `persistent_errors` statistic counts them and an
+[event reporter](../api/ryft/struct.CompilationCache.html#method.with_event_reporter) receives the error messages.
+If a lookup cannot reach the remote directory, that cache stops sending requests. A failed upload alone leaves
+lookups enabled. Time spent waiting for lookups counts against the kernel tuning budget. The cache size limit applies
+only to the local directory. Use a bucket lifecycle rule to delete old entries.
 
 ## Further Examples
 

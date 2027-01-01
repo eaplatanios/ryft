@@ -52,15 +52,16 @@
 //!                      block 0                 block 1
 //! ```
 //!
-//! With 256 projection rows, block `r` keeps 128 rows of `A` and `B`. Each row warp handles 32 rows and 64
-//! columns of `U` and `V`. The first four warps cover the first 64 columns, the next four cover the rest.
-//! Each group packs its `BF16` update input into 32 of its own columns, starting at [`PACKED_OFFSET`] within
-//! the projection for the first group. Each block still supplies 64 rows of `X` and `Y`, computes 64
-//! rows of `D` and exchanges one quadrant of `W`. Each quadrant now holds 128 rows and 64 columns.
+//! With 256 projection rows, block `r` keeps 128 rows of `A` and `B`. Each row warp handles 32 rows and 64 columns of
+//! `U` and `V`. The first four warps cover the first 64 columns, the next four cover the rest. Ordinarily each group
+//! packs its own columns independently. Advancing both projections places both packs in the lower half after joining
+//! readers. This frees the upper half of the first projection for the reduction. Each block still supplies 64 rows of
+//! `X` and `Y`, computes 64 rows of `D` and exchanges one quadrant of `W`. Each quadrant now holds 128 rows and 64
+//! columns.
 //!
-//! When two slots fit, each copy warp stages the inputs with one element per row alongside `X`. The
-//! preceding first update guarantees that all row warps have acquired the previous phase. They can still
-//! be computing `W`, so the transfer overwrites the slot from two iterations ago.
+//! When two row slots fit, each copy warp stages the inputs with one element per row after the transfer that waits for
+//! the preceding first update. That update guarantees that all row warps have acquired the previous phase. They can
+//! still be computing `W`, so the transfer overwrites the slot from two iterations ago.
 //!
 //! # Panels
 //!
@@ -77,30 +78,35 @@
 //! copy of only one more quadrant. Each update commits its halves separately, which lets the copy warp refill the first
 //! half earlier.
 
-use ryft_core::{Array, ArrayIrValue, ArrayMemberType, AtomId, InstructionId, RegionRef, Typed};
+use std::mem::{replace, take};
+use std::ops::Range;
+
+use ryft_core::{Array, ArrayIrValue, ArrayMemberType, AtomId, DataType, InstructionId, RegionRef, Typed};
 use ryft_kernels::{KernelExtension, KernelOperation};
 use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
-use ryft_mlir::dialects::{arith, memref, nvvm};
+use ryft_mlir::dialects::nvvm::{SharedSpace, Tcgen05FenceKind, Tcgen05WaitKind};
+use ryft_mlir::dialects::{arith, memref, nvvm, scf};
 use ryft_mlir::{Block, DetachedBlock};
 
 use crate::kernels::gpu::Error;
+use crate::kernels::gpu::lowering::dual::accumulation::SumOutput;
 use crate::kernels::gpu::lowering::dual::work::ProductLoop;
-use crate::kernels::gpu::lowering::dual::{
-    DualProducts, PACKED_OFFSET, Projection, Sources, SplitProductSources, TILE_BYTES,
-};
+use crate::kernels::gpu::lowering::dual::{DualProducts, Projection, Sources, SplitProductSources, TILE_BYTES};
 use crate::kernels::gpu::lowering::memory::Reduction;
 use crate::kernels::gpu::lowering::pipeline::MatrixCopy;
 use crate::kernels::gpu::lowering::placement::slot;
 use crate::kernels::gpu::lowering::tiles::{MatrixInput, TileLayout};
-use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, append, element_type};
+use crate::kernels::gpu::lowering::tmem::Accumulate;
+use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, append, element_type, register_paths};
 use crate::kernels::gpu::scheduling::explicit::SplitProductChoices;
 use crate::kernels::gpu::scheduling::placement::{
     Completion, PROJECTION_COLUMNS, SIGNALS, SUM_COLUMNS, TENSOR_COLUMNS,
 };
 use crate::kernels::gpu::scheduling::split_products::{
-    CopyWait, Issue, Layout, MatrixSource, REDUCTION_THREADS, ROW_THREADS, RowAction, SplitProductOrder,
-    SplitProductProtocol, SplitProductStep,
+    CopyAction, CopyWait, Issue, Layout, MatrixSource, READERS_DONE, REDUCTION_THREADS, ROW_THREADS, RowAction,
+    SOURCE_RELEASED, SplitProductOrder, SplitProductProtocol, SplitProductStep, Transfer, WideBuffers,
 };
+use crate::kernels::gpu::scheduling::{WarpLayout, WarpRole};
 
 mod barriers;
 mod protocol;
@@ -110,8 +116,8 @@ pub(crate) use self::barriers::SplitProductBarriers;
 impl SplitProductSources {
     /// Binds the layout to the sizes of the input panels and the optional packed input.
     pub(super) fn layout(&self) -> Layout {
-        if self.wide() {
-            return Layout::wide_rows();
+        if let Some(buffers) = self.wide {
+            return Layout::wide_rows(buffers);
         }
 
         let panels = [0, 1].map(|i| match self.projections[i] {
@@ -125,11 +131,210 @@ impl SplitProductSources {
 
     /// Returns the byte offset of the tiles with one value per row, which follow the reduction buffers.
     pub(super) fn rows(&self) -> usize {
-        self.layout().exchange().end + Reduction::split_product_shared_bytes(self.paired_reduction)
+        self.layout().exchange().end
+            + Reduction::split_product_shared_bytes(self.wide == Some(WideBuffers::PairedReduction))
+    }
+}
+
+/// Physical warp assignments for the fixed tensor fragment owners and their issuing warps.
+pub(super) struct Roles {
+    /// Block threads that transform projection rows.
+    rows: Range<usize>,
+
+    /// Block threads that read and accumulate the reduction.
+    reductions: Range<usize>,
+
+    /// Warp that issues matrix instructions in the leader block.
+    matrix: usize,
+
+    /// Warp that stages the changing matrix inputs.
+    copy: usize,
+
+    /// Warp that forwards exchange completions in the peer block. Defaults to the matrix warp.
+    relay: usize,
+}
+
+impl Roles {
+    /// Resolves the verified layout, using the chosen placement for unassigned issuers.
+    fn new(products: &DualProducts) -> Self {
+        let layout = products.warp_layout.as_ref();
+        let warp = |role, fallback| layout.and_then(|layout| layout.warps(role)).map_or(fallback, |range| range.start);
+        let matrix = warp(WarpRole::Matrix, products.placement.matrix_warp());
+        Self {
+            rows: layout.and_then(|layout| layout.threads(WarpRole::Rows)).unwrap_or(ROW_THREADS),
+            reductions: layout.and_then(|layout| layout.threads(WarpRole::Reduction)).unwrap_or(REDUCTION_THREADS),
+            matrix,
+            copy: warp(WarpRole::Copy, products.placement.copy_warp()),
+            relay: warp(WarpRole::Relay, matrix),
+        }
+    }
+
+    /// Returns the number of warps that transform rows in each block.
+    pub(super) fn row_warps(&self) -> usize {
+        self.rows.len() / 32
+    }
+
+    /// Returns the number of warps that accumulate the reduction in each block.
+    pub(super) fn reduction_warps(&self) -> usize {
+        self.reductions.len() / 32
+    }
+
+    /// Returns the index of the warp that issues matrix instructions.
+    pub(super) fn matrix_warp(&self) -> usize {
+        self.matrix
+    }
+
+    /// Returns the index of the warp that stages matrix inputs.
+    pub(super) fn copy_warp(&self) -> usize {
+        self.copy
+    }
+}
+
+/// Each block spans a maximal contiguous range of threads with one register budget. Only the role loops move into the
+/// branches. Setup and drain retain their original cluster join sites.
+struct Entries<'c, 't>(
+    /// Exclusive thread bound and body of each branch in thread order. An empty list uses the common body.
+    Vec<(usize, DetachedBlock<'c, 't>)>,
+);
+
+impl<'c, 't> Entries<'c, 't> {
+    /// Opens a branch for each contiguous thread range with the same register request.
+    fn new(lowering: &mut Lowering<'c, 't>) -> Result<Self, Error> {
+        let mut paths = Vec::new();
+        if take(&mut lowering.split_registers) {
+            let layout = lowering.warp_layout.as_ref().unwrap();
+            let limits = layout.register_limits().unwrap();
+            let width = if layout.has_per_warp_limits() { 32 } else { 128 };
+
+            // The reserve suffix owns no signals, allocation or output. In a single visit it can retire after setup. No
+            // later CTA join may count it. The cluster synchronizes all non-exited threads and both blocks retain their
+            // full set of communicating warps.
+            let reserve = layout.threads(WarpRole::Reserve).filter(|r| r.end == layout.threads_per_block());
+            for path in register_paths(limits, width) {
+                let mut body = lowering.mlir_context.block_with_no_arguments();
+                let groups = path.start / width..path.end / width;
+                lowering.register_groups(
+                    &mut body,
+                    groups.start,
+                    &limits[groups],
+                    layout.initial_registers().unwrap(),
+                    width,
+                )?;
+
+                if let Some(range) = &reserve
+                    && path.end == range.end
+                {
+                    let exit = |block: &mut DetachedBlock<'c, 't>| {
+                        block.append_operation(nvvm::exit(&[], &[], &[], false, lowering.location)?)?;
+                        Ok(())
+                    };
+
+                    // A shared budget requires a common request before the reserve warps branch.
+                    if path.start == range.start {
+                        exit(&mut body)?;
+                    } else {
+                        let first = lowering.index(&mut body, range.start)?;
+                        let ge = IntegerComparisonPredicate::UnsignedGreaterThanOrEqual;
+                        let idle = append(&mut body, arith::cmpi(lowering.thread, first, ge, lowering.location)?)?;
+                        lowering.when(&mut body, idle, exit)?;
+                    }
+
+                    lowering.drain_threads = Some(range.start);
+                }
+
+                paths.push((path.end, body));
+            }
+        }
+
+        Ok(Self(paths))
+    }
+
+    /// Selection only changes the enclosing control path. Retain the original guard, rank and election.
+    fn select<'a>(&'a mut self, common: &'a mut DetachedBlock<'c, 't>, first: usize) -> &'a mut DetachedBlock<'c, 't> {
+        if self.0.is_empty() {
+            return common;
+        }
+        &mut self.0.iter_mut().find(|(end, _)| first < *end).unwrap().1
+    }
+
+    /// Joins all register branches before the common cluster drain.
+    fn finish(mut self, lowering: &Lowering<'c, 't>, block: &mut DetachedBlock<'c, 't>) -> Result<(), Error> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+
+        let location = lowering.location;
+        let (end, mut body) = self.0.remove(0);
+        let mut tail = if self.0.len() == 1 {
+            self.0.pop().unwrap().1
+        } else {
+            let mut rest = lowering.mlir_context.block_with_no_arguments();
+            self.finish(lowering, &mut rest)?;
+            rest
+        };
+
+        let bound = lowering.index(block, end)?;
+        let less = IntegerComparisonPredicate::UnsignedLessThan;
+        let test = append(block, arith::cmpi(lowering.thread, bound, less, location)?)?;
+
+        body.append_operation(scf::r#yield(&[], location)?)?;
+        tail.append_operation(scf::r#yield(&[], location)?)?;
+        block.append_operation(scf::r#if(test, &[], body.try_into()?, Some(tail.try_into()?), location)?)?;
+
+        Ok(())
     }
 }
 
 impl DualProducts {
+    /// Require the fragment widths used by the tensor loads, while allowing either ordering of the consumers and
+    /// flexible physical locations for the control warps.
+    pub(super) fn validate_warps(&self, layout: &WarpLayout) -> Result<(), Error> {
+        let Sources::SplitProducts(inputs) = &self.sources else {
+            return Err(Error::Invalid { message: "warp assignments require dense split products".into() });
+        };
+
+        if inputs.scaled().is_some() || !self.verify {
+            return Err(Error::Invalid { message: "warp assignments require verified dense products".into() });
+        }
+
+        let mut required = vec![
+            (WarpRole::Rows, ROW_THREADS.len() / 32),
+            (WarpRole::Reduction, REDUCTION_THREADS.len() / 32),
+            (WarpRole::Matrix, 1),
+            (WarpRole::Copy, 1),
+        ];
+
+        if inputs.wide() && layout.warps(WarpRole::Relay).is_some() {
+            required.push((WarpRole::Relay, 1));
+        }
+
+        if let Some(reserve) = layout.warps(WarpRole::Reserve) {
+            required.push((WarpRole::Reserve, reserve.len()));
+        }
+
+        layout.validate_roles(&required)?;
+
+        if self.placement.has_issuer_pin()
+            && (layout.warps(WarpRole::Matrix).unwrap().start != self.placement.matrix_warp()
+                || layout.warps(WarpRole::Copy).unwrap().start != self.placement.copy_warp())
+        {
+            return Err(Error::Invalid { message: "warp assignments conflict with the pinned issuer warps".into() });
+        }
+
+        for role in [WarpRole::Rows, WarpRole::Reduction] {
+            if !layout.warps(role).unwrap().start.is_multiple_of(4) {
+                return Err(Error::Invalid { message: format!("{role:?} requires aligned tensor warpgroups") });
+            }
+        }
+
+        Ok(())
+    }
+
+    /// The matrix warp of the peer can serve as the relay when no dedicated warp is reserved.
+    pub(super) fn roles(&self) -> Roles {
+        Roles::new(self)
+    }
+
     /// Resolves caller-selected loads and products before checking the resulting protocol. Each pin selects
     /// the orientation of the same pair of changing slots. A second pin must agree with the first.
     pub(super) fn apply_split_product_schedule(
@@ -170,12 +375,92 @@ impl DualProducts {
         let protocol = self.protocol.as_mut().unwrap();
         if let Some(order) = choices.order() {
             protocol.order_roles(order).map_err(|reason| (self.id, reason))?;
+            if protocol.interleaved() && !self.verify {
+                return Err((self.id, "interleaving update and projection copies requires dependency verification"));
+            }
         }
 
         protocol.order_projection_copies(choices.copy_orders(), work.projections())?;
 
         if let Some(order) = choices.matrix_order() {
             protocol.order_matrices(order, work.projections(), work.updates(), work.reduction())?;
+        }
+
+        if !choices.first_copies().is_empty() || !choices.joint_copies().is_empty() {
+            let dense = matches!(&self.sources, Sources::SplitProducts(inputs)
+                if inputs.wide == Some(WideBuffers::SeparateUpdates) && inputs.scaled().is_none()
+                && inputs.reduction.data_type() == DataType::BF16);
+            if !dense || !self.verify {
+                return Err((
+                    self.id,
+                    "copy transactions require verified dense `BF16` projections with independent update slots",
+                ));
+            }
+
+            let mut first = [false; 2];
+            let mut joint = [None; 2];
+            let mut reduction = false;
+
+            let projection = |id| {
+                work.projections()
+                    .iter()
+                    .position(|&p| p == id)
+                    .ok_or((id, "expected a projection with one invariant input"))
+            };
+
+            for &id in choices.first_copies() {
+                if id == work.reduction() {
+                    reduction = true;
+                } else {
+                    first[projection(id)?] = true;
+                }
+            }
+
+            for &(id, update) in choices.joint_copies() {
+                let slot = work
+                    .updates()
+                    .iter()
+                    .rev()
+                    .position(|&p| p == update)
+                    .ok_or((update, "expected a running sum's update in the projection transaction"))?;
+                joint[projection(id)?] = Some(slot);
+            }
+
+            protocol.configure_copies(first, joint, reduction).map_err(|reason| (self.id, reason))?;
+        }
+
+        if let Some(ids) = choices.initialize_with_updates() {
+            let mut expected = work.updates();
+            expected.sort_unstable();
+            if ids != expected || !self.verify {
+                return Err((self.id, "initialization requires both verified updates of this loop"));
+            }
+
+            protocol.configure_initialization();
+        }
+
+        if choices.overlapped_stores() {
+            protocol.enable_overlapped_stores().map_err(|reason| (self.id, reason))?;
+        }
+
+        if let Some((ids, columns)) = choices.row_fragments() {
+            if ids != work.projections() {
+                return Err((self.id, "row fragments must select both projections in publication order"));
+            }
+
+            let dense = matches!(&self.sources, Sources::SplitProducts(inputs)
+                if inputs.wide() && inputs.scaled().is_none() && inputs.reduction.data_type() == DataType::BF16);
+            if !dense || !protocol.reader_handoff() || !protocol.advances_second_projection() {
+                return Err((self.id, "row fragments require advancing both dense `BF16` projections with 256 rows"));
+            }
+
+            let row_warps = self.roles().rows.len() / 32;
+            self.protocol.as_mut().unwrap().set_row_fragments(
+                columns,
+                row_warps,
+                choices.release_by_warp(),
+                choices.fragment_join(),
+            );
         }
 
         Ok(())
@@ -202,7 +487,7 @@ impl Protocol {
         });
 
         let rows = inputs.map(|inputs| inputs.reduction.data_type());
-        let wide = inputs.is_some_and(SplitProductSources::wide);
+        let wide = inputs.and_then(|inputs| inputs.wide);
         Self::build(products.channels, panels, rows, early, wide, order, |requested, shape| {
             let inputs = inputs.unwrap();
             let changing = |i: usize| products.copies.loads()[i].matrix().unwrap();
@@ -223,9 +508,10 @@ impl Protocol {
     ///
     /// Warps 0 to 7 process rows, warps 8 to 11 stream the reduction, and the last two warps issue transfers and
     /// products. Only one thread of each issuing warp participates. No barrier across the whole block occurs inside
-    /// the loops. Before the loops, the function stages the invariant matrices, clears both sums, initializes the
-    /// completion barriers and joins both blocks. After the loops, it joins both blocks again, stores the sums,
-    /// invalidates the barriers and releases tensor memory. If `count` is zero, it stores the initial zeros.
+    /// the loops. Setup stages the invariant matrices, clears any sums not initialized by the first update, initializes
+    /// the completion barriers and joins both blocks. The row warps store the sums after the final join by default.
+    /// They can also acquire each final update and store it before that join. Both orders retire the barriers before
+    /// releasing tensor memory and store the initial zeros for empty loops.
     ///
     /// # Parameters
     ///
@@ -283,28 +569,50 @@ impl Protocol {
             append(block, arith::cmpi(lowering.thread, bound, predicate, location)?)
         };
 
-        let first = compare(block, 0, IntegerComparisonPredicate::Equal)?;
-        let writers = compare(block, 128, IntegerComparisonPredicate::UnsignedLessThan)?;
-        let sender = compare(block, 128, IntegerComparisonPredicate::Equal)?;
-        let rows = compare(block, ROW_THREADS.end, IntegerComparisonPredicate::UnsignedLessThan)?;
-        let reducer = compare(block, REDUCTION_THREADS.start, IntegerComparisonPredicate::Equal)?;
-        let lower = compare(block, REDUCTION_THREADS.start, IntegerComparisonPredicate::UnsignedGreaterThanOrEqual)?;
-        let upper = compare(block, REDUCTION_THREADS.end, IntegerComparisonPredicate::UnsignedLessThan)?;
+        let roles = products.roles();
+        let in_range = |block: &mut DetachedBlock<'c, 't>, range: Range<usize>| -> Result<_, Error> {
+            let upper = compare(block, range.end, IntegerComparisonPredicate::UnsignedLessThan)?;
+            if range.start == 0 {
+                return Ok(upper);
+            }
 
-        let reductions = append(block, arith::andi(lower, upper, location)?)?;
+            let lower = compare(block, range.start, IntegerComparisonPredicate::UnsignedGreaterThanOrEqual)?;
+            append(block, arith::andi(lower, upper, location)?)
+        };
+
+        let first = compare(block, 0, IntegerComparisonPredicate::Equal)?;
+        let row_leader = compare(block, roles.rows.start, IntegerComparisonPredicate::Equal)?;
+        let writers = in_range(block, roles.rows.start..roles.rows.start + 128)?;
+
+        // Empty loops have no matrix writer and must still return both initialized sums. The complete cluster executes
+        // the same joins in either case.
+        let clear = if self.initialize_with_updates() {
+            let zero = lowering.integer(block, 32, 0)?;
+            let empty = append(block, arith::cmpi(count, zero, IntegerComparisonPredicate::Equal, location)?)?;
+            append(block, arith::andi(writers, empty, location)?)?
+        } else {
+            writers
+        };
+
+        let sender = compare(block, roles.rows.start + 128, IntegerComparisonPredicate::Equal)?;
+        let rows = in_range(block, roles.rows.clone())?;
+        let reducer = compare(block, roles.reductions.start, IntegerComparisonPredicate::Equal)?;
+        let reductions = in_range(block, roles.reductions.clone())?;
 
         // The matrix role must include the entire warp for the election. The copy role uses only the first thread
         // of its warp.
         let placement = &products.placement;
-        let loader = compare(block, 32 * placement.copy_warp(), IntegerComparisonPredicate::Equal)?;
-        let issuer =
-            compare(block, 32 * placement.matrix_warp(), IntegerComparisonPredicate::UnsignedGreaterThanOrEqual)?;
-        let issuer = if placement.matrix_warp() < placement.copy_warp() {
-            let end = compare(block, 32 * placement.copy_warp(), IntegerComparisonPredicate::UnsignedLessThan)?;
-            append(block, arith::andi(issuer, end, location)?)?
+        let loader = compare(block, 32 * roles.copy, IntegerComparisonPredicate::Equal)?;
+        let relay = if wide {
+            let first = compare(block, 32 * roles.relay, IntegerComparisonPredicate::Equal)?;
+            let one = lowering.integer(block, 32, 1)?;
+            let peer = append(block, arith::cmpi(rank, one, IntegerComparisonPredicate::Equal, location)?)?;
+            Some(append(block, arith::andi(first, peer, location)?)?)
         } else {
-            issuer
+            None
         };
+
+        let issuer = in_range(block, 32 * roles.matrix..32 * (roles.matrix + 1))?;
         let issuer = append(block, arith::andi(leader, issuer, location)?)?;
 
         let tensor = lowering.tmem_allocate_columns(block, lowering.storage[&slot(0)].memref(), TENSOR_COLUMNS)?;
@@ -355,12 +663,34 @@ impl Protocol {
         };
 
         let mut completions = [shared; SIGNALS];
-        let base = products.bytes() - 8 * SIGNALS;
+        let base = products.bytes() - 8 * self.signal_count();
         for (completion, &slot) in completions.iter_mut().zip(products.placement.slots()) {
             let address = lowering.add_offset(block, shared, base + 8 * usize::from(slot))?;
             *completion = lowering.shared_pointer_at(block, address)?;
         }
-        let barriers = SplitProductBarriers::new(placement, completions);
+
+        let barriers = SplitProductBarriers::new(placement, completions, wide).with_participants(
+            roles.rows.len(),
+            roles.reductions.len(),
+            self.release_by_warp(),
+        );
+
+        let row_releases = if self.row_releases() {
+            let release = |block: &mut DetachedBlock<'c, 't>, slot: usize| {
+                let address = lowering.add_offset(block, shared, base + 8 * (SIGNALS + 1 + slot))?;
+                lowering.shared_pointer_at(block, address)
+            };
+            Some([release(block, 0)?, release(block, 1)?])
+        } else {
+            None
+        };
+
+        let barriers = if self.row_copies().is_some() {
+            let address = lowering.add_offset(block, shared, base + 8 * SIGNALS)?;
+            barriers.with_row_copies(lowering.shared_pointer_at(block, address)?, row_releases.map(|slots| slots[0]))
+        } else {
+            barriers
+        };
 
         let source = |matrix: MatrixCopy| values[matrix.input().atom().index()].as_ref().unwrap().reference();
 
@@ -371,19 +701,24 @@ impl Protocol {
 
                     // Every invariant matrix that fits in one panel stays in shared memory for the whole loop,
                     // including the columns of the reduction's right-hand side input that this block supplies.
-                    let matrix = inputs.reduction.panel([2 * fixed_rows, inputs.block_columns()]);
-                    let window = lowering.window(block, source(matrix), &[zero, column], &matrix.shape())?;
                     let mut windows = Vec::with_capacity(3);
-                    windows.push((matrix, window, right));
+                    if self.reduction_copy().is_none() {
+                        let matrix = inputs.reduction.panel([2 * fixed_rows, inputs.block_columns()]);
+                        let window = lowering.window(block, source(matrix), &[zero, column], &matrix.shape())?;
+                        windows.push((matrix, window, right));
+                    }
+
                     let fixed_start = if wide {
                         let height = lowering.index(block, fixed_rows)?;
                         append(block, arith::muli(lowering.pair_rank.unwrap(), height, location)?)?
                     } else {
                         first_row
                     };
+
                     for (i, &address) in fixed.iter().enumerate() {
                         if let Projection::Ordinary { fixed, .. } = inputs.projections[i]
                             && inputs.columns(i) == products.channels
+                            && !self.first_copy(i)
                         {
                             let matrix = fixed.panel([fixed_rows, products.channels]);
                             let window =
@@ -396,7 +731,10 @@ impl Protocol {
                     for (matrix, window, address) in &windows {
                         resident.push((*matrix, window, lowering.shared_pointer_at(block, *address)?));
                     }
-                    lowering.stage_matrices(block, &resident, barriers.completion(Completion::Load(0, 0)))?;
+
+                    if !resident.is_empty() {
+                        lowering.stage_matrices(block, &resident, barriers.completion(Completion::Load(0, 0)))?;
+                    }
                 }
                 SplitProductStep::PackInvariants => lowering.when(block, writers, |block| {
                     lowering.pack_invariant_inputs(block, packed.unwrap(), packed_base, values)
@@ -405,18 +743,28 @@ impl Protocol {
                     for (&barrier, &arrivals) in barriers.completions().iter().zip(self.arrivals()) {
                         lowering.init_signal(block, barrier, arrivals)?;
                     }
+
+                    if let Some(barrier) = barriers.late_rows() {
+                        lowering.init_signal(block, barrier, 1)?;
+                    }
+
+                    for barrier in row_releases.into_iter().flatten() {
+                        lowering.init_signal(block, barrier, 1)?;
+                    }
+
                     block.append_operation(nvvm::fence_mbarrier_init(&[], &[], &[], false, location)?)?;
+
                     Ok(())
                 })?,
-                SplitProductStep::ClearSums => lowering.when(block, writers, |block| {
-                    lowering.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
+                SplitProductStep::ClearSums => lowering.when(block, clear, |block| {
+                    lowering.tmem_fence(block, Tcgen05FenceKind::After)?;
                     let zero = lowering.integer(block, 32, 0)?;
                     let words = lowering.broadcast_vector(block, zero, 64)?;
                     for start in (0..PROJECTION_COLUMNS[0]).step_by(64) {
                         lowering.tmem_store_vector(block, lane, placement.column(start), words)?;
                     }
-                    lowering.tmem_complete(block, nvvm::Tcgen05WaitKind::Store)?;
-                    lowering.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)
+                    lowering.tmem_complete(block, Tcgen05WaitKind::Store)?;
+                    lowering.tmem_fence(block, Tcgen05FenceKind::Before)
                 })?,
                 SplitProductStep::Join => {
                     lowering.fence_async_shared(block)?;
@@ -440,12 +788,13 @@ impl Protocol {
             Ok([first, second])
         };
 
+        let mut entries = Entries::new(lowering)?;
         if let (Some(inputs), Some(layout)) = (dense, &layout) {
             let loads = inputs.projections.each_ref().map(|projection| match projection {
                 Projection::Ordinary { load, .. } => Some(&copies.loads()[*load]),
                 Projection::Scaled(_) => None,
             });
-            lowering.when_active(block, loader, |this, block| {
+            lowering.when_active(entries.select(block, 32 * roles.copy), loader, |this, block| {
                 // The copies of both blocks credit the same barrier on the leader, so `bytes` counts both of them.
                 let transaction = |this: &Lowering<'c, 't>, block: &mut DetachedBlock<'c, 't>, completion, bytes| {
                     let barrier = barriers.completion(completion);
@@ -516,56 +865,67 @@ impl Protocol {
                             )?;
                         }
                     } else {
-                        for transfer in self.projections() {
-                            wait(block, transfer.wait())?;
-                            let i = transfer.index();
-                            let offset = this.index(block, transfer.panel() * inputs.columns(i))?;
-                            let bytes = this.integer(block, 32, transfer.bytes() as u64)?;
-                            let completion = transaction(this, block, transfer.completion(), bytes)?;
+                        // Independent transactions reuse each local barrier after the corresponding update consumed the
+                        // previous generation. Its matrix tile may share the wait.
+                        let mut acquired = [false; 2];
+                        let mut acquire = |block: &mut DetachedBlock<'c, 't>, dependency| {
+                            if self.row_copies().is_some()
+                                && let CopyWait::Previous(Completion::Updated(slot)) = dependency
+                                && replace(&mut acquired[slot], true)
+                            {
+                                return Ok(());
+                            }
+                            wait(block, dependency)
+                        };
 
-                            // Both blocks contribute a changing panel. Only contractions with several panels also
-                            // replace the matching panel of the left-hand side input before the next issue.
-                            let changing = (transfer.matrix(), windows[i].as_ref().unwrap(), dynamic[i]);
-                            let mut copy = |(matrix, input, address)| {
-                                this.issue_matrix_panel(block, matrix, input, first_row, offset, address, completion)
+                        let stage_rows = |block: &mut DetachedBlock<'c, 't>,
+                                          selected: Option<usize>|
+                         -> Result<(), Error> {
+                            let chosen = selected.map(|i| self.row_copies().unwrap()[i]);
+                            let barrier = if selected == Some(1) {
+                                barriers.late_rows().unwrap()
+                            } else {
+                                barriers.completion(Completion::Partial(0))
                             };
 
-                            if let Some(matrix) = transfer.fixed() {
-                                let invariant = (matrix, source(matrix), fixed[i]);
-                                for panel in self.copy_order(i).pair(changing, invariant) {
-                                    copy(panel)?;
-                                }
-                            } else {
-                                copy(changing)?;
+                            let base = this.row_major_index(block, phase, row_bytes, shared)?;
+                            if chosen.is_none() {
+                                this.expect_transfer(block, barrier, row_bytes)?;
                             }
 
-                            // Issue the first panel before the row inputs. Only the row warps need those inputs,
-                            // so the matrix warp can start the next projection as soon as the panel arrives.
-                            if products.row_copy_bytes != 0 && i == 0 {
-                                // Each block credits only its own barrier. The first update releases the
-                                // barrier phase, while the second publication releases the older slot.
-                                let barrier = barriers.completion(Completion::Partial(0));
-                                this.expect_transfer(block, barrier, row_bytes)?;
-                                let base = this.row_major_index(block, phase, row_bytes, shared)?;
-                                let mut offset = products.sources.row_offset();
-                                for load in products.sources.row_loads(copies) {
+                            let mut offset = products.sources.row_offset();
+                            for (i, load) in products.sources.row_loads(copies).enumerate() {
+                                if chosen.is_none_or(|which| which == i) {
+                                    if chosen.is_some() {
+                                        let bytes = this.integer(block, 32, load.bytes() as u64)?;
+                                        this.expect_transfer(block, barrier, bytes)?;
+                                    }
+
                                     let source =
                                         this.pipeline_window(block, load, |p| captures[p].as_ref().unwrap(), index)?;
                                     let address = this.add_offset(block, base, offset)?;
                                     let pointer = this.shared_pointer_at(block, address)?;
                                     this.bulk_copy(block, &source, pointer, barrier, load.bytes(), false)?;
-                                    offset += load.bytes();
                                 }
-                            }
-                        }
 
-                        for transfer in self.updates() {
-                            wait(block, transfer.wait())?;
+                                offset += load.bytes();
+                            }
+
+                            Ok(())
+                        };
+
+                        let combined = |dependency| {
+                            self.row_copies().is_none()
+                                && products.row_copy_bytes != 0
+                                && dependency == CopyWait::Previous(Completion::Updated(0))
+                        };
+
+                        let issue_update = |block: &mut DetachedBlock<'c, 't>,
+                                            transfer: &Transfer<MatrixCopy>,
+                                            completion| {
                             let slot = transfer.index();
                             let load = &copies.loads()[inputs.updates[1 - slot]];
                             let window = this.pipeline_window(block, load, |p| captures[p].as_ref().unwrap(), index)?;
-                            let bytes = this.integer(block, 32, transfer.bytes() as u64)?;
-                            let completion = transaction(this, block, transfer.completion(), bytes)?;
                             this.issue_matrix_panel(
                                 block,
                                 transfer.matrix(),
@@ -574,7 +934,128 @@ impl Protocol {
                                 column,
                                 updates[slot],
                                 completion,
-                            )?;
+                            )
+                        };
+
+                        for action in self.copy_actions() {
+                            match action {
+                                CopyAction::Projection(transfer) => {
+                                    acquire(block, transfer.wait())?;
+                                    let i = transfer.index();
+                                    let joint = self.joint_update(i);
+                                    if let Some(update) = joint {
+                                        acquire(block, update.wait())?;
+                                    }
+
+                                    let offset = this.index(block, transfer.panel() * inputs.columns(i))?;
+                                    let recurring = transfer.bytes() + joint.map_or(0, Transfer::bytes);
+                                    let bytes = this.integer(block, 32, recurring as u64)?;
+                                    let completion = if self.first_copy(i) {
+                                        // Both blocks contribute to the same phase. Only the first phase includes the
+                                        // invariant. Its last reader must finish before the sum stores.
+                                        let Projection::Ordinary { fixed: matrix, .. } = inputs.projections[i] else {
+                                            unreachable!()
+                                        };
+                                        let matrix = matrix.panel([fixed_rows, products.channels]);
+                                        let initial =
+                                            this.integer(block, 32, (recurring + 2 * matrix.bytes()) as u64)?;
+                                        let bytes = append(block, arith::select(previous, bytes, initial, location)?)?;
+                                        let completion = transaction(this, block, transfer.completion(), bytes)?;
+                                        let first = append(
+                                            block,
+                                            arith::cmpi(iteration, start, IntegerComparisonPredicate::Equal, location)?,
+                                        )?;
+
+                                        this.when(block, first, |block| {
+                                            let rows = this.index(block, fixed_rows)?;
+                                            let row =
+                                                append(block, arith::muli(this.pair_rank.unwrap(), rows, location)?)?;
+                                            this.issue_matrix_panel(
+                                                block,
+                                                matrix,
+                                                source(matrix),
+                                                row,
+                                                zero,
+                                                fixed[i],
+                                                completion,
+                                            )
+                                        })?;
+
+                                        completion
+                                    } else {
+                                        transaction(this, block, transfer.completion(), bytes)?
+                                    };
+
+                                    // Both blocks contribute a changing panel. Only contractions with several panels
+                                    // also replace the matching panel of the left-hand side input before the next
+                                    // issue.
+                                    let changing = (transfer.matrix(), windows[i].as_ref().unwrap(), dynamic[i]);
+                                    let mut copy = |(matrix, input, address)| {
+                                        this.issue_matrix_panel(
+                                            block, matrix, input, first_row, offset, address, completion,
+                                        )
+                                    };
+
+                                    if let Some(matrix) = transfer.fixed() {
+                                        let invariant = (matrix, source(matrix), fixed[i]);
+                                        for panel in self.copy_order(i).pair(changing, invariant) {
+                                            copy(panel)?;
+                                        }
+                                    } else {
+                                        copy(changing)?;
+                                    }
+
+                                    if let Some(update) = joint {
+                                        issue_update(block, update, completion)?;
+                                    }
+
+                                    if self.row_copies().is_some() {
+                                        // A local release protects the completion phase. The payload alternates slots,
+                                        // so the late publication can still read both.
+                                        if let Some(releases) = row_releases {
+                                            this.when(block, previous, |body| {
+                                                this.wait_cluster_barrier(body, releases[i], alternate)
+                                            })?;
+                                        } else {
+                                            acquire(block, CopyWait::Previous(Completion::Updated(i)))?;
+                                        }
+                                        stage_rows(block, Some(i))?;
+                                    } else if combined(transfer.wait())
+                                        || joint.is_some_and(|update| combined(update.wait()))
+                                    {
+                                        stage_rows(block, None)?;
+                                    }
+                                }
+                                CopyAction::Reduction(signal) => {
+                                    let first = append(
+                                        block,
+                                        arith::cmpi(iteration, start, IntegerComparisonPredicate::Equal, location)?,
+                                    )?;
+                                    this.when(block, first, |block| {
+                                        let matrix = inputs.reduction.panel([2 * fixed_rows, inputs.block_columns()]);
+                                        let bytes = this.integer(block, 32, (2 * matrix.bytes()) as u64)?;
+                                        let completion = transaction(this, block, signal, bytes)?;
+                                        this.issue_matrix_panel(
+                                            block,
+                                            matrix,
+                                            source(matrix),
+                                            zero,
+                                            column,
+                                            right,
+                                            completion,
+                                        )
+                                    })?;
+                                }
+                                CopyAction::Update(transfer) => {
+                                    acquire(block, transfer.wait())?;
+                                    let bytes = this.integer(block, 32, transfer.bytes() as u64)?;
+                                    let completion = transaction(this, block, transfer.completion(), bytes)?;
+                                    issue_update(block, transfer, completion)?;
+                                    if combined(transfer.wait()) {
+                                        stage_rows(block, None)?;
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -590,6 +1071,16 @@ impl Protocol {
                         this.wait_cluster_barrier(block, barriers.completion(signal), phase)?;
                     }
 
+                    for barrier in row_releases.into_iter().flatten() {
+                        this.wait_cluster_barrier(block, barrier, phase)?;
+                    }
+
+                    if wide {
+                        this.when(block, leader, |block| {
+                            this.wait_cluster_barrier(block, barriers.completion(SOURCE_RELEASED), phase)
+                        })?;
+                    }
+
                     Ok(())
                 })?;
 
@@ -597,7 +1088,22 @@ impl Protocol {
             })?;
         }
 
-        lowering.when_active(block, issuer, |this, block| {
+        // Only the leader issues products. The first lane of its peer's matrix warp can therefore publish the incoming
+        // quadrant and acknowledge the remote read independently of either block's reduction stores.
+        if let Some(relay) = relay {
+            lowering.when_active(entries.select(block, 32 * roles.relay), relay, |this, block| {
+                this.product_iterations(block, count, &[], |this, block, iteration, _| {
+                    let phase = append(block, arith::andi(iteration, one, location)?)?;
+                    this.wait_cluster_barrier(block, barriers.completion(Completion::Received), phase)?;
+                    this.signal_leader(block, &barriers, Completion::Ready)?;
+                    this.signal_leader(block, &barriers, SOURCE_RELEASED)?;
+                    Ok(Vec::new())
+                })?;
+                Ok(())
+            })?;
+        }
+
+        lowering.when_active(entries.select(block, 32 * roles.matrix), issuer, |this, block| {
             // Elect once for the entire loop. The same thread must issue all products and their commits.
             let elected = append(block, nvvm::elect_sync(&[], &[], &[], true, location)?)?;
             this.when_active(block, elected, |this, block| {
@@ -618,13 +1124,13 @@ impl Protocol {
                     let input = if split { slots(block, phase)?[i] } else { dynamic[i] };
                     for half in 0..halves {
                         this.wait_leader(block, barriers.completion(Completion::Load(panel + half, i)), phase)?;
-                        this.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
+                        this.tmem_fence(block, Tcgen05FenceKind::After)?;
                         let offset = layout.projection(i, half).start;
                         let left = this.add_offset(block, fixed[i], offset)?;
                         let right = this.add_offset(block, input, offset)?;
                         let right = MatrixInput::new(tile, right);
                         if wide {
-                            this.issue_wide_product(block, left, right, output, false)?;
+                            this.issue_wide_product(block, left, right, output, None)?;
                         } else {
                             this.issue_split_product(block, left, right, output, 128, types, panel + half != 0, false)?;
                         }
@@ -655,6 +1161,9 @@ impl Protocol {
                                 })?;
                             }
                             Issue::Wait(CopyWait::Current(signal)) => {
+                                if wide && signal == Completion::Ready {
+                                    this.wait_leader(block, barriers.completion(Completion::Received), phase)?;
+                                }
                                 this.wait_leader(block, barriers.completion(signal), phase)?
                             }
                             Issue::Project { index, panel, advance: false, complete } => {
@@ -672,7 +1181,7 @@ impl Protocol {
                                 })?;
                             }
                             Issue::Encoded { project, copied } => {
-                                this.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
+                                this.tmem_fence(block, Tcgen05FenceKind::After)?;
                                 this.issue_encoded_products(
                                     block,
                                     packed.unwrap(),
@@ -689,7 +1198,7 @@ impl Protocol {
                                 let (inputs, layout) = (dense.unwrap(), layout.as_ref().unwrap());
                                 let halves = layout.halves();
                                 let data_type = inputs.reduction.data_type();
-                                this.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
+                                this.tmem_fence(block, Tcgen05FenceKind::After)?;
                                 let output = this.add_offset(block, tensor, placement.column(SUM_COLUMNS[i]))?;
                                 let load = &copies.loads()[inputs.updates[i]];
                                 let types = [data_type, load.matrix().unwrap().data_type()];
@@ -707,25 +1216,62 @@ impl Protocol {
                                     let rhs = MatrixInput::new(tile, rhs);
                                     if wide {
                                         // The first projection feeds the second sum, and vice versa.
-                                        let start = placement.column(projection_columns[slot] + PACKED_OFFSET);
-                                        let lhs = this.add_offset(block, tensor, start)?;
-                                        this.issue_wide_product(block, lhs, rhs, output, true)?;
+                                        let packed_column =
+                                            placement.column(projection_columns[slot] + products.packed_offset());
+                                        let lhs = this.add_offset(block, tensor, packed_column)?;
+                                        let accumulate = if self.initialize_with_updates() && half == 0 {
+                                            let later = arith::cmpi(
+                                                iteration,
+                                                start,
+                                                IntegerComparisonPredicate::NotEqual,
+                                                location,
+                                            )?;
+                                            Accumulate::Runtime(append(block, later)?)
+                                        } else {
+                                            Accumulate::Constant(true)
+                                        };
+                                        this.issue_wide_product(block, lhs, rhs, output, Some(accumulate))?;
                                     } else {
                                         let lhs = this.add_offset(block, left[i], lhs.start)?;
                                         this.issue_split_product(block, lhs, rhs, output, columns, types, true, false)?;
                                     }
+
                                     let completion = if half + 1 < halves {
                                         Completion::Partial(slot)
                                     } else {
                                         Completion::Updated(slot)
                                     };
+
                                     this.commit_split_product(block, barriers.completion(completion), 0b11)?;
                                 }
                             }
                             Issue::Reduce => {
+                                if let Some(signal) = self.reduction_copy() {
+                                    let first = append(
+                                        block,
+                                        arith::cmpi(iteration, start, IntegerComparisonPredicate::Equal, location)?,
+                                    )?;
+                                    this.when(block, first, |block| {
+                                        this.wait_leader(block, barriers.completion(signal), start)
+                                    })?;
+                                }
+
+                                if self.reader_handoff() {
+                                    // The following projection occupies the current reduction columns. There is no
+                                    // following projection to release on the final visit.
+                                    let next = append(block, arith::addi(iteration, one, location)?)?;
+                                    let more = append(
+                                        block,
+                                        arith::cmpi(next, count, IntegerComparisonPredicate::NotEqual, location)?,
+                                    )?;
+                                    this.when(block, more, |block| {
+                                        this.wait_leader(block, barriers.completion(READERS_DONE), phase)
+                                    })?;
+                                }
+
                                 let inputs = dense.unwrap();
                                 let data_type = inputs.reduction.data_type();
-                                this.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
+                                this.tmem_fence(block, Tcgen05FenceKind::After)?;
                                 let layout = TileLayout::swizzled_matrix(
                                     inputs.reduction.input(),
                                     2 * fixed_rows,
@@ -733,6 +1279,7 @@ impl Protocol {
                                     true,
                                     data_type,
                                 );
+
                                 this.issue_split_product(
                                     block,
                                     exchange,
@@ -750,7 +1297,7 @@ impl Protocol {
                         }
                     }
 
-                    this.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)?;
+                    this.tmem_fence(block, Tcgen05FenceKind::Before)?;
 
                     Ok(Vec::new())
                 })?;
@@ -759,13 +1306,47 @@ impl Protocol {
             })
         })?;
 
-        lowering.when_active(block, rows, |this, block| {
+        let store_sums = |this: &mut Lowering<'c, 't>, block: &mut DetachedBlock<'c, 't>| {
+            // With no visits, the setup join already covers the zero stores. Never wait on an unissued update.
+            // Otherwise, the row warps acquire the last generation locally.
+            let pending = if self.overlapped_stores() {
+                let active = append(block, arith::cmpi(count, start, IntegerComparisonPredicate::NotEqual, location)?)?;
+                let last = append(block, arith::subi(count, one, location)?)?;
+                let phase = append(block, arith::andi(last, one, location)?)?;
+                Some((active, phase))
+            } else {
+                this.tmem_fence(block, Tcgen05FenceKind::After)?;
+                None
+            };
+
+            for i in self.stores() {
+                if let Some((active, phase)) = pending {
+                    let completed = barriers.completion(Completion::Updated(1 - i));
+                    this.when(block, active, |block| this.wait_cluster_barrier(block, completed, phase))?;
+                    this.tmem_fence(block, Tcgen05FenceKind::After)?;
+                }
+                let update = &products.updates[i];
+                let address = this.add_offset(block, lane, placement.column(SUM_COLUMNS[i]))?;
+                match &update.output {
+                    SumOutput::Store(output) => {
+                        this.store_split_product_output(block, address, rank, first_channel, output, values)?;
+                    }
+                    SumOutput::Add(output) => {
+                        output.emit(this, block, address, rank, fixed, values, &barriers)?;
+                    }
+                }
+            }
+
+            this.tmem_fence(block, Tcgen05FenceKind::Before)
+        };
+
+        lowering.when_split_rows(entries.select(block, roles.rows.start), rows, roles.rows.start, |this, block| {
             for (position, initial) in &products.row_inputs {
                 let value = this.initialize_split_product_row(block, initial, rank, values)?;
                 inputs.push((body.input_ids()[*position], value));
             }
 
-            let projection = this.add_offset(block, lane, placement.column(projection_columns[0]))?;
+            let projections = projection_columns.map(|column| placement.column(column));
             this.product_iterations(block, count, &[], |this, block, iteration, _| {
                 let phase = append(block, arith::andi(iteration, one, location)?)?;
                 let index = append(block, arith::index_castui(iteration, index_type, location)?)?;
@@ -840,24 +1421,39 @@ impl Protocol {
                                 body,
                                 &products.rows,
                                 &inputs,
-                                projection,
+                                lane,
+                                projections,
                                 rank,
                                 left[0],
                                 left[1],
                                 exchange,
-                                early.then_some(phase),
-                                self.advances_second_projection().then_some(iteration),
+                                early.then_some((iteration, phase)),
+                                self.advances_second_projection(),
                                 scales,
+                                self.fragment_columns(),
+                                self.fragment_join(),
                                 &barriers,
                             )?;
-                            let space =
-                                if scaled.is_some() { nvvm::SharedSpace::Cluster } else { nvvm::SharedSpace::Cta };
+
+                            let space = if scaled.is_some() { SharedSpace::Cluster } else { SharedSpace::Cta };
                             this.join_split_product_rows(block, &barriers, Some(space))?;
+                            if let Some(releases) = row_releases {
+                                this.when(block, row_leader, |body| {
+                                    // The fragment loop already released the first completion.
+                                    let signal = releases[1];
+                                    this.integer_intrinsic(body, "llvm.nvvm.mbarrier.arrive.shared", &[signal], 64)?;
+                                    Ok(())
+                                })?;
+                            }
+                        }
+                        RowAction::Arrive { signal: Completion::Partial(1), exchange: false }
+                            if self.fragment_columns().is_some() =>
+                        {
+                            // Each warp has already published its own packed stores before writing the outgoing rows.
                         }
                         RowAction::Arrive { signal, exchange: send } => {
-                            // With wide rows the reduction warp waits for the peer. All eight row warps
-                            // can start the next iteration as soon as the transfer is in flight.
-                            this.when(block, if send { sender } else { first }, |block| {
+                            // With wide rows the matrix warps wait for the exchange.
+                            this.when(block, if send { sender } else { row_leader }, |block| {
                                 if send {
                                     let bytes = layout.as_ref().unwrap().quadrant(0).len();
                                     let received = barriers.completion(Completion::Received);
@@ -876,10 +1472,14 @@ impl Protocol {
                 Ok(Vec::new())
             })?;
 
+            if self.overlapped_stores() {
+                store_sums(this, block)?;
+            }
+
             Ok(())
         })?;
 
-        lowering.when_active(block, reductions, |this, block| {
+        lowering.when_active(entries.select(block, roles.reductions.start), reductions, |this, block| {
             this.product_iterations(block, count, &[], |this, block, iteration, _| {
                 let phase = append(block, arith::andi(iteration, one, location)?)?;
                 let index = append(block, arith::index_castui(iteration, index_type, location)?)?;
@@ -887,15 +1487,13 @@ impl Protocol {
                     this.pipeline_store_window(block, &copies.stores()[0], |i| captures[i].as_ref().unwrap(), index)?;
                 let destination = this.window(block, &full, &[zero, first_channel], &[128, columns])?;
 
-                // The matrix warp needs both incoming quadrants before it can issue the reduction.
-                if wide {
-                    this.when(block, reducer, |block| {
-                        this.wait_cluster_barrier(block, barriers.completion(Completion::Received), phase)?;
-                        this.signal_leader(block, &barriers, Completion::Ready)
-                    })?;
+                this.acquire_split_product(block, &barriers, Completion::Reduced, phase)?;
+
+                if products.contiguous {
+                    this.reduce_fragments(block, &destination, result, rank, reduction_slots, reducer, &barriers)?;
+                    return Ok(Vec::new());
                 }
 
-                this.acquire_split_product(block, &barriers, Completion::Reduced, phase)?;
                 this.reduce_split_product(
                     block,
                     products.reduction,
@@ -915,23 +1513,28 @@ impl Protocol {
             this.wait_split_product_reductions(block, reducer, false, &barriers)
         })?;
 
+        entries.finish(lowering, block)?;
+
         // The other block can still arrive at the barriers of the leader, which the lighter order does not cover.
         lowering.global_barrier(block)?;
 
-        lowering.when_active(block, rows, |this, block| {
-            this.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
-            for i in self.stores() {
-                let update = &products.updates[i];
-                let address = this.add_offset(block, lane, placement.column(SUM_COLUMNS[i]))?;
-                this.store_split_product_output(block, address, rank, first_channel, &update.output, values)?;
-            }
-            this.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)
-        })?;
+        if !self.overlapped_stores() {
+            lowering.when_split_rows(block, rows, roles.rows.start, store_sums)?;
+        }
 
         lowering.when(block, first, |block| {
             for &barrier in barriers.completions() {
                 lowering.invalidate_signal(block, barrier)?;
             }
+
+            if let Some(barrier) = barriers.late_rows() {
+                lowering.invalidate_signal(block, barrier)?;
+            }
+
+            for barrier in row_releases.into_iter().flatten() {
+                lowering.invalidate_signal(block, barrier)?;
+            }
+
             Ok(())
         })?;
 
@@ -940,6 +1543,27 @@ impl Protocol {
 }
 
 impl<'c, 't> Lowering<'c, 't> {
+    /// Within the row role all window indices, warpgroup numbers and sender elections are relative to its first thread.
+    /// The physical warpgroup is aligned, so tensor lane addresses remain valid.
+    fn when_split_rows(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        active: KernelValue<'c, 't>,
+        start: usize,
+        emit: impl FnOnce(&mut Self, &mut DetachedBlock<'c, 't>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.when_active(block, active, |this, block| {
+            let physical = this.thread;
+            if start != 0 {
+                let base = this.index(block, start)?;
+                this.thread = append(block, arith::subi(physical, base, this.location)?)?;
+            }
+            let result = emit(this, block);
+            this.thread = physical;
+            result
+        })
+    }
+
     /// Sends one quadrant of this block's transformed rows to the peer.
     ///
     /// Each block computes two quadrants with 64 columns each. The caller has already
@@ -991,7 +1615,6 @@ mod tests {
     };
     use ryft_mlir::{Context, Operation};
 
-    use crate::kernels::gpu::Compiler;
     use crate::kernels::gpu::lowering::dual::tests::{
         cluster_options, project_definition, project_rows_definition, target,
     };
@@ -1003,8 +1626,9 @@ mod tests {
     };
     use crate::kernels::gpu::scheduling::split_products::{ProjectionCopyOrder, SPLIT_PRODUCT_THREADS};
     use crate::kernels::gpu::scheduling::work::LoopWork;
-    use crate::kernels::gpu::scheduling::{LoopSchedule, MatrixIssuer, MatrixOrder};
+    use crate::kernels::gpu::scheduling::{LoopSchedule, MatrixIssuer, MatrixOrder, WarpPhase};
     use crate::kernels::gpu::tests::{named_operations, operations};
+    use crate::kernels::gpu::{Compiler, Options};
 
     use super::*;
 
@@ -1090,6 +1714,72 @@ mod tests {
             assert_eq!(location.instruction(), step.instruction());
             assert_eq!(requested, format!("cannot apply `Products(SplitProducts)` ({reason})"));
         }
+    }
+
+    #[test]
+    fn test_schedule_with_warp_program() {
+        let definition = project_definition::<128>();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let projections = [&body.product(0).unwrap(), &body.product(1).unwrap()];
+        let updates = [&body.update(0).unwrap().product(), &body.update(1).unwrap().product()];
+        let plan = Schedule::split_products(&step, RowPublication::Together, SplitProductPlacement::default()).unwrap();
+        let target = target();
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let copies = WarpPhase::Iteration(WarpRole::Copy);
+        let options = |order: [usize; 4]| {
+            let plan = plan
+                .clone()
+                .with_warp_program(&step, projections, updates, |program| {
+                    let original = program.actions(copies)?;
+                    let actions = order.map(|i| original[i]);
+                    program.set(copies, &actions)?;
+                    let drain = WarpPhase::Drain(WarpRole::Copy);
+                    let mut waits = program.actions(drain)?.to_vec();
+                    waits.reverse();
+                    program.set(drain, &waits)
+                })
+                .unwrap();
+            cluster_options(SPLIT_PRODUCT_THREADS).with_loop_schedule(plan)
+        };
+
+        // Transfer the first update as soon as the first projection releases its slot. The second projection can wait
+        // until afterwards. Inspect the actual tensor descriptors.
+        let context = Context::new();
+        let descriptors = |options: &Options| {
+            let module = Compiler.module(&context, &kernel, &target, options, &schedule).unwrap();
+            named_operations::<7>(&module, "nvvm.cp.async.bulk.tensor.shared.cluster.global").map(|op| {
+                let descriptor = producer(op.operand_value(1).unwrap());
+                descriptor.dense_integer_32_array_attribute_usize_value("rawConstantIndices", 0).unwrap()
+            })
+        };
+        let normal = options([0, 1, 2, 3]);
+        let interleaved = options([0, 2, 1, 3]);
+        let mut expected = descriptors(&normal);
+        assert_ne!(expected[4], expected[5]);
+        expected.swap(4, 5);
+        assert_eq!(descriptors(&interleaved), expected);
+        let key = |options: &Options| {
+            let report = Compiler.report(&kernel, &target, options, &schedule);
+            report.require_applied("split_product_protocol").unwrap();
+            Compiler.code_generation_key(&target, options, &report).unwrap()
+        };
+        assert_ne!(key(&normal), key(&interleaved));
+
+        // Moving the same update ahead of its own projection creates a real dependency cycle.
+        let cyclic = options([2, 0, 1, 3]);
+        let error = Compiler.admit(&kernel, &target, &cyclic, &schedule).unwrap_err();
+        assert!(error.to_string().contains("cyclic wait"), "{error}");
+        let result = plan.with_warp_program(&step, projections, updates, |program| {
+            assert!(program.actions(WarpPhase::Iteration(WarpRole::Reserve)).is_err());
+            assert!(program.set(copies, &[StageRows]).is_err());
+            assert!(program.set(WarpPhase::Drain(WarpRole::Copy), &[]).is_err());
+            let first = program.actions(copies)?[0];
+            program.set(copies, &[first, first])
+        });
+        assert!(matches!(result, Err(Error::Invalid { message }) if message.contains("repeated")));
     }
 
     #[test]

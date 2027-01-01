@@ -432,6 +432,10 @@ store to every device or reduce integers across all devices. XLA allocates the a
 Floating-point reductions retain mesh order. To move data with XLA collectives instead, use
 [`KernelStagingContext::stage_peer_protocol`][xla-staging].
 
+`bind_peers` and `bind_multimem_peers` also accept devices of several processes if NVLink connects them, as within one
+machine. A device can then only access the outputs of the other devices, and the system needs multicast memory. Devices
+without a direct connection (e.g., on two machines) need `stage_peer_protocol`.
+
 A protocol can also transfer an input before the first run, directly to an output that the body only uses after its
 first exchange point. The following peer kernel gathers the left rows of two devices this way. A second, ordinary kernel
 multiplies them by the local right matrix. Keep the product in its own kernel. A peer kernel with an exchange point runs
@@ -742,6 +746,24 @@ Use `report.require_applied("product_pipeline")?` to check for a specialized sch
 order, placement and resource use. An ignored `product_pipeline` identifies the failed match and its source location.
 Automatic and required schedules can generate identical code. Compare tuning keys before timing both.
 
+The [batched product example][batched-example] uses three stages to load `BF16` tiles while the current product
+accumulates in `F32` tensor memory. Consecutive row blocks share the same right operand. The example verifies the
+bounds of all six products without enumerating any grid points, then checks that the compiler applied the product
+loop schedule. It runs without a GPU.
+
+```sh
+cargo run -p ryft --no-default-features --features mosaic --example kernels_mosaic_batched
+```
+
+The [guided attention example][guided-example] assigns warps to a single block for the forward pass and splits the
+gradient products across two blocks. It binds the same schedule separately to a handwritten pullback and one derived
+from the tile operations. Run it on the host to check a two-token case and compare the launches and shared memory
+requirements at three sequence lengths.
+
+```sh
+cargo run -p ryft --features mosaic --example kernels_guided_attention
+```
+
 The [copy example][schedule-example] shows how to select two loads and reserve space for one of them. Run it from
 the repository root with:
 
@@ -1022,10 +1044,17 @@ Pointwise functions such as `exp`, `log`, `sqrt`, `sin`, `tanh` and `erf` call t
 from the host interpreter in the last bits. They accept default and highest accuracy. Explicit error tolerances are
 unsupported.
 
-For default-accuracy `F32` exponentials, `Options::with_approximate_exp(true)` multiplies the input by `log₂(e)` in
-`F32` and uses the hardware `ex2.approx.ftz.f32` instruction. It flushes subnormal inputs and results to signed zero.
-Rounding the scaled input can increase the error for large magnitudes. The option leaves highest accuracy, other element
-types and log-sum-exp reductions unchanged.
+Use `options.with_exponential(Exponential::Approximate)` to approximate default-accuracy `F32` exponentials. The
+compiler multiplies the input by `log₂(e)` in `F32` and uses the hardware `ex2.approx.ftz.f32` instruction. The
+instruction flushes subnormal inputs and results to signed zero. Rounding the scaled input can increase the error for
+large magnitudes. The option leaves highest accuracy, other element types and log-sum-exp reductions unchanged. Read
+the selected policy with `options.exponential()` or restore ordinary lowering with
+`options.with_exponential(Exponential::Default)`.
+
+For paired rows of `exp(x - y)`, `FusedDifferences` scales the operands before subtracting. This can introduce a
+non-zero exponent even for equal inputs. Keep both scaled operands finite. `BaseTwoDifferences` can reuse a shift
+already in base two, and `Mixed` substitutes a cubic for selected column pairs. See the
+[arithmetic policies][exponential] for the range limits and the report settings that distinguish these choices.
 
 Floating-point minimum and maximum propagate NaNs, but the result can have a different NaN payload. A bitcast after
 either operation can expose this difference. Use `select` to preserve the chosen input's bits when a predicate already
@@ -1197,11 +1226,11 @@ a launch with more blocks than processors, compare schedules that use less of bo
 slower. A block that allocates tensor memory inside a loop keeps other blocks from allocating until it ends, so allocate
 before the loop if possible.
 
-The [scheduling example][schedules] compares two stage counts with the same scratch budget. Pipeline stages also
-control warpgroup matrix products with automatic grouping. A `BF16` product with 32 contracting elements issues two
-groups of 16. Requesting more than two stages for that product leaves the generated waits unchanged, so the compiler
-reports two effective stages. To vary the launch itself, try `options.with_launch(Launch::new(64)?)`. The compiler still
-enforces each operation's thread requirements.
+When comparing schedules, vary the pipeline stages and scratch budgets. Pipeline stages also control warpgroup matrix
+products with automatic grouping. A `BF16` product with 32 contracting elements issues two groups of 16. Requesting more
+than two stages for that product leaves the generated waits unchanged, so the compiler reports two effective stages. To
+vary the launch itself, try `options.with_launch(Launch::new(64)?)`. The compiler still enforces each operation's thread
+requirements.
 
 ### Verification and Execution
 
@@ -1211,11 +1240,24 @@ Call `definition.verify()` to obtain a `VerifiedKernel`. Pass it to `Compiler::m
 calls.
 
 From a Ryft checkout, run `cargo test -p ryft-mosaic --lib --features xla` to check lowering, serialization and the XLA
-adapter without a GPU. Lowering, MLIR verification and serialization on the host leave device code generation and
-execution untested, as does enabling the `mosaic` feature.
+adapter without a GPU.
 
-A compute capability counts as supported only after kernels run on a device of that capability and reproduce the
-interpreter's results. To check execution on your GPU, run the [CUDA example](#running-a-kernel-on-cuda).
+On a machine with an NVIDIA GPU, set `PJRT_PLUGIN_CUDA_13_LIB` or `PJRT_PLUGIN_CUDA_12_LIB` to the path of the matching
+PJRT plugin and run the ignored tests by name. They compile kernels natively, execute them and compare the results with
+the host interpreter.
+
+```sh
+timeout 600 cargo test -p ryft-mosaic --lib --features xla -- --ignored --nocapture --test-threads=1 \
+  test_compiler_compile_gpu test_compiler_compile_cluster_gpu test_lowering_wait_tma_out_of_order_gpu
+```
+
+Add `test_lowering_wgmma_gpu` on compute capability `9.0` and `test_lowering_nvfp4_gpu` on `12.0` or `12.1`. The kernels
+of `test_compiler_compile_failed_assertion_gpu` and `test_lowering_nvfp4_sparse_invalid_metadata_gpu` trap on purpose
+and leave the device unusable for the rest of the process, so run each of these tests in a process of its own.
+
+Lowering, MLIR verification and serialization on the host leave device code generation and execution untested, and so
+does enabling the `mosaic` feature. A compute capability counts as supported only after the ignored tests launch the
+kernels on a device of that capability and reproduce the interpreter's results.
 
 ## Further Reading
 
@@ -1227,15 +1269,17 @@ upstream ABI remains experimental.
 [decoder]: https://docs.rs/crate/ryft/latest/source/examples/kernels/paged_decode/kernels.rs
 [diagnostics]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#diagnosing-a-compiler-rejection
+[exponential]: https://docs.rs/ryft-mosaic/latest/ryft_mosaic/kernels/gpu/enum.Exponential.html
 [gpu]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/mod.rs
 [guide]: https://platanios.ai/ryft/
 [guide-mosaic-gpu]: https://platanios.ai/ryft/kernels/mosaic-gpu.html
+[guided-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/guided_attention/main.rs
 [native-example]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/native.rs
 [pallas]: https://docs.jax.dev/en/latest/pallas/index.html
 [ryft-kernels]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md
+[batched-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/mosaic_batched.rs
 [schedule-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/mosaic_schedule.rs
 [schedule-tests]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/scheduling/explicit.rs
-[schedules]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#choosing-a-schedule
 [tile-streams]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#pipelining-a-few-tiles
 [tmem]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/tmem.rs
 [torch]: https://docs.rs/crate/ryft-mosaic/latest/source/examples/torch/

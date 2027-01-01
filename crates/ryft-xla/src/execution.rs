@@ -5861,7 +5861,7 @@ pub(crate) mod tests {
             )
             .unwrap(),
         );
-        let message = "cross-process kernel execution requires a qualified collective ordering and completion contract";
+        let message = "kernel execution requires a mesh with a device of the submitting process";
         assert!(matches!(
             session.prepare_execution_resources(&program),
             Err(Error::KernelCall(KernelCallError::Invalid { message: actual })) if actual == message,
@@ -5873,6 +5873,24 @@ pub(crate) mod tests {
             session.execute_async_using_arrays(&program, vec![input]),
             Err(Error::KernelCall(KernelCallError::Invalid { message: actual })) if actual == message,
         ));
+    }
+
+    #[test]
+    fn test_session_prepare_execution_resources_kernels_on_several_processes() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "device", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let source = identity_program(replicated_scalar_type(&mesh, DataType::F32));
+        let lowered = session.lower_program(&source, 0, &CompilationOptions::new(mesh.clone())).unwrap();
+        let program = session.compile_program(&lowered).unwrap();
+        let program = with_kernel_execution_marker(&session, &mesh, program);
+
+        // Each process launches the kernels of its own devices, so the mesh can have devices of other processes.
+        let axis = MeshAxis::new("device", 2, MeshAxisType::Auto).unwrap();
+        let remote_device = Device::new(2048, client.process_index().unwrap() + 1);
+        let devices = vec![mesh.devices()[0], remote_device];
+        let shared_mesh = DeviceMesh::new(LogicalMesh::new(vec![axis]).unwrap(), devices).unwrap();
+        assert!(session.prepare_execution_resources(&program.with_mesh(shared_mesh)).is_ok());
     }
 
     #[test]

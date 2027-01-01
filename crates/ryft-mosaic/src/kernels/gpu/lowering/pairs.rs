@@ -205,9 +205,10 @@ impl<'c, 't> Lowering<'c, 't> {
     /// Emits a release fence at cluster scope that only orders accesses of the calling block to its own shared memory.
     /// Together with a relaxed arrival directly after it, the fence has the order [`ClusterOrder::Shared`].
     ///
-    /// A barrier that publishes data to the other block also has to report in [`Self::global_accesses`] that it does
-    /// not order global memory. The [signals of a stream](crate::kernels::gpu::lowering::streams#memory-ordering) do
-    /// not report it, because a stream only admits kernels whose programs exchange no data through global memory.
+    /// A general barrier between blocks must report in [`Self::global_accesses`] that it does not order global memory.
+    /// The internal [signals of a stream](crate::kernels::gpu::lowering::streams#memory-ordering) and those of a
+    /// split-product loop need no such report. Neither admits communication through global memory between signals.
+    /// The split-product loop drains its additive stores separately and never loads their destination.
     pub(super) fn fence_shared_release(&self, block: &mut DetachedBlock<'c, 't>) -> Result<(), Error> {
         // The pinned runtime cannot restore the `order` of `nvvm.fence.sync_restrict` from bytecode.
         self.void_intrinsic(block, "llvm.nvvm.fence.release.sync_restrict.space.cta.scope.cluster", &[])

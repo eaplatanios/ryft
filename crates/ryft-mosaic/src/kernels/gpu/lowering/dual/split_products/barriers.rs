@@ -34,13 +34,14 @@
 //! The [`split_products`](crate::kernels::gpu::scheduling::split_products) module lists all completion barriers of the
 //! schedule along with their users.
 
+use ryft_mlir::dialects::nvvm::{SharedSpace, Tcgen05FenceKind};
 use ryft_mlir::dialects::{llvm, nvvm};
 use ryft_mlir::{Block, DetachedBlock, Type};
 
 use crate::kernels::gpu::Error;
 use crate::kernels::gpu::lowering::{KernelValue, Lowering, append};
 use crate::kernels::gpu::scheduling::placement::{Completion, SIGNALS, SplitProductPlacement, WarpJoin};
-use crate::kernels::gpu::scheduling::split_products::{REDUCTION_THREADS, ROW_THREADS};
+use crate::kernels::gpu::scheduling::split_products::{READERS_DONE, REDUCTION_THREADS, ROW_THREADS};
 use crate::kernels::gpu::synchronization::ClusterOrder;
 
 /// Local completion barriers and warp barriers of a split-product loop, at the locations that its placement selects.
@@ -52,12 +53,68 @@ pub(crate) struct SplitProductBarriers<'o, 'c, 't> {
     /// Shared memory pointers to this block's copies of the completion barriers, indexed by [`Completion::index`].
     /// The placement has already been applied to the addresses.
     completions: [KernelValue<'c, 't>; SIGNALS],
+
+    /// Local completion of the input needed only for the second publication.
+    late_rows: Option<KernelValue<'c, 't>>,
+
+    /// The early publication occurs inside the same fragment loop as the late one.
+    early_release: Option<KernelValue<'c, 't>>,
+
+    /// With 256 rows the two updates read packed tensor memory and have separate signals from the peer exchange.
+    wide: bool,
+
+    /// Actual participant counts from the assigned ranges.
+    participants: [usize; 2],
+
+    /// The first projection's reader completion is a local handoff from each warp to the matrix issuer.
+    release_by_warp: bool,
 }
 
 impl<'o, 'c, 't> SplitProductBarriers<'o, 'c, 't> {
     /// Binds the shared memory pointers of the completion barriers, which must be in logical order.
-    pub(super) fn new(placement: &'o SplitProductPlacement, completions: [KernelValue<'c, 't>; SIGNALS]) -> Self {
-        Self { placement, completions }
+    pub(super) fn new(
+        placement: &'o SplitProductPlacement,
+        completions: [KernelValue<'c, 't>; SIGNALS],
+        wide: bool,
+    ) -> Self {
+        Self {
+            placement,
+            completions,
+            wide,
+            participants: [ROW_THREADS.len(), REDUCTION_THREADS.len()],
+            late_rows: None,
+            early_release: None,
+            release_by_warp: false,
+        }
+    }
+
+    /// Sets the thread counts for both joins and selects how row readers signal completion.
+    pub(super) fn with_participants(mut self, rows: usize, reductions: usize, release_by_warp: bool) -> Self {
+        self.participants = [rows, reductions];
+        self.release_by_warp = release_by_warp;
+        self
+    }
+
+    /// Binds the second completion and the optional release of the first completion.
+    pub(super) fn with_row_copies(mut self, late: KernelValue<'c, 't>, release: Option<KernelValue<'c, 't>>) -> Self {
+        self.late_rows = Some(late);
+        self.early_release = release;
+        self
+    }
+
+    /// Whether each row warp signals the leader after reading both fragments of the first projection.
+    pub(crate) fn release_by_warp(&self) -> bool {
+        self.release_by_warp
+    }
+
+    /// Local signal for the copy issuer after the first publication joins.
+    pub(crate) fn early_release(&self) -> Option<KernelValue<'c, 't>> {
+        self.early_release
+    }
+
+    /// Returns the completion of the separately staged second row load.
+    pub(crate) fn late_rows(&self) -> Option<KernelValue<'c, 't>> {
+        self.late_rows
     }
 
     /// Returns the pointers of all completion barriers in logical order.
@@ -66,7 +123,7 @@ impl<'o, 'c, 't> SplitProductBarriers<'o, 'c, 't> {
     }
 
     /// Returns the pointer of this block's copy of `completion`.
-    pub(super) fn completion(&self, completion: Completion) -> KernelValue<'c, 't> {
+    pub(crate) fn completion(&self, completion: Completion) -> KernelValue<'c, 't> {
         self.completions[completion.index()]
     }
 }
@@ -82,7 +139,7 @@ impl<'c, 't> Lowering<'c, 't> {
         phase: KernelValue<'c, 't>,
     ) -> Result<(), Error> {
         self.wait_cluster_barrier(block, barriers.completion(completion), phase)?;
-        self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)
+        self.tmem_fence(block, Tcgen05FenceKind::After)
     }
 
     /// Joins the row warps. When publishing a result, complete the tensor reads and make the stores visible in the
@@ -91,14 +148,14 @@ impl<'c, 't> Lowering<'c, 't> {
         &self,
         block: &mut DetachedBlock<'c, 't>,
         barriers: &SplitProductBarriers<'_, 'c, 't>,
-        publish: Option<nvvm::SharedSpace>,
+        publish: Option<SharedSpace>,
     ) -> Result<(), Error> {
         if let Some(space) = publish {
-            self.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)?;
+            self.tmem_fence(block, Tcgen05FenceKind::Before)?;
             self.fence_async_shared_space(block, space)?;
         }
 
-        self.warp_barrier(block, barriers.placement.join(WarpJoin::Rows).index(), ROW_THREADS.len())
+        self.warp_barrier(block, barriers.placement.join(WarpJoin::Rows).index(), barriers.participants[0])
     }
 
     /// Joins the four reduction warps without blocking row computation on the same block. The caller must first emit
@@ -108,7 +165,7 @@ impl<'c, 't> Lowering<'c, 't> {
         block: &mut DetachedBlock<'c, 't>,
         barriers: &SplitProductBarriers<'_, 'c, 't>,
     ) -> Result<(), Error> {
-        self.warp_barrier(block, barriers.placement.join(WarpJoin::Reduction).index(), REDUCTION_THREADS.len())
+        self.warp_barrier(block, barriers.placement.join(WarpJoin::Reduction).index(), barriers.participants[1])
     }
 
     /// Initializes a local completion barrier with the expected number of arrivals per phase. A single thread must run
@@ -167,8 +224,8 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Contributes one arrival to the leader's copy of `completion`. Both blocks use cluster scope, including the
-    /// leader itself. The caller selects one thread per block and emits this only after the work that the signal
-    /// announces.
+    /// leader itself. The caller selects one thread per participant, which can be a block or a row warp, and emits this
+    /// only after the work that the signal announces.
     pub(crate) fn signal_leader(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -176,7 +233,22 @@ impl<'c, 't> Lowering<'c, 't> {
         completion: Completion,
     ) -> Result<(), Error> {
         let leader = self.leader_barrier(block, barriers.completion(completion))?;
-        self.arrive_cluster_barrier(block, leader, ClusterOrder::Global)
+        // The tensor fences and warp joins precede these signals. For wide rows the updates only need local
+        // publication, and the last tensor read releases the columns independently of the additive global stores. The
+        // reduction warps drain those stores separately. The peer publishes its own exchange destination with `Ready`
+        // and orders the read of the leader's source with a separate full release.
+        let order = match completion {
+            // Only the verified reader handoff repurposes this panel barrier. Its tensor reads are fenced before the
+            // full warp join. No global memory is exchanged through this signal.
+            READERS_DONE if barriers.wide && barriers.release_by_warp => ClusterOrder::Shared,
+            Completion::Transformed | Completion::Partial(1) | Completion::Ready | Completion::Released
+                if barriers.wide =>
+            {
+                ClusterOrder::Shared
+            }
+            _ => ClusterOrder::Global,
+        };
+        self.arrive_cluster_barrier(block, leader, order)
     }
 
     /// Waits until the phase of `barrier` with parity `phase` completes. Only a thread of the leader can run this wait,
@@ -196,6 +268,7 @@ impl<'c, 't> Lowering<'c, 't> {
 mod tests {
     use pretty_assertions::assert_eq;
 
+    use ryft_mlir::dialects::nvvm::SharedSpace;
     use ryft_mlir::{Context, Operation, Value};
 
     use crate::kernels::gpu::lowering::tests::{integer_constant, lowering, producer};
@@ -225,7 +298,7 @@ mod tests {
         let block = context.block(&[(pointer.as_ref(), location); SIGNALS]);
         let completions = std::array::from_fn(|index| block.argument(index).unwrap().as_ref());
         let placement = SplitProductPlacement::default();
-        let barriers = SplitProductBarriers::new(&placement, completions);
+        let barriers = SplitProductBarriers::new(&placement, completions, false);
         assert_eq!(barriers.completions(), &completions);
         assert_eq!(barriers.completion(Completion::Load(0, 0)), completions[0]);
         assert_eq!(barriers.completion(Completion::Load(1, 1)), completions[3]);
@@ -246,7 +319,7 @@ mod tests {
         let phase = block.argument(SIGNALS).unwrap().as_ref();
         let lowering = lowering(&context, phase, phase);
         let placement = SplitProductPlacement::default();
-        let barriers = SplitProductBarriers::new(&placement, completions);
+        let barriers = SplitProductBarriers::new(&placement, completions, false);
 
         // The 256 row threads and the 128 reduction threads use separate native barriers.
         lowering.join_split_product_rows(&mut block, &barriers, None).unwrap();
@@ -260,7 +333,7 @@ mod tests {
 
         // A publishing join completes the tensor reads and the shared stores first.
         let mut block = context.block(&arguments);
-        lowering.join_split_product_rows(&mut block, &barriers, Some(nvvm::SharedSpace::Cluster)).unwrap();
+        lowering.join_split_product_rows(&mut block, &barriers, Some(SharedSpace::Cluster)).unwrap();
         assert_eq!(
             names(&block),
             [
@@ -276,7 +349,7 @@ mod tests {
         let mut block = context.block(&arguments);
         let completions = std::array::from_fn(|index| block.argument(index).unwrap().as_ref());
         let phase = block.argument(SIGNALS).unwrap().as_ref();
-        let barriers = SplitProductBarriers::new(&placement, completions);
+        let barriers = SplitProductBarriers::new(&placement, completions, false);
         lowering.acquire_split_product(&mut block, &barriers, Completion::Staged(0), phase).unwrap();
         assert_eq!(names(&block), ["scf.while", "nvvm.tcgen05.fence"]);
     }
@@ -327,7 +400,7 @@ mod tests {
         // One arrival goes to the mapped barrier alone, without multicast.
         let mut block = context.block(&arguments);
         let completions = std::array::from_fn(|index| block.argument(index).unwrap().as_ref());
-        let barriers = SplitProductBarriers::new(&placement, completions);
+        let barriers = SplitProductBarriers::new(&placement, completions, false);
         lowering.signal_leader(&mut block, &barriers, Completion::Staged(1)).unwrap();
         assert_eq!(
             names(&block),
