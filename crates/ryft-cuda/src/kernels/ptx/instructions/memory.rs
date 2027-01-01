@@ -285,9 +285,9 @@ impl<'k> Pointer<'k, Global, f32> {
 }
 
 impl<'k, T: Element> Pointer<'k, Shared, T> {
-    /// Returns the pointer to the same offset in the shared memory of the block with the given rank in the cluster. The
-    /// verifier checks a rank that follows from constants and the rank of the executing block. The author ensures that
-    /// any other rank is less than the number of blocks.
+    /// Returns the pointer to the same offset in the shared memory of the block with the given rank in the cluster.
+    /// The verifier checks a rank that follows from constants and the rank of the executing block. The author ensures
+    /// that any other rank is less than the number of blocks.
     #[track_caller]
     pub fn in_cluster_block(self, rank: impl IntoValue<'k, u32>) -> Pointer<'k, ClusterShared, T> {
         let kernel = self.kernel();

@@ -377,8 +377,8 @@ where
 
 /// Side of a product for which [`RegisterMatrix::load`] arranges the registers of an input.
 ///
-/// The tensor cores read neighboring registers, and the two sides need the elements of a thread in different orders. An
-/// input that is loaded for the other side gives the same result, but `ptxas` then adds about two to four moves for
+/// The tensor cores read neighboring registers, and the two sides need the elements of a thread in different orders.
+/// An input that is loaded for the other side gives the same result, but `ptxas` then adds about two to four moves for
 /// each `mma.sync`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ProductSide {

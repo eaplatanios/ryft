@@ -117,10 +117,10 @@ impl InstructionFamily for ClusterOperation {
 
 /// Answer to a request for a further cluster position.
 ///
-/// The grid of a launch normally determines which clusters a GPU runs, and each one starts and ends on its own. With
-/// _cluster launch control_, a running cluster can instead take over the position of a cluster that has not started.
-/// The hardware then never launches that cluster. A kernel that takes over further positions in a loop keeps its setup
-/// and its loads in flight, and fast blocks take more work than slow ones.
+/// The grid of a launch normally determines which clusters a GPU runs, and each one starts and ends on its own.
+/// With _cluster launch control_, a running cluster can instead take over the position of a cluster that has not
+/// started. The hardware then never launches that cluster. A kernel that takes over further positions in a loop keeps
+/// its setup and its loads in flight, and fast blocks take more work than slow ones.
 ///
 /// [`KernelBuilder::request_cluster`] asks for a position asynchronously, and [`KernelBuilder::read_cluster_claim`]
 /// reads the answer once its transaction barrier has completed. A claim that did not succeed means that every position
@@ -216,8 +216,8 @@ mod tests {
         Process,
     }
 
-    /// Returns a program that counts how often each position is processed and which blocks the hardware launched. A
-    /// bulk copy adds to four numbers for each position, because it moves at least 16 bytes.
+    /// Returns a program that counts how often each position is processed and which blocks the hardware launched.
+    /// A bulk copy adds to four numbers for each position, because it moves at least 16 bytes.
     fn claim_program(blocks_per_cluster: u32) -> Result<Program, Error> {
         let mut signature = KernelSignature::new("claims");
         let visits = signature.pointer::<u32>("visits", 16);

@@ -271,8 +271,8 @@ impl InstructionFamily for BulkCopyOperation {
 }
 
 impl<'k> TensorMap<'k> {
-    /// Brings the descriptor into the cache of the copy hardware, which shortens the first copy that uses it. One
-    /// thread of the block is enough.
+    /// Brings the descriptor into the cache of the copy hardware, which shortens the first copy that uses it.
+    /// One thread of the block is enough.
     #[track_caller]
     pub fn prefetch(self) {
         let inputs = vec![Operand::Register(self.address())];
@@ -342,8 +342,8 @@ impl<'k> TensorMap<'k> {
 ///   - Several warps join at a transaction barrier before one of them hands their stores to a copy. Join them at a
 ///     [`NamedBarrier`](crate::kernels::ptx::NamedBarrier) instead.
 ///   - A thread fills one part of an allocation while a copy reads another one, but the distance is only known on the
-///     device or differs between iterations of a loop. Use several allocations, constant distances or a host loop. A
-///     loop with waits is accepted if the address of its copies varies.
+///     device or differs between iterations of a loop. Use several allocations, constant distances or a host loop.
+///     A loop with waits is accepted if the address of its copies varies.
 ///   - The thread that issues the copies of a loop may retire inside that loop. Let it leave the loop first.
 ///
 /// [`permute_offset`]: crate::CudaTensorMapSwizzle::permute_offset
