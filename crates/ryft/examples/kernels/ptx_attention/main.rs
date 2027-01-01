@@ -1,16 +1,21 @@
 //! Compute grouped-query attention and its pullback on B200 and DGX Spark with kernels written at the level of PTX
 //! instructions.
 //!
-//! Start with the example `kernels_ptx_matrix_product` in `ptx_matrix_product.rs`, which introduces the language with
-//! one short kernel.
-//!
 //! # Terms
 //!
 //! - **PTX** is the text form of a GPU program. The tool **`ptxas`** of the CUDA toolkit assembles it for one GPU.
 //! - **Tensor cores** are the matrix units of the GPU. One of their instructions multiplies two small matrices.
-//! - A **warp** is a group of 32 threads that run together. A **block** is a group of warps on one processor of the
-//!   GPU, which exchange values through fast **shared memory**. The **grid** of a launch contains all its blocks.
+//! - **Tensor memory** belongs to the tensor cores of a B200. Each block has 128 rows and 512 columns of `F32` there,
+//!   and the products write their results to it.
+//! - A **warp** is a group of 32 threads that run together, and a **warpgroup** consists of four consecutive warps,
+//!   which have the same number of registers. A **block** is a group of warps on one processor of the GPU, which
+//!   exchange values through fast **shared memory**. The **grid** of a launch contains all its blocks.
 //! - A **cluster** is a group of blocks on neighboring processors that can access the shared memory of each other.
+//! - A **transaction barrier** counts arrivals of threads, bytes of copies and finished products. It completes when all
+//!   of them are there.
+//! - A **tensor fence** orders accesses to tensor memory with the waits and arrivals around them.
+//! - A **proxy fence** orders ordinary loads and stores of shared memory before later accesses of copies and tensor
+//!   cores, which reach this memory on another path.
 //! - A **tile** is the part of a matrix that a block or a cluster handles at a time.
 //! - A **tensor map** describes the shape and strides of an array, so that one instruction can copy a box of it.
 //! - A **CUDA graph** is a recorded sequence of launches that the driver replays as a whole.
@@ -18,27 +23,6 @@
 //!   head**. A **row head** is a row axis of the backward pass, which interleaves the rows of one or more query heads.
 //! - The **cotangent** of an array, such as dO for O, is the derivative of a scalar with respect to it.
 //!   The **pullback** computes dQ, dK and dV from dO.
-//!
-//! # The Kernels
-//!
-//! The example translates FlashAttention-4 4.0.0b45, whose kernels combine tensor cores, bulk copies and warps with
-//! different roles. [`ryft::cuda::kernels::ptx`] records such a kernel instruction by instruction while a Rust function
-//! runs. The program is then checked, converted to PTX and assembled by `ptxas`. Each module names the files and
-//! functions that it translates and the differences. The license of the original is in `LICENSE-FLASH-ATTENTION-4`.
-//!
-//! The two GPUs need different schedules for the products, because only B200 has **tensor memory**. There, one warp
-//! starts the products of a whole block, and other warps fetch the results. On DGX Spark, every warp multiplies with
-//! its own registers:
-//!
-//! | Module               | GPU       | Products Go To    | Needs These Helper Kernels                      |
-//! | -------------------- | --------- | ----------------- | ----------------------------------------------- |
-//! | `forward`            | B200      | Tensor memory     |                                                 |
-//! | `backward`           | B200      | Tensor memory     | `preprocess`, `zero`, `postprocess` for all     |
-//! | `forward_registers`  | DGX Spark | Registers         |                                                 |
-//! | `backward_registers` | DGX Spark | Registers         | `preprocess`, `postprocess` for dQ              |
-//!
-//! Both pairs have the same formulas, so the derived gradients work on both GPUs. If you only want to understand one
-//! pair, take the one for DGX Spark. Its schedules are shorter, because all warps do the same work.
 //!
 //! # The Pass
 //!
@@ -62,18 +46,130 @@
 //!
 //! On DGX Spark, `backward` stores dK and dV itself. The graph then has neither `zero` nor the last two kernels.
 //!
-//! The kernels have two masks. With the causal one, each token attends to itself and to earlier tokens. The other one
-//! serves a batch of [sequences with padding](#sequences-with-padding), in which every token attends to all tokens of
-//! its sequence. Only the kernels for B200 have it.
+//! The scores are not divided by the square root of the number of channels. FlashAttention-4 takes this scale as an
+//! argument, and the comparison with it sets the scale to one. To scale the scores, multiply the queries before the
+//! call and dQ after it, or change the formula as [Changing the Kernel](#changing-the-kernel) describes.
 //!
-//! - `workload` owns the shapes, grids and tensor maps, selects the schedules, and rejects unsupported problems.
-//! - `preprocess` prepares the statistics of each row and clears the accumulators. It is a good first kernel to read.
-//! - `postprocess` converts the accumulators and shows how threads exchange values through shared memory.
-//! - `definitions` states the pass as portable kernels. The gradients can come from automatic differentiation.
-//! - `dataflow`, `bindings` and `compiler` run these definitions with the schedules of the PTX kernels.
-//! - `graph` owns the launch order and assembles and captures the kernels.
+//! # The Kernels
+//!
+//! The example translates FlashAttention-4 4.0.0b45 (see `LICENSE-FLASH-ATTENTION-4`).
+//! `DIFFERENCES-FLASH-ATTENTION-4.md` lists the original of each module and what the kernels here do in another way.
+//! You do not need it to understand them.
+//!
+//! [`ryft::cuda::kernels::ptx`] records a kernel instruction by instruction while a Rust function runs. The program is
+//! then checked, converted to PTX and assembled by `ptxas`. In the large kernels, the warps of a block have different
+//! _roles_. One loads the inputs, one starts the products, and others compute the exponentials or store results. All of
+//! this then overlaps, so the tensor cores rarely wait. Most of the code makes sure that no role uses data too early.
+//!
+//! The main line of this guide is attention with a causal mask on B200, in which each token attends to itself and to
+//! earlier tokens. Read the files in this order:
+//!
+//! 1. `ptx_matrix_product.rs`, a separate example. It introduces roles, transaction barriers and tensor memory.
+//! 2. `workload` owns the shapes, grids and tensor maps. Read the documentation and skip the functions.
+//! 3. `preprocess` prepares the statistics of each row and clears the accumulators. It has one role and no barrier.
+//! 4. `postprocess` converts the accumulators. Its threads exchange values through shared memory.
+//! 5. `forward` has several roles, a ring of buffers, and products that overlap with the exponentials.
+//! 6. `backward` has the same ideas, with two blocks that share each product.
+//! 7. `graph` owns the order of the launches. Its tests contain a reference in `f64`.
+//!
+//! The second part is about formulas from automatic differentiation:
+//!
+//! 8. `definitions` states the same computation as portable kernels. `tile_gradients` derives the backward formulas.
+//! 9. `compiler` and the documentation of `bindings` show how a definition gets the schedule of a kernel, and what is
+//!    rejected.
+//!
+//! The rest is optional:
+//!
+//! - [Sequences with padding](#sequences-with-padding) need another mask. `forward` and `backward` describe it in their
+//!   last sections, and the code for it says `Mask::Lengths`.
+//! - [DGX Spark](#dgx-spark) has kernels of its own, `forward_registers` and `backward_registers`.
+//! - `dataflow` and the code of `bindings` matter only if you change what a definition may look like.
 //! - `device` provides the context, stream and memory that a framework normally owns. Other PTX examples share it.
 //! - `benchmark` replays the graph and exchanges files with other implementations.
+//!
+//! # Running the Example
+//!
+//! ```bash
+//! cargo run --release -p ryft --no-default-features --features ptx --example kernels_ptx_attention
+//! ```
+//!
+//! The program traces and checks every kernel for three sequence lengths and prints its resources, which needs neither
+//! a GPU nor the CUDA toolkit. With a supported GPU and `ptxas` it then assembles the kernels for the shortest length
+//! and replays the graph on synthetic inputs. These variables change a run:
+//!
+//! | Variable     | Meaning                                                                                      |
+//! | ------------ | -------------------------------------------------------------------------------------------- |
+//! | `TARGET`     | `sm_100a` for B200 or `sm_121` for DGX Spark. The default is the GPU, or B200 without one    |
+//! | `FORMULAS`   | `derived` takes the formulas from the portable definitions with derived gradients            |
+//! | `RYFT_PTXAS` | Path of the assembler                                                                        |
+//! | `PTX`        | Folder for the PTX of all kernels                                                            |
+//!
+//! `FORMULAS` is `handwritten` by default. With `derived`, automatic differentiation provides the gradient of one tile
+//! and the pullback of the division by the row sums. People wrote everything else in both cases. This includes the
+//! forward pass, the order of the tiles, the layout of the accumulators and the schedules. `compiler` describes the
+//! other choices.
+//!
+//! `benchmark` describes runs on given inputs, which is also the way to run sequences with padding.
+//!
+//! # Speed
+//!
+//! This is the time relative to FlashAttention-4 4.0.0b45 with the causal mask on B200 (handwritten / derived formulas,
+//! median of 12 processes, `ptxas` 13.4.92):
+//!
+//! | Tokens | Forward       | Backward      | Both Passes   |
+//! | -----: | ------------- | ------------- | ------------- |
+//! |  2,048 | 0.929 / 0.930 | 0.987 / 0.987 | 0.969 / 0.972 |
+//! |  8,192 | 0.975 / 0.975 | 0.990 / 0.990 | 0.988 / 0.989 |
+//! | 32,768 | 0.981 / 0.983 | 0.992 / 0.992 | 0.990 / 0.990 |
+//!
+//! - With 8,192 and 32,768 tokens the lead for both passes is about 1%, so single runs can come out level.
+//! - The lead of the forward pass depends on the approximation of some exponentials, which FlashAttention-4 uses too.
+//!   `compiler` describes it. Without it, the forward kernel takes 8 to 14% longer.
+//! - O, dK and dV have the same bits as those of FlashAttention-4, and dQ differs only by the order of its additions.
+//! - With padding, the backward pass can be slower. For one sequence of 2,048 tokens all of its launches take 3% more
+//!   time, which the faster forward pass more than makes up for.
+//!
+//! `benchmark` describes how to repeat the comparison and what distorts it.
+//!
+//! On DGX Spark, both passes together take 0.86, 0.88 and 0.90 of the time of FlashAttention-4 for these lengths.
+//!
+//! # Reading the PTX and the Machine Code
+//!
+//! The first command writes the PTX of all kernels. The comment behind a line names the Rust file, line and column that
+//! recorded it. The other commands print the machine code, with the number of the PTX line in front of its
+//! instructions.
+//!
+//! ```bash
+//! PTX=ptx cargo run --release -p ryft --no-default-features --features ptx --example kernels_ptx_attention
+//! ptxas -arch=sm_100a -O3 -lineinfo -o forward.cubin ptx/attention_forward-2048.ptx
+//! nvdisasm -c -gp forward.cubin
+//! ```
+//!
+//! `-lineinfo` adds tables to the file and leaves the instructions as they are. `ptxas` moves instructions and merges
+//! equal ones, so the instructions of one line can be far apart, and some lines have none. The documentation of
+//! `forward` follows one product from Rust to the machine code. In your own program, `Ptx::origin` returns the Rust
+//! line of a PTX line.
+//!
+//! Rust checks end where the driver takes over. Tracing, checking and assembling a kernel are safe, and an error names
+//! the Rust line. The driver cannot check that the arrays of a launch have the sizes that the kernel expects, so the
+//! capture and the launch of the graph are `unsafe`. `graph` states what their caller promises.
+//!
+//! # DGX Spark
+//!
+//! The two GPUs need different schedules for the products, because only B200 has tensor memory. There, one warp starts
+//! the products of a whole block, and other warps fetch the results. On DGX Spark, every warp multiplies with its own
+//! registers:
+//!
+//! | Module               | GPU       | Products Go To    | Needs These Helper Kernels                      |
+//! | -------------------- | --------- | ----------------- | ----------------------------------------------- |
+//! | `forward`            | B200      | Tensor memory     |                                                 |
+//! | `backward`           | B200      | Tensor memory     | `preprocess`, `zero`, `postprocess` for all     |
+//! | `forward_registers`  | DGX Spark | Registers         |                                                 |
+//! | `backward_registers` | DGX Spark | Registers         | `preprocess`, `postprocess` for dQ              |
+//!
+//! Both pairs have the same formulas, so the derived gradients work on both GPUs. The schedules for DGX Spark are
+//! shorter, because all warps do the same work. If that is your GPU, read its pair instead of steps 5 and 6. The
+//! kernels are those for your GPU, unless `TARGET` selects the others.
 //!
 //! # Sequences with Padding
 //!
@@ -111,75 +207,101 @@
 //! - **Work:** the time depends on the lengths, because the kernels skip tiles without tokens. The arrays and the grids
 //!   still have their full size, so a much smaller `T` for a batch of short sequences saves memory and launches.
 //!
-//! # Running the Example
+//! # Changing the Kernel
+//!
+//! These are the places to change for another formula, mask, tile or pipeline on B200, and the checks that find
+//! mistakes.
+//!
+//! **A formula.** This example divides the scores by the square root of 128, i.e. it multiplies them by
+//! `c = 0.088388346`. These lines of `definitions` change, where `c` stands for the number:
+//!
+//! | Function                                | New Code                                                               |
+//! | --------------------------------------- | ---------------------------------------------------------------------- |
+//! | `weights`                               | `(product * c - select(mask, normalizer, infinity)).exp()`             |
+//! | `attend`                                | `select((shift - maximum) * (c * 1.442695f32) >= -8.0f32, ...)`        |
+//! | `attend`                                | `((shift - next) * c).exp()` and `((scores - next) * c).exp()`         |
+//! | `grouped_attention`, `padded_attention` | `shift * c + total.log()`                                              |
+//! | `written_tile_gradients`                | `c * (probability * (probability_cotangent + denominator_cotangent))`  |
+//!
+//! The derived gradient follows from `weights`. The parentheses make one constant of the two. The last line is for
+//! `FORMULAS=explicit` and needs the factor in front, because a test compares the order of the operations with the
+//! derived one. For `handwritten`, multiply each `LOG2_E` of `FlashAttention` in `forward` and `backward` by `c`, and
+//! the cotangents of the scores in `backward` too. `preprocess`, `postprocess` and the schedules stay the same, and the
+//! kernels for DGX Spark use the same formulas.
+//!
+//! The references in the tests are separate. Divide the scores there, and multiply the cotangents of the scores:
+//!
+//! - `graph`: `attention`
+//! - `definitions`: `reference` and `test_definitions_registers_values`. The logarithm in `small_attention` changes
+//!   like the one in `grouped_attention`.
+//! - `forward` and `backward`: `check_program`. On a GPU, `test_program_on_device` of `forward` then needs larger
+//!   queries, because no row would change its shift otherwise. `check_exact_program` of `backward` has to round the
+//!   cotangents of the scores, which are no longer exact.
+//!
+//! The bindings accept only formulas with the same shape. In the forward pass, the probability is the exponential of a
+//! score times a constant plus a value of its row. In the backward pass, it can be any elementwise formula that is zero
+//! for hidden keys. A constant factor of the scores can be at most one, because the product could otherwise overflow.
+//! Everything else is an error that names the missing part.
+//!
+//! **A mask.** `forward` visits blocks of 128 keys from the last visible one to the first and asks for a mask only in
+//! the first visit. `backward` starts with the tile of the diagonal and asks only in its first visits.
+//!
+//! | Mask                                                       | `forward`                | `backward`                  |
+//! | ---------------------------------------------------------- | ------------------------ | --------------------------- |
+//! | Hides more or fewer keys at the end of the last block      | `visible_keys`           | `first_visible_row`         |
+//! | Ends in another block                                      | Also `key_blocks`        | Also `query_tile`, `visits` |
+//! | Hides keys in several blocks                               | Also the calls of `hide` | Also `masked_visits`        |
+//! | Hides keys in front of visible ones, like a sliding window | Also `hide` itself       | Also `hide_scores`          |
+//!
+//! A mask in every visit adds a comparison and a selection for each score. On DGX Spark this changed the time of the
+//! forward pass by less than 0.5%. On B200 it was not measured. The bindings know only the two masks of this example,
+//! and for `backward` also a causal mask that hides the own key of each token. For any other mask, start with
+//! `FORMULAS=handwritten`. A row without any visible key needs a rule of its own, because its sum is zero.
+//!
+//! **A tile.** Three limits of a block decide the size of a work tile in `forward`, and all three are used up:
+//!
+//! - **Tensor memory** has 512 columns of 128 rows. A stage of 128 query rows needs 128 columns for the scores and
+//!   probabilities and 128 for the output, so a work tile has at most two stages.
+//! - **Shared memory** has 232,448 bytes. Seven buffers of 32 KiB fill it. These are the queries and the output of each
+//!   stage, and three slots that the blocks of keys and values use in turn.
+//! - **Registers** of all warps add up to 2,048 for each thread position.
+//!
+//! The extents of the boxes that `forward` copies and those in the tensor maps of `workload` must agree, and nothing
+//! compares them.
+//!
+//! **A pipeline.** `KEY_VALUE_SLOTS` in `forward` is the number of these slots, and no other code depends on it. Two
+//! slots give correct results, but the loads have less time. Four do not fit next to the other buffers. `test_program`
+//! and `test_kernel_verify` state the shared memory and need the new number. For a pipeline of your own, start with the
+//! picture in the documentation of [`Pipeline`](ryft::cuda::kernels::ptx::Pipeline). Then give every wait an arrival
+//! and count who arrives. The count is the usual mistake, and the verifier reports it.
+//!
+//! **Which check says what.** Run the checks in this order:
+//!
+//! - **`cargo run` without a GPU** finds memory that does not fit, missing waits and releases, wrong counts and most
+//!   missing tensor fences.
+//! - **The tests without a GPU** find tiles that are visited twice or never, and a definition that computes something
+//!   else than its reference. For the backward pass they also find every difference between the handwritten and the
+//!   derived formulas. For the forward pass they only compare the constants in both, and a mistake in
+//!   `padded_attention` that both share shows only on a GPU.
+//! - **The tests on the GPU** compare the results with the references. **Run them after every change of a schedule or
+//!   of a handwritten formula**, because the other tests miss most mistakes there. `test_kernels_capture_on_device`
+//!   also finds writes behind an array and the use of memory that nothing wrote. Its bound of 1% is for whole arrays,
+//!   so it can miss an error in a few rows. The tests that start with `test_program_on_device` compare single values.
+//! - **`PTX=<folder>`** before and after a change shows what changed in the program. A pure cleanup only changes
+//!   comments.
+//! - **`benchmark`** shows the effect on the time.
+//!
+//! Only wrong results on the GPU show the slot of a wrong cursor, a release before the last access or a wrong address.
+//! Nothing reports a missing proxy fence, and correct results do not show that a fence is unnecessary. Keep all fences
+//! in your own kernel until you have measured what one costs, and then look for a reason why the order holds without
+//! it.
 //!
 //! ```bash
-//! cargo run --release -p ryft --no-default-features --features ptx --example kernels_ptx_attention
+//! cargo test --release -p ryft --no-default-features --features ptx --example kernels_ptx_attention
 //! ```
 //!
-//! The program traces and checks every kernel for three sequence lengths and prints its resources, which needs neither
-//! a GPU nor the CUDA toolkit. With a supported GPU and `ptxas` it then assembles the kernels for the shortest length
-//! and replays the graph on synthetic inputs. These variables change a run:
-//!
-//! | Variable     | Meaning                                                                                      |
-//! | ------------ | -------------------------------------------------------------------------------------------- |
-//! | `TARGET`     | `sm_100a` for B200 or `sm_121` for DGX Spark. The default is the GPU, or B200 without one    |
-//! | `FORMULAS`   | `derived` takes the formulas from the portable definitions with derived gradients            |
-//! | `RYFT_PTXAS` | Path of the assembler                                                                        |
-//! | `PTX`        | Folder for the PTX of all kernels, which the next section reads                              |
-//!
-//! `compiler` describes the other choices of `FORMULAS`, and `benchmark` describes runs on given inputs, which is also
-//! the way to run sequences with padding.
-//!
-//! # From Rust to the Machine Code
-//!
-//! Every recorded instruction becomes one or a few lines of PTX, and `ptxas` turns these into machine instructions.
-//! This section follows the product of queries and keys in `forward`, from the call to the warps that wait for it.
-//! In `forward_registers` the same product is `RegisterMatrix::add_product`, which becomes `mma.sync` and `HMMA`.
-//! Its result is in registers after the instruction, so nothing waits.
-//!
-//! | Rust                                                    | PTX                                              | Machine Code            |
-//! | ------------------------------------------------------- | ------------------------------------------------ | ----------------------- |
-//! | `MatrixProduct::issue` in `Block::issue`                | `tcgen05.mma`, eight for the tile                | `UTCHMMA`, one for each |
-//! | `TensorMemory::commit` in `Block::commit`               | `tcgen05.commit` with the address of the barrier | `UTCBAR`                |
-//! | `scores_ready` and its `wait` in `Block::softmax_block` | `mbarrier.try_wait`, branch                      | `SYNCS.PHASECHK`, `BRA` |
-//! | `KernelBuilder::tensor_fence` behind the wait           | `tcgen05.fence::after_thread_sync`               | `NOP`                   |
-//! | `TensorColumns::load`                                   | `tcgen05.ld`                                     | `LDTM`                  |
-//!
-//! - `Block::multiply_scores` runs on the matrix warp. It issues the eight steps of a product with 128 x 128 scores
-//!   and returns immediately, because the tensor cores work on their own. The loop in `Block::issue` runs while Rust
-//!   records the kernel, so the PTX has eight products in a row instead of a loop. The last operand of the first one
-//!   is 0, because it replaces the old result, and the others add to it.
-//! - `Block::commit` asks the tensor cores to arrive at the barrier `scores_ready` when they are done. No thread waits.
-//! - `Block::softmax_block` runs on the softmax warps. They repeat `mbarrier.try_wait` with the same address in shared
-//!   memory until the tensor cores have arrived, and then load the scores from tensor memory. `ptxas` usually puts the
-//!   first try in the main path and the loop with the other tries at the end of the kernel.
-//! - The fence between the wait and the load has no instruction of its own on B200. It still belongs to the contract of
-//!   PTX and restricts the order that `ptxas` may choose. The documentation of `forward` lists the fences that it
-//!   omits.
-//!
-//! In `backward`, `Schedule::multiply_tile` issues the products and `Schedule::complete` commits them. Two things
-//! differ. The tensor cores of both blocks compute a product together, although only the first block issues it, so the
-//! PTX says `cta_group::2` and the machine code `UTCHMMA.2CTA`. A commit arrives at the same barrier in both blocks,
-//! which adds `multicast::cluster` and `UTCBAR.2CTA.MULTICAST`.
-//!
-//! The same works for any other line. The first command writes the PTX, where the comment behind a line names the Rust
-//! file, line and column that recorded it. The others print the machine code, with the number of the PTX line in front
-//! of its instructions.
-//!
-//! ```bash
-//! PTX=ptx cargo run --release -p ryft --no-default-features --features ptx --example kernels_ptx_attention
-//! ptxas -arch=sm_100a -O3 -lineinfo -o forward.cubin ptx/attention_forward-2048.ptx
-//! nvdisasm -c -gp forward.cubin
-//! ```
-//!
-//! `-lineinfo` adds tables to the file and leaves the instructions as they are. `ptxas` moves instructions and merges
-//! equal ones, so the instructions of one line can be far apart, and some lines have none. In your own program,
-//! `Ptx::origin` returns the Rust line of a PTX line.
-//!
-//! Rust checks end where the driver takes over. Tracing, checking and assembling a kernel are safe, and an error names
-//! the Rust line. The driver cannot check that the arrays of a launch have the sizes that the kernel expects, so the
-//! capture and the launch of the graph are `unsafe`. `graph` states what their caller promises.
+//! These are the tests without a GPU. For those on a GPU, which also need `ptxas`, append
+//! `-- --ignored --test-threads=1` and `--skip registers` on B200, or `registers test_run_case` on DGX Spark.
 
 mod backward;
 mod backward_registers;

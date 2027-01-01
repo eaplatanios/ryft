@@ -210,13 +210,18 @@ impl ForwardBindings {
         };
 
         let (visible, hidden) = (formula(true)?, formula(false)?);
-        if hidden.constant() != Some(0.0) || [visible.axes(0), visible.axes(1)] != [MATRIX_AXES, QUERY_AXES] {
-            return Err(mismatch("probability", "zero for hidden keys, and the shift of the query row"));
+        if hidden.constant() != Some(0.0) {
+            return Err(mismatch("probability", "zero for hidden keys, with a factor of the score up to one"));
+        }
+
+        if [visible.axes(0), visible.axes(1)] != [MATRIX_AXES, QUERY_AXES] {
+            return Err(mismatch("probability", "the shift of the query row"));
         }
 
         let exponent = visible.exponent().and_then(|exponent| exponent.slope_and_offset(0));
-        let (slope, offset) =
-            exponent.ok_or_else(|| mismatch("probability", "the exponential of a score plus an offset"))?;
+        let (slope, offset) = exponent.ok_or_else(|| {
+            mismatch("probability", "the exponential of a score with a factor up to one plus an offset")
+        })?;
         cover(&mut flow, &[&visible, &hidden]);
 
         // The reciprocal is computed once for each row.
@@ -322,7 +327,9 @@ pub(crate) enum Exponentials {
 
     /// Cubic polynomial in 16 of 128 columns and the hardware approximation in the others, like FlashAttention-4.
     /// The relative error of the polynomial stays below 1e-4 for finite results. A probability that exceeds the range
-    /// of `f32` becomes an arbitrary number instead of infinity. [`forward::power_of_two`] selects the columns.
+    /// of `f32` becomes an arbitrary number instead of infinity. [`forward::power_of_two`] selects the columns. On DGX
+    /// Spark, neither FlashAttention-4 nor the schedule here approximates any, so this is the same as
+    /// [`Self::Hardware`].
     Polynomial,
 }
 

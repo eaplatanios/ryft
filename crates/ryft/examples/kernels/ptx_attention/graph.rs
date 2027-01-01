@@ -409,7 +409,6 @@ mod tests {
         }
     }
 
-    // FlashAttention-4 launched its kernels with the same resources.
     #[test]
     fn test_kernel_verify() {
         for tokens in [2048, 8192, 32768] {

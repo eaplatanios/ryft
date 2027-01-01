@@ -1,9 +1,7 @@
 //! Kernel that computes the output and the logarithm of the normalizer of each query row on DGX Spark.
 //!
-//! [`forward`](super::forward) computes the same on B200. Both kernels share their formulas, but the schedule here is a
-//! different one. It started from the one that FlashAttention-4 4.0.0b45 uses on this GPU (see
-//! `LICENSE-FLASH-ATTENTION-4`). This is `FlashAttentionForwardSm120` in `flash_attn/cute/flash_fwd_sm120.py`, which
-//! takes its kernel from `FlashAttentionForwardSm80` in `flash_attn/cute/flash_fwd.py`.
+//! This is a detour from the kernels for B200. [`forward`](super::forward) computes the same there with the same
+//! formulas and another schedule. Both started from FlashAttention-4, which also has a kernel of its own for this GPU.
 //!
 //! # What Is Different on DGX Spark
 //!
@@ -34,7 +32,7 @@
 //!
 //! ```text
 //!   S = Q Kᵀ                   scores, 16 x 64
-//!   P = exp2(S log2(e) - s)    probabilities before normalization
+//!   P = exp2((S - s) log2(e))  probabilities before normalization
 //!   O = O · factor + P V       sums of values, 16 x 128
 //! ```
 //!
@@ -45,7 +43,7 @@
 //!
 //! | Warps | Registers | Task                                                                       |
 //! | ----- | --------: | -------------------------------------------------------------------------- |
-//! | 0-7   |       155 | Products, softmax and output of 16 rows                                    |
+//! | 0-7   |       248 | Products, softmax and output of 16 rows                                    |
 //! | 0     |           | Also starts the copies. It loads three tiles ahead of the one that it used |
 //!
 //! | Shared Memory          |  Bytes | Contents                                                   |
@@ -80,29 +78,6 @@
 //!
 //! With a causal mask the last tokens need the most work. Block 0 has the longest rows, so only short tiles are left
 //! when the processors run out of work. See [`work_tile`].
-//!
-//! # Differences from FlashAttention-4
-//!
-//! Each step was measured on top of the ones before it, for 2,048, 8,192 and 32,768 tokens with 8 key/value heads.
-//! The numbers are the change of the time of the forward pass in percent of FlashAttention-4, where a negative number
-//! is a gain. They come from a prototype of this kernel that `ptxas` 13.4.92 assembled.
-//!
-//! | Step                                                                               |  2,048 |  8,192 | 32,768 |
-//! | ---------------------------------------------------------------------------------- | -----: | -----: | -----: |
-//! | Bulk copies with tensor maps instead of `cp.async` by all threads                  |   +2.5 |   +1.1 |   +0.7 |
-//! | Mask only in the first visit                                                       |   -0.1 |   -0.2 |   +0.4 |
-//! | Registers of the keys and values in the order of `mma.sync` (see [`ProductSide`])  |   -1.1 |   -1.0 |   -1.6 |
-//! | One block of 128 rows for each processor instead of two of 64, and four slots      |   -3.0 |   -5.3 |   -6.4 |
-//! | Longest rows first                                                                 |   -3.7 |   -1.5 |   -0.4 |
-//! | O is only multiplied by `factor` if a row of the warp needs it                     |   -1.1 |   -1.8 |   -2.0 |
-//!
-//! This kernel takes 0.94, 0.92 and 0.91 of the time of FlashAttention-4 for the three lengths, with the handwritten
-//! and with the derived formulas.
-//!
-//! - The two blocks of FlashAttention-4 on a processor each load their own keys and values. One block with twice the
-//!   rows needs half of these copies, and the memory of the second one becomes the longer ring.
-//! - A warp of its own for the copies was not faster. It also leaves too few registers for the other eight.
-//! - The kernel is specialized for whole tiles and a fully causal mask, like the one for B200.
 
 use std::ops::Sub;
 

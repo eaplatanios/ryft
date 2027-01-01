@@ -1,8 +1,6 @@
 //! Kernels that prepare the inputs and the accumulators of the backward pass.
 //!
-//! The preprocess kernel translates `FlashAttentionBackwardPreprocess.kernel` in
-//! `flash_attn/cute/flash_bwd_preprocess.py` of FlashAttention-4 4.0.0b45 (see `LICENSE-FLASH-ATTENTION-4`). One block
-//! of 256 threads handles 128 rows:
+//! The preprocess kernel started from FlashAttention-4. One block of 256 threads handles 128 rows:
 //!
 //! ```text
 //! thread             0         1    ...    15   │   16        17   ...    31   │  ...
@@ -16,14 +14,8 @@
 //! arrays of a tile without tokens. They do not clear its accumulators either, because `postprocess` does not read
 //! them.
 //!
-//! There are three differences. FlashAttention-4 lets the upper half of the block write the normalizers of the next
-//! tile a second time, while this kernel only writes its own rows. The tiles here are always complete, so no row needs
-//! a bounds check. The original can start before the preceding kernel ends and then waits with `griddepcontrol.wait`,
-//! which [`CudaKernelGraph`](ryft::cuda::CudaKernelGraph) does not offer.
-//!
-//! FlashAttention-4 clears the key and value accumulators with two `memset` commands. A graph of Ryft records only
-//! kernels, so [`zero_program`] clears both of them instead. DGX Spark has no such accumulators and only needs the
-//! preprocess kernel, which is the same there.
+//! A graph of Ryft records only kernels, so [`zero_program`] clears the accumulators of the keys and values. DGX Spark
+//! has no such accumulators and only needs the preprocess kernel, which is the same there.
 
 use std::array::from_fn;
 use std::f32::consts::LOG2_E;
@@ -70,7 +62,9 @@ pub(super) fn arguments<'o>(workload: &Workload, arrays: &Arrays<'o>) -> Vec<Cud
 }
 
 /// Elementwise expressions of the statistics of a row. [`schedule`] decides which thread evaluates them and how the
-/// threads of a row combine their sums. The backward kernel must use the same sign of the sum.
+/// threads of a row combine their sums. The sum `r` adds the products of the output and its cotangent in
+/// a row. The backward kernel subtracts it from the cotangents of the probabilities of that row. The portable
+/// definitions store `-r` and add it, because it is the cotangent of the total weight of a row.
 pub(super) trait RowFormulas {
     /// Adds the contribution of one channel to the sum of its row.
     fn accumulate<'k>(
@@ -98,7 +92,8 @@ impl RowFormulas for FlashAttention {
     }
 
     fn normalizer<'k>(&self, log_normalizer: Value<'k, f32>) -> Value<'k, f32> {
-        // A row without visible keys has a normalizer of negative infinity and no probabilities to scale.
+        // Every token sees at least its own key. FlashAttention-4 also handles rows without a visible key, whose
+        // normalizer is negative infinity. The schedule replaces the one of padding.
         log_normalizer.equal(f32::NEG_INFINITY).select(0f32, log_normalizer * LOG2_E)
     }
 }

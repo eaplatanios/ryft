@@ -12,25 +12,14 @@
 //! definition to an image. It rejects a definition that the selected schedule does not implement, and no other formulas
 //! take its place. The handwritten formulas have no definition, so each of their kernels is an ordinary [`Program`].
 //!
-//! All of them approximate 16 of 128 exponentials of the forward pass on B200 like FlashAttention-4, so they differ
-//! only in the formulas. With the suffix `+exact`, a definition uses the instruction of the hardware for every
-//! exponential, which makes the forward kernel 8 to 14% slower (see [`Exponentials::Hardware`]). On DGX Spark,
-//! FlashAttention-4 approximates none of them. Neither does the schedule here, so the suffix changes nothing there.
+//! The suffix `+exact` of a definition turns off the approximation that [`Exponentials`] describes.
 //!
 //! The [target](Workload::target) of the workload selects the schedule. Both forms of a definition exist for B200 and
 //! for DGX Spark, and both GPUs share the forward functions that get differentiated.
 //!
-//! Every kernel with arithmetic has a definition. The one that clears the accumulators of the keys and values has none
-//! and is the same [`Program`] for every value of `FORMULAS`. The kernel of the row statistics also clears the
-//! accumulator of the queries, which its definition does not mention. Zeros are not a formula. They are the initial
-//! value of the sums, on which the definition of the backward kernel relies.
-//!
-//! What is derived is the gradient of one tile and the pullback of the final division: the products and their
-//! operands, the formulas, the signs and the points at which values are rounded. The order in which a cluster visits
-//! the tiles, the interleaved query heads and the layout of the accumulators are part of the definition, where a
-//! person wrote them, and the bindings check that the schedule does the same. The forward pass is what gets
-//! differentiated, so its definition is written by hand in every case. So is the conversion of the accumulators to
-//! `BF16`, which only rounds and reorders them.
+//! What is derived is the gradient of one tile and the pullback of the final division: the products and their operands,
+//! the formulas, the signs and the points at which values are rounded. The bindings check that the schedule has the
+//! same order of tiles and the same layout as the definition.
 
 use std::error::Error;
 use std::fmt::{Display, Formatter};
@@ -306,6 +295,17 @@ mod tests {
         program.emit(None).unwrap().text().to_string()
     }
 
+    /// Returns the sorted constants of a program, except for zero, one and negative infinity. The handwritten formulas
+    /// use those to treat rows without visible keys, which do not exist here.
+    fn constants(ptx: &str) -> Vec<&str> {
+        let words = ptx.split([' ', ',', ';']);
+        let is_special = |word: &str| matches!(word, "0f00000000" | "0f3f800000" | "0fff800000");
+        let mut constants = words.filter(|word| word.starts_with("0f") || word.starts_with("0x")).collect::<Vec<_>>();
+        constants.retain(|word| !is_special(word));
+        constants.sort_unstable();
+        constants
+    }
+
     #[test]
     fn test_formulas_definition() {
         let workload = Workload::new(256, 32, 8, 128).unwrap();
@@ -414,6 +414,7 @@ mod tests {
         let [default, exact] = ["derived", "derived+exact"].map(|formulas| ptx(Kernel::Forward, &workload, formulas));
         assert_eq!(default, exact);
         assert_eq!(exact.matches("ex2.approx.ftz.f32").count(), 32 + 2);
+        assert_eq!(constants(&ptx(Kernel::Forward, &workload, "handwritten")), constants(&default));
 
         // Differentiation finds the same products and formulas as the handwritten cotangents.
         for kernel in [Kernel::Preprocess, Kernel::Backward] {
@@ -424,8 +425,8 @@ mod tests {
 
     #[test]
     fn test_options_lower_forward() {
-        for tokens in [256, 2048, 8192, 32768] {
-            let workload = Workload::new(tokens, 32, 8, 128).unwrap();
+        let workloads = [256, 2048, 8192, 32768].map(|tokens| Workload::new(tokens, 32, 8, 128).unwrap());
+        for workload in workloads.into_iter().chain([workloads[1].with_lengths(2).unwrap()]) {
             let [handwritten, hardware, polynomial] =
                 ["handwritten", "derived+exact", "derived"].map(|formulas| ptx(Kernel::Forward, &workload, formulas));
 
@@ -434,11 +435,11 @@ mod tests {
                 |instruction| [&handwritten, &hardware, &polynomial].map(|ptx| ptx.matches(instruction).count());
             assert_eq!(count("ex2.approx.ftz.f32"), [225, 257, 225]);
 
-            // Everything besides the exponentials is the same, except for the comparisons with rows without visible
-            // keys. Such rows do not exist, because every row sees its own token.
+            // The handwritten formulas also treat rows without visible keys, which do not exist here. The remaining
+            // arithmetic has another order, but it uses the same constants.
             let [fused, _, matching] = count("fma.rn.f32x2");
             assert_eq!(fused, matching);
-            assert_eq!(count("setp.neu.f32"), [4, 4, 4]);
+            assert_eq!(constants(&handwritten), constants(&polynomial));
         }
     }
 

@@ -1,10 +1,8 @@
 //! Kernels that convert the accumulated cotangents to `BF16` arrays in the layout of the queries, keys and values.
 //!
-//! They translate `FlashAttentionBackwardPostprocess.kernel` in `flash_attn/cute/flash_bwd_postprocess.py` and the
-//! tile orders in `flash_attn/cute/bwd_accum_tile.py` of FlashAttention-4 4.0.0b45 (see `LICENSE-FLASH-ATTENTION-4`).
-//! One block of 128 threads converts one tile of 128 rows. A tile interleaves the rows, while the arrays are
-//! row-major, so the block transposes the tile through shared memory and every access to global memory stays
-//! contiguous within a warp:
+//! They started from FlashAttention-4. One block of 128 threads converts one tile of 128 rows. A tile interleaves the
+//! rows, while the arrays are row-major, so the block transposes the tile through shared memory and every access to
+//! global memory stays contiguous within a warp:
 //!
 //! ```text
 //!  accumulation tile (F32)          shared memory (BF16)             array (BF16)
@@ -20,13 +18,9 @@
 //! With [`Mask::Lengths`](super::workload::Mask::Lengths), a tile without tokens becomes zero without a look at its
 //! accumulator.
 //!
-//! The picture shows the order of [`TileOrder::Block`]. On DGX Spark, the backward kernel computes the cotangents of
-//! the keys and values completely, so only the kernel for the queries runs there, with another order of the tile.
-//!
-//! There are three differences from FlashAttention-4. The score scale of this example is one, so [`FlashAttention`]
-//! does not multiply by it.
-//! The query kernel omits a second barrier and a fence for asynchronous copies, because both of its accesses to shared
-//! memory are ordinary loads and stores. A warp barrier follows the loads of a row to keep them together.
+//! The picture shows the keys and values. [`TileOrder::Pair`] describes the queries. On DGX Spark, the backward kernel
+//! computes the cotangents of the keys and values completely, so only the kernel for the queries runs there, with
+//! another order of the tile.
 
 use std::array::from_fn;
 
@@ -83,7 +77,7 @@ pub(super) trait ConversionFormulas {
     fn cotangent<'k>(&self, sum: Value<'k, f32>) -> Value<'k, f32>;
 }
 
-/// Formula of FlashAttention-4 for a score scale of one.
+/// Formula for scores without a scale, which `main` explains. A sum is then already the cotangent.
 struct FlashAttention;
 
 impl ConversionFormulas for FlashAttention {
@@ -106,7 +100,8 @@ pub(super) enum TileOrder {
     /// first 64 columns alternate with those of the last 64 columns.
     Pair,
 
-    /// The warps of a block add their results of `mma.sync` as they are, to 64 rows at a time. Every thread holds two
+    /// On DGX Spark, the product instruction `mma.sync` leaves its result in the registers of a warp. The warps add
+    /// these registers as they are, to 64 rows at a time. Every thread holds two
     /// neighboring columns of the rows `r` and `r + 8`, and each of these four values goes to its own 256 values.
     Fragment,
 }

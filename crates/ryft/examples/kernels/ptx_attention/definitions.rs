@@ -1,8 +1,7 @@
 //! Portable definitions of the pass, whose tile gradients can come from automatic differentiation.
 //!
-//! A [`KernelDefinition`] states what a kernel computes and leaves the schedule open. The definitions here follow the
-//! `guided_attention` example, reduced to the shapes of this one. An example cannot import another one. Those of
-//! [`statistics`] and [`backward`] exist in two forms:
+//! A [`KernelDefinition`] states what a kernel computes and leaves the schedule open. The definitions of [`statistics`]
+//! and [`backward`] exist in two forms:
 //!
 //! - The derived form differentiates the inlined forward functions `weights`, `apply_weights` and `normalize`.
 //! - The explicit form writes the same products and cotangents by hand.

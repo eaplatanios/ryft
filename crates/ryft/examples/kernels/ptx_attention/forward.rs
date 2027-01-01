@@ -1,8 +1,6 @@
 //! Kernel that computes the output and the logarithm of the normalizer of each query row.
 //!
-//! This kernel translates `FlashAttentionForwardSm100` in `flash_attn/cute/flash_fwd_sm100.py` of FlashAttention-4
-//! 4.0.0b45 (see `LICENSE-FLASH-ATTENTION-4`), together with the parts of `softmax.py`, `mask.py`, `utils.py` and
-//! `tile_scheduler.py` that a causal mask with four query heads for each key/value head needs.
+//! It started from FlashAttention-4. The last section of `main` describes how to change it.
 //!
 //! # Work of a Block
 //!
@@ -25,7 +23,7 @@
 //!
 //! ```text
 //!   S = Q Kᵀ                   scores
-//!   P = exp2(S log2(e) - s)    probabilities before normalization
+//!   P = exp2((S - s) log2(e))  probabilities before normalization
 //!   O = O · factor + P V       sums of values
 //! ```
 //!
@@ -57,30 +55,49 @@
 //!
 //! # Timeline
 //!
-//! The products of both stages alternate in one queue. `S0(n)` stands for the scores of stage 0 for key block `n`, and
-//! `O0(n)` for the product that adds the values of this block. The first two of three key blocks look like this:
+//! This is one stage and one block of keys. An arrow goes from the arrival at a barrier to the wait for it:
 //!
 //! ```text
-//!   time ──▶
-//!
-//!   Load        K2 Q0 Q1 V2 K1 V1 K0 V0 claim
-//!                │
-//!   Matrix      S0(2) S1(2)       O0(2) S0(1) O1(2) S1(1)        O0(1) S0(0) O1(1) S1(0) ...
-//!                 │     │           ▲     │     ▲     │            ▲           ▲
-//!   Softmax 0     └─────│──▶ P0(2) ─┤     └─────│─────│───▶ P0(1) ─┤           │
-//!   Softmax 1           └──▶ P1(2) ─│───────────┤     └───▶ P1(1) ─│───────────┤
-//!                                   │           │           │      │           │
-//!   Correction          O0, O1 free ┴───────────┘           └──▶ O0, O1 · factor
+//!   Load              Matrix                             Softmax                      Correction
+//!   ────              ──────                             ───────                      ──────────
+//!   copy K(n) ──────▶ wait key_values_full
+//!                     S(n) = Q K(n)ᵀ
+//!                     commit to scores_ready ──────────▶ wait scores_ready
+//!                                                        read S, choose the shift
+//!                                                        store the factor
+//!                                                        arrive statistics_full ────▶ join statistics_full
+//!                                                        compute P(n)                 read the factor
+//!   copy V(n) ──────▶ wait key_values_full               store columns 0-95           O = O · factor if needed
+//!                     wait first_probabilities_ready ◀── arrive ◀──────────────────── arrive
+//!                     O += P V(n), columns 0-95
+//!                     wait last_probabilities_ready ◀─── store columns 96-127, arrive
+//!                     O += P V(n), columns 96-127
+//!                     commit to key_values_empty         sum the row of P, for the next block of keys
 //! ```
 //!
-//! After the last block of keys, the correction warps normalize O into shared memory and the store warp copies it to
-//! device memory. Three decisions keep the tensor cores busy:
+//! The first block of a work tile has no factor, and its product replaces O instead of adding to it. The correction
+//! warps therefore arrive at `first_probabilities_ready` in advance, at the start of the kernel for the first work tile
+//! and after the normalization of each tile for the next one. After the last block of keys, the correction warps
+//! normalize O into shared memory and the store warp copies it to device memory.
+//!
+//! The other stage does the same in the gaps, and both share one queue of products. With three blocks of keys it starts
+//! with `S0(2) S1(2) O0(2) S0(1) O1(2) S1(1)`, where the first digit is the stage. The scores `S0(1)` overwrite the
+//! probabilities that `O0(2)` reads. This needs no barrier, because the tensor cores execute the products of one warp
+//! in order.
+//!
+//! Two more decisions keep the tensor cores busy:
 //!
 //! - A softmax warp publishes P in two parts. The first 96 columns start the product while the last 32 are on their
 //!   way.
 //! - The row sum of P, which only the next block of keys needs, is computed after both parts have been published.
-//! - The queue contains `O0(n)` before `S0(n - 1)`. The tensor cores execute the products of one warp in order, so the
-//!   scores can overwrite probabilities that the previous product has read, without another barrier.
+//!
+//! # Fences
+//!
+//! PTX asks for a `tcgen05.fence` between a wait and the accesses to tensor memory behind it, and its examples also
+//! have one between such accesses and an arrival. The verifier rejects a kernel without them. This kernel omits the
+//! second kind at four arrivals, each of which says `arrive_unfenced` and gives its reason. Two of them would make the
+//! kernel about 5% slower and one up to 1.3%. Tests cannot show that an omission is right. **Start your own kernel with
+//! all fences** and remove one only after measuring.
 //!
 //! # Order of the Work Tiles
 //!
@@ -88,45 +105,38 @@
 //! from the hardware when they are nearly done, and only short tiles are left when the blocks run out of work.
 //! See [`work_tile`].
 //!
-//! # Sequences with Padding
+//! # From Rust to the Machine Code
+//!
+//! Every recorded instruction becomes one or a few lines of PTX, and `ptxas` turns these into machine instructions.
+//! This is the product of queries and keys, from the call to the warps that wait for it. `main` shows the commands that
+//! print both.
+//!
+//! | Rust                                                    | PTX                                              | Machine Code            |
+//! | ------------------------------------------------------- | ------------------------------------------------ | ----------------------- |
+//! | `MatrixProduct::issue` in `Block::issue`                | `tcgen05.mma`, eight for the tile                | `UTCHMMA`, one for each |
+//! | `TensorMemory::commit` in `Block::commit`               | `tcgen05.commit` with the address of the barrier | `UTCBAR`                |
+//! | `scores_ready` and its `wait` in `Block::softmax_block` | `mbarrier.try_wait`, branch                      | `SYNCS.PHASECHK`, `BRA` |
+//! | `KernelBuilder::tensor_fence` behind the wait           | `tcgen05.fence::after_thread_sync`               | `NOP`                   |
+//! | `TensorColumns::load`                                   | `tcgen05.ld`                                     | `LDTM`                  |
+//!
+//! - `Block::multiply_scores` runs on the matrix warp. It issues the eight steps of a product with 128 x 128 scores and
+//!   returns immediately, because the tensor cores work on their own. The loop in `Block::issue` runs while Rust
+//!   records the kernel, so the PTX has eight products in a row instead of a loop. The last operand of the first one is
+//!   0, because it replaces the old result, and the others add to it.
+//! - `Block::commit` asks the tensor cores to arrive at the barrier `scores_ready` when they are done. No thread waits.
+//! - `Block::softmax_block` runs on the softmax warps. They repeat `mbarrier.try_wait` with the same address in shared
+//!   memory until the tensor cores have arrived, and then load the scores from tensor memory. `ptxas` usually puts the
+//!   first try in the main path and the loop with the other tries at the end of the kernel.
+//! - The fence between the wait and the load has no instruction of its own on B200. It still belongs to the contract of
+//!   PTX and restricts the order that `ptxas` may choose.
+//!
+//! # Detour: Sequences with Padding
 //!
 //! With [`Mask::Lengths`](super::workload::Mask::Lengths), every token attends to all tokens of its sequence, so the
 //! boundary between visible and hidden keys is the same for all rows. The roles read the length of the sequence for
 //! each work tile and visit the blocks of keys that contain tokens. A tile that only contains padding visits the first
 //! block and discards the result, because the roles then exchange the same messages as for any other tile.
 //! The correction warps write zeros and a logarithm of negative infinity for the rows of the padding.
-//!
-//! # Fences of the Tensor Cores
-//!
-//! PTX asks for a `tcgen05.fence` between a wait and the accesses to the tensor memory behind it, and its examples
-//! also have one between such accesses and an arrival. FlashAttention-4 has none, while the verifier of Ryft rejects a
-//! kernel without them. This kernel omits the second kind at four arrivals of the softmax warps, each of which says so
-//! with `arrive_unfenced`. A fence where they report new probabilities would make the kernel about 5% slower, and a
-//! fence where they report new factors up to 1.3%. Tests cannot show that these omissions are right, so a kernel that
-//! is based on this one should start with all fences. [`Block::publish`], [`Block::softmax_block`] and
-//! [`Block::softmax`] explain what the order relies on.
-//!
-//! # Differences from FlashAttention-4
-//!
-//! - The kernel is specialized for whole tiles and one of two masks. This removes the loop over further masked key
-//!   blocks, the checks for empty inputs and the parameters with extents, strides and divisors, all of which are
-//!   constants here. Only the kernel for sequences with padding checks whether a row belongs to a token.
-//! - Transaction barriers without waiting threads are gone, and so is the last `expect_tx` of the load warp.
-//! - One elected thread issues each copy to device memory. FlashAttention-4 issues it from the whole warp and relies
-//!   on the assembler to merge the copies.
-//! - One elected thread also announces the bytes of each copy to shared memory and requests the next claim.
-//! - The answer to a claim is announced within the block instead of through the form for clusters, because a cluster
-//!   has one block.
-//! - The matrix warp elects one thread for the whole kernel instead of one for each product. It computes the
-//!   descriptors of the queries for each product instead of once for each work tile.
-//! - The address of the queries does not depend on a loop, so their descriptors need no broadcast within the warp.
-//! - The softmax warps end without a wait for the last statistics.
-//! - The idle warp ends at once instead of taking part in the claims.
-//! - The store warp waits until its copies have been written before it ends.
-//! - The correction warps ask with `vote.sync.any` whether any of their rows needs a correction.
-//!   FlashAttention-4 compares a ballot with zero.
-//! - A row whose sum is NaN has the logarithm NaN. FlashAttention-4 returns negative infinity.
-//! - The barriers of the start and the end use the aligned instructions, because whole warps arrive.
 
 use std::array::from_fn;
 use std::f32::consts::{LN_2, LOG2_E};
@@ -155,7 +165,7 @@ const STAGE_TOKENS: u32 = TILE_TOKENS / STAGES as u32;
 const STAGE_WARPS: u32 = TILE_ROWS / 32;
 
 /// Buffers that the blocks of keys and values use in turn. Three of them hold the values of one block and both
-/// operands of the next one.
+/// operands of the next one. [`Pipeline`] describes how the roles pass them on.
 const KEY_VALUE_SLOTS: usize = 3;
 
 /// Channels in one row of a tile in shared memory. A tile consists of two panels with 64 channels each.
@@ -622,7 +632,8 @@ struct Block<'k> {
     sums_ready: TransactionBarriers<'k, STAGES>,
 
     /// Reports new factors or row statistics. Each barrier joins one softmax warp with the correction warp that owns
-    /// the same rows, so no warp waits for rows that it does not need.
+    /// the same rows, so no warp waits for rows that it does not need. The eight softmax warps have one barrier each,
+    /// so they only use round 0. Each of the four correction warps has two, and its round is the stage.
     statistics_full: PairedBarriers<'k>,
 
     /// Reports that the correction warps have read the factors or row statistics.
@@ -644,10 +655,16 @@ struct Block<'k> {
 impl<'k> Block<'k> {
     /// Declares the buffers and barriers. The tiles come last because they need an alignment of 1,024 bytes.
     ///
-    /// The barriers of the softmax and the products take turns, so some of them release each other. New scores and
-    /// sums follow a product that waits for the first probabilities, and the last probabilities follow new scores.
-    /// Only `statistics_empty` promises its order. A softmax warp waits there before it reports new statistics through
-    /// `statistics_full`, which is no transaction barrier.
+    /// The barriers of the softmax and the products complete in this order:
+    ///
+    /// ```text
+    ///   scores_ready ──▶ first_probabilities_ready ──▶ last_probabilities_ready ─┬─▶ scores_ready of the next block
+    ///                                                                            └─▶ sums_ready of the work tile
+    /// ```
+    ///
+    /// Behind `sums_ready`, the next work tile starts with its first probabilities. `with_release` tells the verifier
+    /// what it needs of this order. `statistics_empty` has no such partner, because `statistics_full` is no transaction
+    /// barrier. A softmax warp waits there before it reports new statistics, which is what `assume_ordered` promises.
     fn new(k: KernelBuilder<'k>, workload: Workload, lengths: Option<Pointer<'k, Global, u32>>) -> Self {
         let queries_empty = k.transaction_barriers(1);
         let key_values_empty = k.transaction_barriers(1);
@@ -711,6 +728,8 @@ impl<'k> Block<'k> {
             let answers = self.claim_full.wait(answers);
             let claim = k.read_cluster_claim(self.claim);
             let next = tile_at(claim.first_block(Axis::X), claim.first_block(Axis::Y));
+
+            // The next answer overwrites this one, so the loads above come first.
             k.proxy_fence();
             self.claim_empty.arrive();
 
@@ -882,6 +901,7 @@ impl<'k> Block<'k> {
             (queries.next(), next, probabilities.next())
         });
 
+        // The next block on this processor may allocate as soon as this one has released its columns.
         self.memory.relinquish_permit();
         self.tensor_memory_users.join();
         self.memory.release();
@@ -1016,9 +1036,9 @@ impl<'k> Block<'k> {
 
         // The correction can start before the exponentials. The loads of the scores can still run here, but the
         // correction does not use their columns. It reads sums that a product in front of these scores wrote, so this
-        // arrival passes on that the product is complete. PTX shows a `tcgen05.fence` in front of such an arrival. It
-        // is missing on purpose, because it costs up to 1.3% with 32,768 tokens. The correction has a fence behind the
-        // barrier, but PTX does not say whether that is enough, and tests cannot show it.
+        // arrival passes on that the product is complete. The `tcgen05.fence` that PTX shows in front of such an
+        // arrival is missing on purpose, because it costs up to 1.3% with 32,768 tokens. The correction has a fence
+        // behind the barrier, but PTX does not say whether that is enough, and tests cannot show it.
         self.statistics_full.round(0).arrive_unfenced();
 
         let pairs = scores.as_chunks::<2>().0.iter().enumerate();
@@ -1195,6 +1215,7 @@ impl<'k> Block<'k> {
             }
         }
 
+        // The copy to device memory must see the stores above.
         k.proxy_fence();
 
         // The first product of the next work tile may now replace the sums.

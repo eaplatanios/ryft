@@ -1,9 +1,7 @@
 //! Kernel that computes the cotangents of the queries, keys and values on DGX Spark.
 //!
-//! [`backward`](super::backward) computes the same on B200. Both kernels share their formulas, but the schedule here is
-//! a different one. It started from the one that FlashAttention-4 4.0.0b45 uses on this GPU (see
-//! `LICENSE-FLASH-ATTENTION-4`). This is `FlashAttentionBackwardSm120` in `flash_attn/cute/flash_bwd_sm120.py`, which
-//! takes its kernel from `FlashAttentionBackwardSm80` in `flash_attn/cute/flash_bwd.py`.
+//! This is a detour from the kernels for B200. [`backward`](super::backward) computes the same there with the same
+//! formulas and another schedule. Both started from FlashAttention-4, which also has a kernel of its own for this GPU.
 //! Read [`forward_registers`](super::forward_registers) first. It explains what is different on this GPU, and how the
 //! warps multiply matrices and pass tiles on.
 //!
@@ -75,27 +73,6 @@
 //! - All blocks of a head start at the end of the sequence. They need the same query tiles at the same time and find
 //!   them in the L2 cache. See [`query_tile`].
 //! - Only the last four visits have hidden keys, so they are a second loop with a mask.
-//!
-//! # Differences from FlashAttention-4
-//!
-//! Each step was measured on top of the ones before it, for 2,048, 8,192 and 32,768 tokens with 8 key/value heads.
-//! The numbers are the time of the backward pass with all of its helper kernels relative to FlashAttention-4. They come
-//! from a prototype of this kernel that `ptxas` 13.4.92 assembled.
-//!
-//! | Step                                                                          | 2,048 | 8,192 | 32,768 |
-//! | ----------------------------------------------------------------------------- | ----: | ----: | -----: |
-//! | A block owns its keys for all four query heads, so dK and dV need no helpers  | 0.936 | 0.907 |  0.952 |
-//! | Additions to the accumulator between the products of the next visit           | 0.912 | 0.875 |  0.895 |
-//! | Visits from the end of the sequence                                           | 0.837 | 0.863 |  0.882 |
-//!
-//! The backward pass of this example takes 0.84, 0.87 and 0.90 of the time of FlashAttention-4 for the three lengths,
-//! and the forward and backward pass together 0.86, 0.88 and 0.90, with the handwritten and with the derived formulas.
-//!
-//! - FlashAttention-4 has one block for each query head. Four blocks then add to the same dK and dV, which need an
-//!   accumulator, two kernels that clear it and two that convert it.
-//! - The order of the last two steps matters. When all blocks visit the same tile, they also add to the same part of
-//!   the accumulator. With 8,192 tokens, this only pays off when the additions are spread.
-//! - The kernel is specialized for whole tiles and a fully causal mask, like the one for B200.
 
 use std::array::from_fn;
 use std::ops::Sub;

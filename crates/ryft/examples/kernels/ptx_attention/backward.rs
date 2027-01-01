@@ -1,8 +1,6 @@
 //! Kernel that adds the cotangents of the queries, keys and values to the accumulators.
 //!
-//! This kernel translates `FlashAttentionBackwardSm100` in `flash_attn/cute/flash_bwd_sm100.py` of FlashAttention-4
-//! 4.0.0b45 (see `LICENSE-FLASH-ATTENTION-4`), together with the parts of `mask.py`, `utils.py` and
-//! `tile_scheduler.py` that a causal mask needs.
+//! It started from FlashAttention-4. The last section of `main` describes how to change it.
 //!
 //! # Work of a Cluster
 //!
@@ -48,22 +46,6 @@
 //! For dK and dV it needs a pack factor of one, where four clusters add to each value. Long causal sequences and some
 //! batches with padding use it. With two clusters the order does not matter.
 //!
-//! # Sequences with Padding
-//!
-//! With [`Mask::Lengths`], a cluster visits all tiles of query rows that contain tokens of its sequence, starting with
-//! the first one. It hides the keys behind the length in each visit. The rows behind the length need no mask, because
-//! the preprocess kernel gives them an infinite normalizer and so a probability of zero. A cluster whose keys are all
-//! padding ends at once. The pack factor depends on how well the clusters fill the GPU, as
-//! `Workload::lengths_pack_factor` explains.
-//!
-//! For most shapes, FlashAttention-4 packs all four query heads of a group for this mask. One cluster then has the
-//! complete dK and dV and stores them in their arrays itself. This kernel adds them to `F32` accumulators with each
-//! pack factor, so other kernels have to clear these before and convert them afterwards. For one sequence of 2,048
-//! tokens on a B200, this kernel alone takes 3% less time than the one of FlashAttention-4, but all launches of the
-//! backward pass together take 3% more. The faster forward pass more than makes up for it. With more tokens in a
-//! sequence the loss shrinks, because the additional work grows with the tokens and the one of the products with their
-//! square.
-//!
 //! # Roles
 //!
 //! Both blocks have the same roles, but only the first one issues products.
@@ -84,14 +66,20 @@
 //! scores when they finish dS. Time runs to the right, and the number is the visit.
 //!
 //! ```text
-//!   Load     Q1 dO1        Qᵣ0  Q2 dO2             Qᵣ1  Q3 dO3
-//!   Matrix   S0 dP0 dV0 | S1 dK0 dP1 dQ0 dV1 | S2 dK1 dP2 dQ1 dV2 | ... | dKₗ dQₗ
-//!   Compute     P0  dS0 send    P1       dS1 send    P2       dS2 send        | dV dK
-//!   Relay                 dS0                  dS1                  dS2
-//!   Reduce                            dQ0                  dQ1            dQₗ
+//!   Load     K Q0 V dO0 Kᵣ Qᵣ0 Q1 dO1     Qᵣ1 Q2       dO2     Qᵣ2 Q3       dO3
+//!   Matrix            S0 dP0 dV0 | S1 dK0 dP1 dQ0 dV1 | S2 dK1 dP2 dQ1 dV2 | ... | dKₗ dQₗ
+//!   Compute              P0  dS0 send  P1     dS1 send     P2      dS2 send       | dV dK
+//!   Relay                             dS0              dS1                  dS2
+//!   Reduce                                        dQ0                  dQ1               dQₗ
 //! ```
 //!
-//! `Qᵣ` are the queries by row for dK, which the kernel needs one visit later than the queries by channel for S.
+//! `Kᵣ` and `Qᵣ` are the keys and queries by row for dQ and dK. The kernel needs `Qᵣ` one visit later than the queries
+//! by channel for S, so its copy starts just before those of the next visit. Each copy waits until the products have
+//! released its buffer. The normalizers and row sums are left out. They arrive with Q and dO.
+//!
+//! The products of two visits alternate. In the code of the matrix role, `current` is the cursor of the visit whose dK
+//! and dQ it computes, and `ahead` is the one of the next visit, whose S, dP and dV it starts.
+//!
 //! The last visit `l` has no successor. The totals dV and dK then leave through the buffers of the values and keys.
 //!
 //! The matrices share the 512 columns of tensor memory. A matrix in the lower row replaces the part of the upper one
@@ -110,42 +98,19 @@
 //! # Fences
 //!
 //! PTX asks for a `tcgen05.fence` between accesses to the tensor memory and the synchronization that orders them with
-//! the accesses of other warps, and the verifier rejects a kernel without it. FlashAttention-4 has none. This kernel
-//! has all of them except for one, which belongs before the arrival behind the stores of P and makes the kernel 0.3%
-//! slower for 32,768 tokens. The call of `arrive_unfenced` marks the place. Correct outputs in tests do not prove that
-//! a fence is unnecessary, and deleting any of them changed no output. A kernel that is based on this one should start
-//! with all of them and remove one only after measuring.
+//! the accesses of other warps, and the verifier finds most missing ones. This kernel has all of these tensor fences
+//! except for one, which belongs before the arrival behind the stores of P and makes the kernel 0.3% slower for 32,768
+//! tokens. The call of `arrive_unfenced` marks the place. [`Signals`] describes a missing fence of another kind.
+//! Correct outputs in tests do not prove that a fence is unnecessary, and deleting any of them changed no output. A
+//! kernel that is based on this one should start with all of them and remove one only after measuring.
 //!
-//! # Order Between the Blocks
+//! # Detour: Sequences with Padding
 //!
-//! Apart from the completions of the products, seven kinds of arrivals go to a barrier of the other block.
-//! Three report that S, dP and dQ in tensor memory have been read, and one that dS is in shared memory. The others are
-//! the bytes of the exchanged dS, the message of the relay role about them, and the departure before the tensor memory
-//! is released. All of them have the default scope of PTX, which is the block. For tensor memory, the examples of PTX
-//! use relaxed arrivals at cluster scope instead, and `ptxas` generates the same machine code for both.
-//!
-//! Only the arrival for dS in shared memory announces ordinary stores. PTX asks for a release fence at cluster scope
-//! there. Neither FlashAttention-4 nor this kernel has it, because it makes the kernel at least a third slower.
-//! The comment in [`Schedule::compute`] says what the kernel relies on instead.
-//!
-//! # Differences from FlashAttention-4
-//!
-//! - The two groups of compute warps are separate roles, because the columns of tensor memory are constants here.
-//! - All barriers are initialized together, with one fence and one cluster barrier instead of one for each group.
-//! - Nobody waited for the end of the last S, for the end of the last use of the keys by row, or for the release of
-//!   the totals, so these signals do not exist.
-//! - Fences order the accesses to tensor memory.
-//! - The compute warps wait for each other three times in each visit instead of five times. The comments in
-//!   [`Schedule::compute`] say what each barrier protects and why there is none in the two other places. The kernel is
-//!   0.3 to 1% faster without them.
-//! - The compute warps store each half of dS directly into its final buffer instead of moving the half for the other
-//!   block to common registers first. The kernel is 0.5 to 1.7% faster with this order.
-//! - The barrier at the end of the reduce role is gone, as are the wait and the barrier behind the last half of dV and
-//!   dK. They protected nothing.
-//! - All warps of the last warpgroup request 104 registers. FlashAttention-4 requests 24 in one of them, and PTX does
-//!   not define what happens if the requests of a warpgroup differ.
-//! - The kernel waits until its last atomic additions are written. PTX does not say that they finish if the kernel ends
-//!   first.
+//! With [`Mask::Lengths`], a cluster visits all tiles of query rows that contain tokens of its sequence, starting with
+//! the first one. It hides the keys behind the length in each visit. The rows behind the length need no mask, because
+//! the preprocess kernel gives them an infinite normalizer and so a probability of zero. A cluster whose keys are all
+//! padding ends at once. The pack factor depends on how well the clusters fill the GPU, as
+//! `Workload::lengths_pack_factor` explains.
 
 use std::array::from_fn;
 use std::f32::consts::LOG2_E;
@@ -603,6 +568,16 @@ impl<'k> Handoff<'k> {
 }
 
 /// Transaction barriers of the kernel. Each block has its own set, and roles of either block can arrive at both.
+///
+/// Apart from the completions of the products, seven kinds of arrivals go to a barrier of the other block. Three report
+/// that S, dP and dQ in tensor memory have been read, and one that dS is in shared memory. The others are the bytes of
+/// the exchanged dS, the message of the relay role about them, and the departure before the tensor memory is released.
+/// All of them have the default scope of PTX, which is the block. For tensor memory, the examples of PTX use relaxed
+/// arrivals at cluster scope instead, and `ptxas` generates the same machine code for both.
+///
+/// Only the arrival for dS in shared memory announces ordinary stores. PTX asks for a release fence at cluster scope
+/// there. Neither FlashAttention-4 nor this kernel has it, because it makes the kernel at least a third slower. The
+/// comment in [`Schedule::compute`] says what the kernel relies on instead.
 #[derive(Copy, Clone, Debug)]
 struct Signals<'k> {
     /// Queries by channel. Their first generation also covers the keys.
@@ -1123,6 +1098,7 @@ impl<'k, F: BackwardFormulas> Schedule<'k, '_, F> {
         self.tensor_users.join();
         k.when(k.elect() & self.rank.equal(0), || self.issue_products());
 
+        // The next block on this processor may allocate as soon as this one has released its columns.
         tensors.memory.relinquish_permit();
         self.tensor_users.join();
 
@@ -1205,9 +1181,11 @@ impl<'k, F: BackwardFormulas> Schedule<'k, '_, F> {
         ]);
         self.multiply(Product::QueryCotangent, later);
 
-        // Nobody waits for the last release of the score cotangents, but the verifier asks for one in each visit.
-        // The second block still exists when it arrives, because the same products complete the query cotangent, which
-        // that block has yet to store. This relies on time, and PTX does not guarantee it.
+        // Nobody waits for the last release of the score cotangents, but the verifier asks for one in each visit. If
+        // it arrived after the end of a block, it would write to shared memory that may belong to the next block.
+        // FlashAttention-4 has the same arrival. It is accepted here because the same products also complete the query
+        // cotangent, which each block still has to add to global memory before it ends. PTX does not promise this
+        // order.
         self.complete([signals.query_cotangent.full, signals.score_cotangents.empty]);
     }
 
@@ -1316,6 +1294,8 @@ impl<'k, F: BackwardFormulas> Schedule<'k, '_, F> {
         let cursors = [Cursor::new(k), Cursor::new(k), Cursor::new(k), Cursor::new(k), Cursor::released(k)];
         k.repeat((k.value(0u32), cursors), |iteration, (visit, cursors)| {
             let [normalizers, scores, row_sums, probability_cotangents, score_cotangents] = cursors;
+
+            // S: read the scores of this visit, then announce dS of the previous one.
             let normalizers = signals.normalizers.full.wait(normalizers);
             let scores = signals.scores.full.wait(scores);
             k.tensor_fence(TensorFence::AfterSynchronization);
@@ -1329,7 +1309,8 @@ impl<'k, F: BackwardFormulas> Schedule<'k, '_, F> {
                 k.when(leader, || score_cotangents_ready.arrive());
             });
 
-            // The mask is known while Rust records the kernel, so each kernel contains only one of these branches.
+            // Hide the scores of query rows in front of the key. Only the first visits have any. The mask is known
+            // while Rust records the kernel, so each kernel contains only one of these branches.
             let visible = match is_padding {
                 None => k.when_else(
                     visit.less_than(masked_visits(self.workload)),
@@ -1339,7 +1320,8 @@ impl<'k, F: BackwardFormulas> Schedule<'k, '_, F> {
                 Some(is_padding) => self.hide_padding(is_padding, loaded),
             };
 
-            // The products read rounded probabilities. The score cotangents need the original ones.
+            // P: replace the first half of the scores. The products read rounded probabilities. The score cotangents
+            // need the original ones.
             let probabilities = [0, 1].map(|half| {
                 let first = half * 64 + group * GROUP_QUERIES;
                 let normalizers = load_statistics(buffers.normalizers.offset(first));
@@ -1377,6 +1359,7 @@ impl<'k, F: BackwardFormulas> Schedule<'k, '_, F> {
                 signals.normalizers.empty.arrive();
             });
 
+            // dS: replace the first half of dP, and store it for dQ in shared memory.
             let row_sums = signals.row_sums.full.wait(row_sums);
             let probability_cotangents = signals.probability_cotangents.full.wait(probability_cotangents);
             k.tensor_fence(TensorFence::AfterSynchronization);
@@ -1402,6 +1385,8 @@ impl<'k, F: BackwardFormulas> Schedule<'k, '_, F> {
                     self.formulas.score_cotangent(probabilities, products, row_sums[pair])
                 }));
 
+                // Shared memory is first written here, so the wait for the products that read the last dS comes no
+                // earlier.
                 if half == 0 {
                     free = signals.score_cotangents.empty.wait(score_cotangents);
                 }
@@ -1414,6 +1399,7 @@ impl<'k, F: BackwardFormulas> Schedule<'k, '_, F> {
                 }
             }
 
+            // Send: release dP and the row sums, and copy one half of dS to the other block.
             k.wait_for_tensor_stores();
             k.tensor_fence(TensorFence::BeforeSynchronization);
             k.warp_barrier();
@@ -1434,9 +1420,11 @@ impl<'k, F: BackwardFormulas> Schedule<'k, '_, F> {
             next
         });
 
+        // Each visit announces dS of the previous one. No visit follows the last one, so its dS is announced here.
         k.when(leader, || score_cotangents_ready.arrive());
 
-        // The last products no longer need the values and keys, whose buffers now carry the totals out of the block.
+        // Totals: add dV and dK to their accumulators. The last products no longer need the values and keys, whose
+        // buffers now carry the totals out of the block.
         let group_barrier = k.named_barrier([Role::Compute { group }]);
         let _ = signals.value_cotangent.wait(Cursor::new(k));
         k.tensor_fence(TensorFence::AfterSynchronization);

@@ -1,18 +1,18 @@
 //! Shapes, launch grids and tensor maps of one attention workload.
 //!
-//! [`Workload`] is the single source of every number that the kernels, the launches and the tests share. The choices
-//! that depend on the sequence length are the ones that FlashAttention-4 makes on B200 for 32 query heads, eight
-//! key/value heads and 128 channels:
+//! [`Workload`] is the single source of every number that the kernels, the launches and the tests share.
 //!
-//! | Tokens | Heads in One Forward Section | Query Heads in One Backward Row Axis |
+//! The heads are divided into _sections_. Forward blocks visit the longest rows of all heads in a section before
+//! shorter ones, so the last blocks to finish are short. A section holds as many heads as have keys and values that fit
+//! into the L2 cache together. The backward pass can interleave the rows of neighboring query heads in one _row head_,
+//! which reads the shared keys and values less often. The choices that depend on the sequence length are the ones that
+//! FlashAttention-4 makes on B200 for 32 query heads, eight key/value heads and 128 channels:
+//!
+//! | Tokens | Heads in One Forward Section | Query Heads in One Backward Row Head |
 //! | -----: | ---------------------------: | -----------------------------------: |
 //! |  2,048 |                            8 |                                    2 |
 //! |  8,192 |                            8 |                                    2 |
 //! | 32,768 |                            2 |                                    1 |
-//!
-//! Forward blocks visit the longest rows of all heads in a section before shorter ones, so the last blocks to finish
-//! are short. A section holds as many heads as have keys and values that fit into the L2 cache together. The backward
-//! pass can interleave the rows of neighboring query heads, which reads the shared keys and values less often.
 //!
 //! The [`Target`] selects the kind of schedules through [`ProductMemory`]. On DGX Spark, the choices are the same for
 //! all lengths. `forward_registers` and `backward_registers` explain them.
@@ -292,15 +292,8 @@ impl Workload {
 
     /// Returns how many query heads the backward pass should interleave for [`Mask::Lengths`].
     ///
-    /// Four heads need half as many clusters as two, and each of them visits twice as many tiles. What matters is how
-    /// well the clusters fill the GPU. With 1,024 tokens, 72 clusters of four heads take 79 us on a B200, but 76 of
-    /// them take 137 us, because the last two have to wait for a second round. Two heads then need 152 clusters of half
-    /// the size, which take three short rounds and 115 us. If even the clusters of one head fit into one round, one
-    /// head is the fastest.
-    ///
-    /// The estimate multiplies the rounds by the work of a cluster. It assumes a B200 and sequences without padding,
-    /// because the same kernels serve all lengths. With one head, four clusters add to each value of dK and dV, so the
-    /// last bits of these cotangents can differ between runs.
+    /// Four heads read the keys and values least often, but the clusters also have to fill the GPU. The estimate
+    /// multiplies the rounds of clusters on a B200 by the work of one cluster for sequences without padding.
     fn lengths_pack_factor(self) -> u32 {
         let time = |&pack_factor: &u32| {
             let workload = Self { pack_factor, ..self };

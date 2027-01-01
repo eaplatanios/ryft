@@ -65,6 +65,8 @@
 //!                                                             └──── arrive at result_empty
 //! ```
 //!
+//! - _Commit_ asks the tensor cores to arrive at a barrier when they have finished the products so far, so no thread
+//!   has to wait for them.
 //! - Each barrier completes again and again, e.g. once for each chunk in a slot. One such round is a generation,
 //!   and a [`Cursor`] names the generation for which a role waits next. [`Cursor::new`] waits for the first arrivals.
 //!   Slots start empty, so waits for them begin with [`Cursor::released`], whose first round returns at once.
@@ -300,7 +302,8 @@ struct Block<'k> {
     /// Barrier for the warps of [`Role::Accumulate`].
     accumulators: NamedBarrier<'k>,
 
-    /// Completes when tensor memory holds the result of a product for all samples.
+    /// Completes when tensor memory holds the result of a product for all samples. `with_release` tells the verifier
+    /// that the next result has to wait for [`Self::result_empty`].
     result_full: TransactionBarriers<'k, PRODUCTS>,
 
     /// Completes when every row of a result has left tensor memory.
@@ -364,6 +367,8 @@ impl<'k> Block<'k> {
     /// Loads the operands of all tiles.
     fn load(&self, panels: TensorTiles<'k, BF16, 2>) {
         let k = self.k;
+
+        // This holds in one thread of the warp, which acts for all 32.
         let leader = k.elect();
         let empty = self.for_each_tile(Cursor::released(k), |[row, column], empty| {
             self.for_each_chunk(empty, |sample, empty| {
@@ -408,7 +413,8 @@ impl<'k> Block<'k> {
         let leader = k.elect();
         let product = MatrixProduct::new(TensorCoreGroup::Block, BLOCK_ROWS, PRODUCT_COLUMNS);
         self.for_each_tile((Cursor::new(k), Cursor::released(k)), |_, (full, results)| {
-            // The barriers of both products share a cursor, which advances once per tile.
+            // The barriers of both products share a cursor. It advances below, once per tile, so the results of these
+            // waits are not needed.
             for index in 0..PRODUCTS as u32 {
                 let _ = self.result_empty.at(index).wait(results);
             }
@@ -481,9 +487,12 @@ impl<'k> Block<'k> {
                         buffered_row.offset(buffer + offset).store_vector(*vector);
                     }
 
-                    // One thread copies the rows of all threads, so it needs their finished stores. The addition is
-                    // atomic, but tiles do not overlap, so it only saves a load of G. Each copy forms its own bulk
-                    // group, because the wait above counts groups.
+                    // One thread copies the rows of all threads, so it needs their finished stores. The proxy fence
+                    // orders the stores of each thread before later copies, and the join extends this to the thread
+                    // that copies.
+                    //
+                    // The addition is atomic, but tiles do not overlap, so it only saves a load of G. Each copy forms
+                    // its own bulk group, because the wait above counts groups.
                     k.proxy_fence();
                     self.accumulators.join();
                     k.when(leader, || pieces.add(self.copies.offset(buffer), [first_column, row]));

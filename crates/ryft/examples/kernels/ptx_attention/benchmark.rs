@@ -55,17 +55,14 @@
 //! dq, dk, dv = _flash_attn_bwd(q, k, v, o, dy, lse, softmax_scale=1.0, causal=True, deterministic=False)
 //! ```
 //!
-//! **Reading the Times:** the table `CUPTI_ACTIVITY_KIND_KERNEL` in `attention.sqlite` has one row for each kernel of
-//! each replay, with `start` and `end` in nanoseconds and the kernel in `graphNodeId`. Sort the rows of each node by
-//! `start`. The row with index `n` belongs to replay `n`. Do not group by `correlationId`, which is zero for these
-//! graphs. The two memsets of FlashAttention-4 are in `CUPTI_ACTIVITY_KIND_MEMSET`. The last 48 replays are the
-//! measured ones. Skip their first eight and take the median of the other 40. The time of the complete pass goes from
-//! the first start to the last end within one replay, because the sum of the kernels misses the gaps between them.
+//! **Reading the times:** the table `CUPTI_ACTIVITY_KIND_KERNEL` in `attention.sqlite` has one row for each kernel of
+//! each replay, and the two memsets of FlashAttention-4 are in `CUPTI_ACTIVITY_KIND_MEMSET`. Sort the rows of each
+//! `graphNodeId` by `start`. The row with index `n` belongs to replay `n`, and the last 48 replays are the measured
+//! ones. Skip their first eight and take the median of the other 40. The time of the pass goes from the first start to
+//! the last end within one replay.
 //!
-//! **Alternating:** start a new process for each measurement and compare neighbors only. Three rounds with the order
-//! FlashAttention-4, Ryft, Ryft, FlashAttention-4, and so on, repeated on a second GPU, cancel most of the drift.
-//! Run FlashAttention-4 twice in each round. The difference of these two runs is the noise, and a smaller difference
-//! between the programs has no meaning.
+//! **Order of the runs:** start a new process for each measurement, alternate between the programs, and compare
+//! neighbors only. Run FlashAttention-4 twice in each round. The difference of these two runs is the noise.
 //!
 //! **Limits of the Comparison:**
 //!
@@ -76,6 +73,8 @@
 //! - A GPU gains clock while it waits. The replay loop in Python has longer pauses than this one, which favors
 //!   FlashAttention-4 by about 0.3% with 8,192 tokens. Discard a run with a pause above 0.5 ms between measured
 //!   replays, and leave the GPU and the processor of the machine idle otherwise.
+//! - `ptxas` generates other code for kernels whose names contain `cutlass`, as those of FlashAttention-4 do. Keep the
+//!   names of both programs, and expect other ratios if you change them.
 //! - The setup times under Nsight Systems are longer than without it.
 
 use std::env::{self, VarError};

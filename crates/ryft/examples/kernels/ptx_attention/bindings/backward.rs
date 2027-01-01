@@ -527,7 +527,7 @@ fn probability_formula(
     let hidden = formula(ElementwiseSource::Input, false)?;
     let excluded = formula(ElementwiseSource::Number(f32::NEG_INFINITY), true)?;
     if [&hidden, &excluded].map(Elementwise::constant) != [Some(0.0); 2] {
-        return Err(mismatch("probability", "zero for hidden keys"));
+        return Err(mismatch("probability", "zero for hidden keys, with a factor of the score up to one"));
     }
 
     if [visible.axes(0), visible.axes(1)] != [MATRIX_AXES, ROW_AXES] {

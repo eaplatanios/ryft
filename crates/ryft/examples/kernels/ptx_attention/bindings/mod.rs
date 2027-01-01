@@ -13,7 +13,7 @@
 //! instructions. A missing or ambiguous match, a different index and an instruction without a role in the schedule are
 //! errors. So is every attribute of an operation, a parameter or a type that the bindings do not interpret, unless it
 //! has its default value. Only the forms of [`definitions`](super::definitions) are accepted, so another way to write
-//! the same formula is an error as well. Nothing falls back to the handwritten formulas.
+//! the same formula is an error as well.
 //!
 //! For a workload with [`Mask::Lengths`], a definition describes one sequence and has its length as the last parameter.
 //! The schedule contains the comparisons with this length and the values for padding, so the bindings compare them with

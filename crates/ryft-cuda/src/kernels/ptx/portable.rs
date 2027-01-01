@@ -49,7 +49,9 @@ impl ElementwiseArithmetic {
     /// `2^fma(x, log2(e), -(y * log2(e)))`, and `x + ln(y)` becomes `fma(x, log2(e), log2(y)) * ln(2)`.
     ///
     /// The factor of an exponential also combines with a constant factor of `y`. If the definition reads `y` in base
-    /// two and multiplies it by `ln(2)`, both factors cancel.
+    /// two and multiplies it by `ln(2)`, both factors cancel. The exponential `exp((x - y) * c)` with a constant `c`
+    /// becomes `exp(x * c - y * c)` first, if the magnitude of `c` is at most one. A constant factor of `x` in
+    /// `x + ln(y)` is multiplied by `log2(e)` during extraction.
     pub fn with_fused_sums(mut self) -> Self {
         self.fused_sums = true;
         self
@@ -320,7 +322,11 @@ impl Expression {
             (Self::Multiply(logarithm, factor), value) | (value, Self::Multiply(logarithm, factor))
                 if matches!(*logarithm, Self::Logarithm(_)) && *factor == Self::Constant(LN_2) =>
             {
-                let sum = Self::MultiplyAdd(Box::new(value), Box::new(Self::Constant(LOG2_E)), logarithm);
+                let sum = match value.scale(LOG2_E) {
+                    Self::Multiply(value, factor) => Self::MultiplyAdd(value, factor, logarithm),
+                    value => value.add(*logarithm),
+                };
+
                 Self::Multiply(Box::new(sum), factor)
             }
             (first, second) => first.add(second),
@@ -349,7 +355,21 @@ impl Expression {
 
     /// Returns `2^(self * log2(e))`. See [`ElementwiseArithmetic::with_fused_sums`] for `is_fused`.
     fn exponential(self, is_fused: bool) -> Self {
-        let exponent = match self {
+        // A product with a larger factor could overflow although the difference does not.
+        let value = match self {
+            Self::Multiply(first, second) if is_fused => match (*first, *second) {
+                (Self::Subtract(first, second), Self::Constant(factor))
+                | (Self::Constant(factor), Self::Subtract(first, second))
+                    if factor.abs() <= 1.0 =>
+                {
+                    Self::Subtract(Box::new(first.scale(factor)), Box::new(second.scale(factor)))
+                }
+                (first, second) => first.multiply(second),
+            },
+            value => value,
+        };
+
+        let exponent = match value {
             Self::Subtract(first, second) if is_fused => {
                 let second = second.scale(LOG2_E).negate();
                 match *first {
@@ -1009,6 +1029,23 @@ mod tests {
         let visible = extract(|body: &mut Body| scaled(body, body.inputs[1]), true, arithmetic).unwrap();
         let (slope, _) = visible.exponent().unwrap().slope_and_offset(0).unwrap();
         assert_eq!(slope, 0.125 * LOG2_E);
+
+        // The scale can also belong to the difference, unless a product with it could overflow.
+        let scaled_difference = |scale| {
+            let exponential = |body: &mut Body| {
+                let difference = body.apply(SubOperation::new(), &[body.inputs[0], body.inputs[1]]);
+                let scale = body.number(scale);
+                let product = body.apply(MulOperation::new(), &[scale, difference]);
+                body.apply(ExpOperation::new(), &[product])
+            };
+            extract(exponential, true, arithmetic).unwrap()
+        };
+        let (slope, offset) = scaled_difference(0.125).exponent().unwrap().slope_and_offset(0).unwrap();
+        assert_eq!(slope, 0.125 * LOG2_E);
+        let expected = Expression::Input(1).multiply(Expression::Constant(0.125 * LOG2_E)).negate();
+        assert_eq!(offset.expression, expected);
+        assert_eq!(scaled_difference(2.0).exponent().unwrap().slope_and_offset(0), None);
+
         let hidden = |body: &mut Body| {
             let infinity = body.number(f32::INFINITY);
             scaled(body, infinity)
@@ -1135,5 +1172,18 @@ mod tests {
                 mul.rn.f32 %r5, %r4, 0f3f317218;
             "},
         );
+
+        // A constant factor of the value joins the one of the base, so the multiply-add stays one instruction.
+        let scaled = |body: &mut Body| {
+            let factor = body.number(0.125);
+            let value = body.apply(MulOperation::new(), &[body.inputs[0], factor]);
+            let logarithm = body.apply(LogOperation::new(), &[body.inputs[1]]);
+            body.apply(AddOperation::new(), &[value, logarithm])
+        };
+        let logarithm = Expression::Logarithm(Box::new(Expression::Input(1)));
+        let factor = Expression::Constant(0.125 * LOG2_E);
+        let sum = Expression::MultiplyAdd(Box::new(Expression::Input(0)), Box::new(factor), Box::new(logarithm));
+        let expected = Expression::Multiply(Box::new(sum), Box::new(Expression::Constant(LN_2)));
+        assert_eq!(extract(scaled, true, fused).unwrap().expression, expected);
     }
 }
