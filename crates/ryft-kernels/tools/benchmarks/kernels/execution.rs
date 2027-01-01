@@ -13,7 +13,7 @@ use ryft::cuda::xla::{CuTileCustomCallAdapter, runtime_provider};
 use ryft::kernels::{KernelCompiler, KernelDefinition, KernelSchedule};
 use ryft::mosaic::kernels::gpu;
 use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
-use ryft::pjrt::{Client, ExecutableMemoryStatistics, Value as PjrtValue};
+use ryft::pjrt::{Client, ExecutableMemoryStatistics, Value as PjrtValue, protos};
 use ryft::triton::kernels as triton;
 use ryft::triton::xla::TritonCustomCallAdapter;
 use ryft::xla::{
@@ -250,6 +250,17 @@ impl Program {
     /// Time spent serializing, opening a fresh session and loading the executable.
     pub(super) fn reload_duration(&self) -> Duration {
         self.reload_duration
+    }
+
+    /// Return the final result's physical layout only when the executable exposes exactly the public outputs.
+    pub(super) fn last_output_layout(&self) -> Option<protos::Layout> {
+        let compiled = self.executable.compiled_program();
+        let executable = compiled.executable().executable().ok()?;
+        let layouts = executable.output_layouts().ok()?;
+        if layouts.len() != compiled.invocation().output_count() {
+            return None;
+        }
+        layouts.last()?.proto().ok()
     }
 
     /// Temporary device storage reported for the whole executable.

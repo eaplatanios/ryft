@@ -52,11 +52,13 @@
 //! is recognized and each selected grid coordinate occurs once. It also recognizes
 //! [mixed-radix tiling](BlockMapping::has_mixed_radix_tiling), where several grid coordinates supply one block index,
 //! as in `worker + workers * step`. A read-only parameter can use this tiling even when a grid axis repeats the same
-//! windows across batch items. Read-only and read-write parameters also qualify when their mapping starts are each
-//! affine in at most one input (i.e., built from `Constant`, `Add`, and `Mul` without dead instructions), provided any
-//! non-atomic mutations of non-empty windows leave at most one varying grid axis unseparated and that axis is
-//! sequential. A varying grid axis is separated when some block axis advances along it by at least its block extent.
-//! Otherwise, the analysis evaluates the mapping at every grid point, subject to the `maximum_programs` bound.
+//! windows across batch items. Read-only windows can also group consecutive programs by dividing coordinates by
+//! positive constants. Their largest starts still occur at the last point of the grid. Read-only and read-write
+//! parameters also qualify when their mapping starts are each affine in at most one input (i.e., built from `Constant`,
+//! `Add`, and `Mul` without dead instructions), provided any non-atomic mutations of non-empty windows leave at most
+//! one varying grid axis unseparated and that axis is sequential. A varying grid axis is separated when some block axis
+//! advances along it by at least its block extent. Otherwise, the analysis evaluates the mapping at every grid point,
+//! subject to the `maximum_programs` bound.
 //!
 //! # Specialization and Identity
 //!
@@ -1148,6 +1150,23 @@ impl BlockMapping {
                     .is_some_and(|start_type| self.boundary_policy.has_total_axis_window(start_type, size, extent))
             },
         )
+    }
+
+    /// Checks that all intermediate dimensions and starts are nondecreasing in every coordinate. Dimension values
+    /// are nonnegative, so checking the last grid point also detects overflow in any intermediate sum or product.
+    /// A varying divisor could make an earlier quotient larger or undefined. Check every instruction, including
+    /// unused results, because evaluating the mapping can fail before it returns a start.
+    pub(crate) fn has_monotone_starts(&self) -> bool {
+        self.program.instructions().iter().all(|instruction| match instruction.operation() {
+            ArrayIrOperation::Dimension(
+                DimensionOperation::Constant(_) | DimensionOperation::Add(_) | DimensionOperation::Mul(_),
+            ) => true,
+            ArrayIrOperation::Dimension(DimensionOperation::Div(_)) => {
+                let [_, divisor] = instruction.inputs() else { return false };
+                self.constant_extent(*divisor).is_some_and(|(extent, _)| extent > 0)
+            }
+            _ => false,
+        })
     }
 
     /// Recognizes straight-line `Constant`, `Add`, and `Mul` mappings whose outputs each have the affine form

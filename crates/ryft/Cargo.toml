@@ -181,6 +181,11 @@ path = "examples/kernels/mosaic.rs"
 required-features = ["mosaic"]
 
 [[example]]
+name = "kernels_mosaic_batched"
+path = "examples/kernels/mosaic_batched.rs"
+required-features = ["mosaic"]
+
+[[example]]
 name = "kernels_mosaic_schedule"
 path = "examples/kernels/mosaic_schedule.rs"
 required-features = ["mosaic"]

@@ -158,11 +158,13 @@ devices. Timings on resident inputs exclude uploads and result readback.
 - [Pages](kernels/pages.rs) compares separate uploads, a packed input and replacement of only active pages. The last
   policy also fuses append and attention.
 - [Transfers](kernels/readback.rs) compares blocking transfers, asynchronous uploads and queued readback using the same
-  three warmed page programs. Both workloads use 39 ticks with 66 active rows. Validation checks the published cache,
-  retained inputs, replacements and generations, cancellation and attention. Cache bytes and zero results must match
-  exactly. The `BF16` attention relative error limit is 1/128. Both workloads request `Mma::Warp` for Mosaic. The
-  decoder multiplies four query rows at a time with `F32` accumulation. Mosaic infers the block size from the number of
-  independent output fragments.
+  three warmed page programs. If every restored executable reports a dense row-major attention result, the benchmark
+  can read the single static BF16 shard directly after checking its physical size. Otherwise, PJRT converts the result
+  to row-major order. Both paths retain the destination until completion and wait for the producer and the copy. Both
+  workloads use 39 ticks with 66 active rows. Validation checks the published cache, retained inputs, replacements and
+  generations, cancellation and attention. Cache bytes and zero results must match exactly. The `BF16` attention
+  relative error limit is 1/128. Both workloads request `Mma::Warp` for Mosaic. The decoder multiplies four query rows
+  at a time with `F32` accumulation. Mosaic infers the block size from the number of independent output fragments.
 - [Matrix](kernels/matrix/mod.rs) runs 1,024 `BF16` products per launch on Mosaic GPU for six contraction lengths. The
   scalar `F32` oracle must agree exactly on the original inputs and a second sample with a padded tail. Four warmups
   precede 32 synchronized calls per schedule. Each round rotates the first schedule. A finite schedule that exceeds

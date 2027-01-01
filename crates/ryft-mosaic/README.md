@@ -746,6 +746,15 @@ Use `report.require_applied("product_pipeline")?` to check for a specialized sch
 order, placement and resource use. An ignored `product_pipeline` identifies the failed match and its source location.
 Automatic and required schedules can generate identical code. Compare tuning keys before timing both.
 
+The [batched product example][batched-example] uses three stages to load BF16 tiles while the current product
+accumulates in FP32 tensor memory. Consecutive row blocks share the same right operand. The example verifies the
+bounds of all six products without enumerating any grid points, then checks that the compiler applied the product
+loop schedule. It runs without a GPU.
+
+```sh
+cargo run -p ryft --no-default-features --features mosaic --example kernels_mosaic_batched
+```
+
 The [copy example][schedule-example] shows how to select two loads and reserve space for one of them. Run it from
 the repository root with:
 
@@ -1255,6 +1264,7 @@ upstream ABI remains experimental.
 [native-example]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/native.rs
 [pallas]: https://docs.jax.dev/en/latest/pallas/index.html
 [ryft-kernels]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md
+[batched-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/mosaic_batched.rs
 [schedule-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/mosaic_schedule.rs
 [schedule-tests]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/scheduling/explicit.rs
 [tile-streams]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#pipelining-a-few-tiles
