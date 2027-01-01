@@ -1,6 +1,6 @@
 [package]
 name = "ryft-xla-sys"
-version = "0.0.5"
+version = "0.0.6"
 readme = "README.md"
 documentation = "https://docs.rs/ryft-xla-sys"
 description = "Ryft bindings for XLA."

@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.6] - 2027-01-01
+
+### Changed
+
+- Repackaged the macros for Ryft 0.0.6 without changes to macro expansion.
+
 ## [0.0.5] - 2026-12-30
 
 ### Added

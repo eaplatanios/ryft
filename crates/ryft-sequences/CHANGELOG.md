@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.2] - 2027-01-01
+
+### Changed
+
+- Repackaged the sequence utilities for Ryft 0.0.6 without changes to tokenization or rendering.
+
 ## [0.0.1] - 2026-12-30
 
 ### Added

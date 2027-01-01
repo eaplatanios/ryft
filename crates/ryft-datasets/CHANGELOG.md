@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.2] - 2027-01-01
+
 ### Changed
 
 - `HuggingFaceDataset::key` now identifies the contents of the files in the split instead of the commit, so commits that

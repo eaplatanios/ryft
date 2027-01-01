@@ -1,6 +1,6 @@
 [package]
 name = "ryft-rocm"
-version = "0.0.2"
+version = "0.0.3"
 readme = "README.md"
 documentation = "https://docs.rs/ryft-rocm"
 description = "ROCm kernel loading and execution support for Ryft."
