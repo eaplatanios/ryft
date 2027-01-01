@@ -264,7 +264,6 @@ use crate::kernels::gpu::lowering::dual::DualProducts;
 use crate::kernels::gpu::lowering::memory::{BulkStore, CopyRole, CopyToken, TmaCopyPlan};
 use crate::kernels::gpu::lowering::module::{TmaWindow, build, element_type, register_limit};
 use crate::kernels::gpu::lowering::packed_store::PackedStore;
-use crate::kernels::gpu::lowering::peers::PeerSteps;
 use crate::kernels::gpu::lowering::pipeline::{MatrixCopy, Pipeline, PipelineLoad};
 use crate::kernels::gpu::lowering::placement::{Placement, ProductOutput, Products};
 use crate::kernels::gpu::lowering::products::{ProductPipeline, ProductRing};
@@ -282,6 +281,9 @@ use crate::kernels::gpu::tmem::{Accumulation, TmemOperation};
 use crate::kernels::gpu::{
     Error, Exponential, Launch, Options, RowReduction, Target, WGMMA_MAXIMUM_STAGES, tensor_issuer,
 };
+
+#[cfg(feature = "xla")]
+use crate::kernels::gpu::lowering::peers::PeerSteps;
 
 pub mod arrays;
 pub mod dimensions;

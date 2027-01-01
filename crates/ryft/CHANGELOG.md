@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.6] - 2027-01-01
+
 ### Added
 
 - Added the `s3` feature, which enables `object-store` and lets `ryft::FileSystemPath::parse` open `s3://` URLs.
@@ -28,8 +30,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   contains tokenizers and conversation renderers for language models.
 - Added the `transformer-engine` feature, which enables the Transformer Engine quantizer of `ryft-cuda` for `NVFP4`
   training.
-- Added the `models` feature, which exposes `ryft-models` through `ryft::models`. With `mosaic`, the `kernels_grouped`
-  example shows how to select `MosaicNvfp4ExpertKernel` for grouped projections and their gradients.
 - Added the `models_mixed_precision` example, which uses a custom reverse rule to quantize only the inputs of
   a projection's weight gradient to `FP8`.
 - Added the `kernels_prompt_tree_attention` example for grouped-query attention over shared prompt prefixes. It checks

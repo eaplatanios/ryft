@@ -915,10 +915,10 @@ block. An ordinary Rust closure records values, branches, loops and barriers. Ry
 prints PTX in the recorded order. The two modules share the artifacts and the launcher but not the kernel definitions.
 Prefer cuTile unless you have measured that its schedule limits your kernel.
 
-Run `cargo add ryft --features ptx`. This feature enables `cuda` but not `xla`. The targets are `sm_100a`, which
-includes the B200, and `sm_121`, which is the GPU of a DGX Spark. Both multiply matrices in registers, but only the
-first one has tensor memory. Printing the PTX of a kernel needs no GPU and no toolkit. The following kernel squares 32
-samples in the threads of one warp.
+Run `cargo add ryft --no-default-features --features ptx` to use `cuda` without XLA. The targets are `sm_100a`, which
+includes the B200, and `sm_121`, the GPU of a DGX Spark. Both multiply matrices in registers, but only the first one
+has tensor memory. Printing the PTX of a kernel needs no GPU and no toolkit. The following kernel squares 32 samples
+in the threads of one warp.
 
 ```rust
 use ryft::cuda::kernels::ptx::{Error, KernelSignature, Program, SpecialRegister, Target, WarpLayout};
@@ -949,8 +949,9 @@ device memory, passes them in a `CudaKernelLaunch` and calls the unsafe function
 transaction barriers and tensor memory. The API reference explains how to [inspect and tune][ptx-tuning] a kernel and
 lists the [limits][ptx-limits] of the module and what it does not check.
 
-`Elementwise` takes elementwise formulas from a verified portable kernel definition, for example from one that automatic
-differentiation produced. It is part of the `ptx` feature of `ryft`. With `ryft-cuda` alone, also enable `kernels`.
+The [grouped-query attention example][ptx-attention] uses `Elementwise` to take formulas from a verified portable kernel
+definition. Set `FORMULAS=derived` to use the gradients that automatic differentiation produces with either target's
+schedule. The `ptx` feature of `ryft` includes `Elementwise`. With `ryft-cuda` alone, also enable `kernels`.
 
 ## Verification
 
@@ -1046,6 +1047,7 @@ RYFT_TEST_EXECUTION_PLATFORM=cuda-13 RYFT_PJRT_RUN_CUTILE_KERNELS=1 \
 [lib]: https://docs.rs/crate/ryft-cuda/latest/source/src/lib.rs
 [mxfp8]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/mxfp8.rs
 [mxfp8-source]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/mxfp8.cu
+[ptx-attention]: https://docs.rs/crate/ryft/latest/source/examples/kernels/ptx_attention/main.rs
 [ptx-device]: https://docs.rs/crate/ryft/latest/source/examples/kernels/ptx_device.rs
 [ptx-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/ptx_matrix_product.rs
 [ptx-limits]: https://docs.rs/ryft-cuda/latest/ryft_cuda/kernels/ptx/index.html#limits

@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.3] - 2027-01-01
+
+### Changed
+
+- Updated the Hugging Face checkpoint tests to include file identifiers in repository listings.
+
 ## [0.0.2] - 2026-12-30
 
 ### Added

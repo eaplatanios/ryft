@@ -201,6 +201,10 @@ The `cuda-12` and `cuda-13` features of `ryft` include the [CUDA][cuda-xla] laun
 `CompilationOptions::with_kernel_compiler_binding`. Ryft supplies the launcher automatically for locally compiled
 `#[kernel]` calls. The private launcher comes from the live compiler binding and does not survive serialization.
 
+For [Mosaic GPU][mosaic], use the same compiler selection methods with `MosaicGpuCustomCallAdapter`. The CUDA PJRT
+plugin handles the resulting call. For a hand-scheduled [PTX kernel][ptx], assemble the program into a CUDA artifact
+and use `CudaKernelCustomCallAdapter` with an explicit runtime provider.
+
 For handwritten native calls, custom lowering rules or executables restored from bytes, add
 `ryft::cuda::xla::runtime_provider()` or `ryft::rocm::xla::runtime_provider()` through
 [`RuntimeExtensions::with_provider`][runtimes]. An explicit provider takes precedence over the compiler's launcher.
@@ -209,6 +213,11 @@ Both providers are unsafe to install. The caller must control every program subm
 restored executables and programs submitted through session clones. Check each kernel's calling convention, buffer
 bounds, alignment, aliasing, and ordering. Keep resources alive until the device finishes. Exclude graph capture in
 shared contexts during launch and module cleanup, including session teardown.
+
+On a mesh that spans processes, each process submits the same program and launches kernels on its own devices. XLA
+collectives can move data between devices. A [Mosaic peer kernel][mosaic-peers] can also access outputs of another
+process directly when the devices have a direct connection and support multicast memory. The execution fence reports
+completion and failures only for local devices.
 
 ### Reusing Compilations Across Processes
 
@@ -416,7 +425,7 @@ program's executable both require a matching execution key.
 For a single process, use [`SessionKernelTuningRunner`][tuning] to time a finite set of schedules for a verified kernel.
 The runner keeps the first equivalent schedule. `KernelTuningBudget` limits the candidates, warmups, samples and elapsed
 time. Use `with_seed_inputs` to replace the default zeros with representative data. Give that workload its own identity
-so a cached measurement for different inputs cannot win.
+so a cached measurement for different inputs cannot win. Measure execution separately from transfers and readback.
 
 ### Selecting an Implementation
 
@@ -529,18 +538,22 @@ check when the contract describes unplaced host inputs.
 [mixed-precision]: https://docs.rs/crate/ryft/latest/source/examples/models/mixed_precision.rs
 [mlir-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mlir/README.md#example
 [mlp]: https://docs.rs/crate/ryft/latest/source/examples/models/mlp.rs
+[mosaic]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md
+[mosaic-peers]:
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md#exchanging-data-between-devices
 [pjrt-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/README.md#example
 [placement]: https://docs.rs/crate/ryft-xla/latest/source/src/arrays/placement.rs
 [platforms]: https://docs.rs/crate/ryft-xla/latest/source/src/sessions/platforms.rs
+[ptx]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#ptx-kernels
 [rocm-xla]: https://docs.rs/crate/ryft-rocm/latest/source/src/xla.rs
 [runtimes]: https://docs.rs/crate/ryft-xla/latest/source/src/sessions/runtimes.rs
 [ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
 [ryft-manifest]: https://docs.rs/crate/ryft/latest/source/Cargo.toml.orig
-[sessions]: https://docs.rs/crate/ryft-xla/latest/source/src/sessions/mod.rs
-[sharing-entries]: https://platanios.ai/ryft/compilation/compilation-cache.html#sharing-entries-between-machines
 [selection]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/selection.rs
 [selection-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/selection.rs
+[sessions]: https://docs.rs/crate/ryft-xla/latest/source/src/sessions/mod.rs
+[sharing-entries]: https://platanios.ai/ryft/compilation/compilation-cache.html#sharing-entries-between-machines
 [tuning]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/tuning.rs
 [xla-sys-dependencies]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#dependencies
 [xla-sys-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#example

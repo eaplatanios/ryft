@@ -746,13 +746,22 @@ Use `report.require_applied("product_pipeline")?` to check for a specialized sch
 order, placement and resource use. An ignored `product_pipeline` identifies the failed match and its source location.
 Automatic and required schedules can generate identical code. Compare tuning keys before timing both.
 
-The [batched product example][batched-example] uses three stages to load BF16 tiles while the current product
-accumulates in FP32 tensor memory. Consecutive row blocks share the same right operand. The example verifies the
+The [batched product example][batched-example] uses three stages to load `BF16` tiles while the current product
+accumulates in `F32` tensor memory. Consecutive row blocks share the same right operand. The example verifies the
 bounds of all six products without enumerating any grid points, then checks that the compiler applied the product
 loop schedule. It runs without a GPU.
 
 ```sh
 cargo run -p ryft --no-default-features --features mosaic --example kernels_mosaic_batched
+```
+
+The [guided attention example][guided-example] assigns warps to a single block for the forward pass and splits the
+gradient products across two blocks. It binds the same schedule separately to a handwritten pullback and one derived
+from the tile operations. Run it on the host to check a two-token case and compare the launches and shared memory
+requirements at three sequence lengths.
+
+```sh
+cargo run -p ryft --features mosaic --example kernels_guided_attention
 ```
 
 The [copy example][schedule-example] shows how to select two loads and reserve space for one of them. Run it from
@@ -1042,6 +1051,11 @@ large magnitudes. The option leaves highest accuracy, other element types and lo
 the selected policy with `options.exponential()` or restore ordinary lowering with
 `options.with_exponential(Exponential::Default)`.
 
+For paired rows of `exp(x - y)`, `FusedDifferences` scales the operands before subtracting. This can introduce a
+non-zero exponent even for equal inputs. Keep both scaled operands finite. `BaseTwoDifferences` can reuse a shift
+already in base two, and `Mixed` substitutes a cubic for selected column pairs. See the
+[arithmetic policies][exponential] for the range limits and the report settings that distinguish these choices.
+
 Floating-point minimum and maximum propagate NaNs, but the result can have a different NaN payload. A bitcast after
 either operation can expose this difference. Use `select` to preserve the chosen input's bits when a predicate already
 determines which value to keep.
@@ -1226,8 +1240,7 @@ Call `definition.verify()` to obtain a `VerifiedKernel`. Pass it to `Compiler::m
 calls.
 
 From a Ryft checkout, run `cargo test -p ryft-mosaic --lib --features xla` to check lowering, serialization and the XLA
-adapter without a GPU. The [earlier examples][experimental-kernels] include vector operations, reductions, matrix
-multiplication and copies.
+adapter without a GPU.
 
 On a machine with an NVIDIA GPU, set `PJRT_PLUGIN_CUDA_13_LIB` or `PJRT_PLUGIN_CUDA_12_LIB` to the path of the matching
 PJRT plugin and run the ignored tests by name. They compile kernels natively, execute them and compare the results with
@@ -1256,11 +1269,11 @@ upstream ABI remains experimental.
 [decoder]: https://docs.rs/crate/ryft/latest/source/examples/kernels/paged_decode/kernels.rs
 [diagnostics]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#diagnosing-a-compiler-rejection
-[experimental-kernels]:
-  https://github.com/eaplatanios/ryft/blob/16620ac374eccd9a9c968bf43b10f51372a5369f/crates/experimental/src/kernels.rs
+[exponential]: https://docs.rs/ryft-mosaic/latest/ryft_mosaic/kernels/gpu/enum.Exponential.html
 [gpu]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/mod.rs
 [guide]: https://platanios.ai/ryft/
 [guide-mosaic-gpu]: https://platanios.ai/ryft/kernels/mosaic-gpu.html
+[guided-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/guided_attention/main.rs
 [native-example]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/native.rs
 [pallas]: https://docs.jax.dev/en/latest/pallas/index.html
 [ryft-kernels]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md

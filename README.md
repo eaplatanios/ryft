@@ -267,6 +267,10 @@ rules][xla-accelerators].
 - The [Hugging Face dataset example][datasets-hugging-face] packs math problems from the Hub into rows of a fixed length
   and reports how much padding that saves.
 - The [cuTile example][cutile-example] compares a kernel's host and GPU results.
+- The [PTX matrix product][ptx-product] accumulates a Gram matrix on B200. The [PTX attention example][ptx-attention]
+  computes grouped-query attention and its gradients on B200 and DGX Spark. Both can verify the program without a GPU.
+- The [batched product][mosaic-batched] and [guided attention][guided-attention] examples show how to schedule matrix
+  products and overlap them with data transfers in Mosaic GPU.
 - The [kernel rules example][kernel-rules] uses a projected composite to differentiate a native kernel in an XLA trace.
 - The [kernel selection example][kernel-selection] shows how Ryft selects an implementation on a CPU without a native
   kernel compiler.
@@ -293,6 +297,7 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 [datasets-training]: https://docs.rs/crate/ryft/latest/source/examples/datasets/training.rs
 [experiments]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-experiments/README.md
 [guide]: https://platanios.ai/ryft/
+[guided-attention]: https://docs.rs/crate/ryft/latest/source/examples/kernels/guided_attention/main.rs
 [hugging-face]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/hugging_face.rs
 [inkling-2-import]: https://docs.rs/crate/ryft/latest/source/examples/models/inkling_2_import.rs
 [jax]: https://docs.jax.dev/en/latest/
@@ -308,11 +313,14 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 [lib]: https://docs.rs/crate/ryft/latest/source/src/lib.rs
 [macros-parameters]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#parameters
 [mlp]: https://docs.rs/crate/ryft/latest/source/examples/models/mlp.rs
+[mosaic-batched]: https://docs.rs/crate/ryft/latest/source/examples/kernels/mosaic_batched.rs
 [optimizer-composition]: https://docs.rs/crate/ryft/latest/source/examples/optimizers/composition.rs
 [optimizer-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-optimizers/README.md#example
 [optimizers-lib]: https://docs.rs/crate/ryft-optimizers/latest/source/src/lib.rs
 [paged-decode]: https://docs.rs/crate/ryft/latest/source/examples/kernels/paged_decode/main.rs
 [renderer-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-sequences/README.md#renderer-example
+[ptx-attention]: https://docs.rs/crate/ryft/latest/source/examples/kernels/ptx_attention/main.rs
+[ptx-product]: https://docs.rs/crate/ryft/latest/source/examples/kernels/ptx_matrix_product.rs
 [ryft-checkpoints]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
 [ryft-cuda]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md

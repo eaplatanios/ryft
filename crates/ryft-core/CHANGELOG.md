@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.6] - 2027-01-01
+
 ### Added
 
 - Added `FileSystemPath::parse`, which opens local paths and URLs. `hf://datasets/owner/name@revision/path` is a path

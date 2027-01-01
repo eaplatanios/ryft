@@ -164,10 +164,18 @@ The program also needs `serde` with its `derive` feature and a network connectio
 The program reports 7,473 problems and prints the first one. The checks behind this guide compile this program but do
 not run it, because it depends on a remote service.
 
-The result is a dataset with random access like the vector above, so you can pass it to a planner and a loader. Its
-`key` names the repository and identifies the contents of its files. Pass it to `with_key` of the loader, and a run
-cannot continue with other data by accident. Private datasets need an access token, which `with_token_from_environment`
-reads from `HF_TOKEN`.
+The result supports random access like the vector above, so you can pass it to a planner and a loader. Private datasets
+need an access token, which `with_token_from_environment` reads from `HF_TOKEN`.
+
+Pass `problems.key()` to `DataLoader::with_key` to detect changes when you resume a run. The key identifies the
+repository, configuration, split and contents of the files that the split reads. Changing another split leaves the key
+unchanged. A saved loader position that used the earlier commit-based key cannot be restored with the new key.
+
+You can include the key in the one you pass to [`ExampleStatistics::load_or_compute`][statistics]. For example, store
+token counts in a hidden directory such as `.statistics` on the same branch, so that the split's file patterns skip
+them. Include the tokenizer version in the key as well. If the dataset needs a Parquet conversion on the Hub, save
+the statistics on another branch or in another repository. Otherwise, the new commit needs another conversion before
+you can open the dataset again.
 
 ## Other Sources
 

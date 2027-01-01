@@ -125,6 +125,8 @@ The features of `ryft` decide which backends and native libraries a build includ
 | No `default-features` key, or `features = ["xla"]` | Also `ryft::xla`, `ryft::mlir` and `ryft::pjrt` | The native library |
 | `"checkpoints"`, `"datasets"` or `"optimizers"` in `features` | Also `ryft::checkpoints`, `ryft::datasets` or `ryft::optimizers` | None of their own |
 | `"sequences"` in `features` | [Tokenizers and conversation renderers](../training/sequences.md) in `ryft::sequences` | None of their own |
+| `default-features = false, features = ["ptx"]` | [Generate and verify PTX](../kernels/cuda.md#writing-ptx-in-rust) on the host | None. For assembly, install `ptxas` separately |
+| `"mosaic"` or `"cutile"` in `features` | XLA and the [Mosaic GPU](../kernels/mosaic-gpu.md) or [cuTile](../kernels/cuda.md) compiler | The native library. For cuTile, install `tileiras` separately |
 | An accelerator feature, such as `"cuda-13"` | XLA with that accelerator | The native library and one plugin |
 
 The accelerator features are `cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal` and `mps`, and each one enables

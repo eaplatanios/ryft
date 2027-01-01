@@ -1,6 +1,6 @@
 [package]
 name = "ryft-macros"
-version = "0.0.5"
+version = "0.0.6"
 readme = "README.md"
 documentation = "https://docs.rs/ryft-macros"
 description = "Ryft procedural macros."

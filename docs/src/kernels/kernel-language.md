@@ -133,6 +133,21 @@ Their writes never overlap, so they can run in parallel, and together they cover
 examine all three grid points. A kernel compiler would take the same verified definition and produce device code
 instead. The interpreter is the reference its results are compared against.
 
+### Sharing a Read-Only Tile
+
+In a batch of matrix products, several rows of the left matrix use the same right matrix. Suppose each matrix has
+eight row blocks and `i` numbers the row blocks across the batch. Use `index = [i / 8, j]` for a read-only parameter
+whose blocks each hold one column tile of a right matrix. Row blocks 0 through 7 read tile `j` of the first matrix.
+Row block 8 needs a second matrix even if it is the only block left.
+
+Ryft can check the bounds of this mapping at the last grid point because neither index decreases as the coordinates
+increase. This works for sums, products and division by positive constants. A divisor that varies across the grid can
+make an earlier index larger, so Ryft may have to visit every point. Keep `index = [i, j]` for the output so that
+parallel programs write distinct tiles.
+
+The [Mosaic GPU example](mosaic-gpu.md#batching-products-without-enumerating-the-grid) uses `verify_with_limit(0)` to
+check that Ryft can prove the bounds and output coverage without enumerating the grid.
+
 ### Prefetching Tiles in a Bounded Loop
 
 Suppose a `while` loop reads one tile per iteration. A GPU can start loading the next tile while it computes with the

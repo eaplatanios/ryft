@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.6] - 2027-01-01
+
+### Changed
+
+- Repackaged the existing native bindings for Ryft 0.0.6 with the same OpenXLA revision.
+
 ## [0.0.5] - 2026-12-30
 
 ### Added

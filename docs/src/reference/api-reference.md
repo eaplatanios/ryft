@@ -34,6 +34,9 @@ were built. Read that list before you conclude that an item does not exist.
 - The list follows the profile in [`docs/api.toml`](https://github.com/eaplatanios/ryft/blob/main/docs/api.toml),
   which adds features to the defaults of each crate. The profile includes the features that select an accelerator
   plugin, such as `cuda-13` or `metal`, so the items behind them have pages.
+- Some features change which inputs a method accepts. For example, enabling `s3` lets
+  [`FileSystemPath::parse`](../api/ryft/struct.FileSystemPath.html#method.parse) open `s3://` URLs. The reference
+  documents this on the method itself, even though the reference build leaves `s3` off.
 - For the `ryft::sequences` types in [Tokenizing Text and Conversations](../training/sequences.md), open
   [`ryft_sequences`](../api/ryft_sequences/index.html) directly. The reference enables `parallel` on that crate and
   leaves the `sequences` feature off the `ryft` index to keep the site within its size limit.

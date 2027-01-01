@@ -83,7 +83,7 @@ thresholds before trying the next experiment.
 | Setting | Effect |
 |---|---|
 | [`SessionBuilder::disk_cache(cache)`](../api/ryft_xla/sessions/struct.SessionBuilder.html#method.disk_cache) | Writes new executables through to `cache` and restores them from it. |
-| [`SessionBuilder::disk_cache_from_env()`](../api/ryft_xla/sessions/struct.SessionBuilder.html#method.disk_cache_from_env) | Opens the directory in `RYFT_COMPILATION_CACHE_DIR` when the session is built, or keeps the cache in memory when the variable is unset. A directory that cannot be opened makes `build` return `Error::Io`. |
+| [`SessionBuilder::disk_cache_from_env()`](../api/ryft_xla/sessions/struct.SessionBuilder.html#method.disk_cache_from_env) | Opens the directory in `RYFT_COMPILATION_CACHE_DIR` when the session is built, or keeps the cache in memory when neither directory is set. An invalid location or a remote directory without a local one makes `build` return `Error::Io`. |
 | [`DiskCache::open(directory)`](../api/ryft/struct.DiskCache.html#method.open) | Creates the directory if needed. The cache has no size limit. |
 | [`DiskCache::with_max_bytes(directory, bytes)`](../api/ryft/struct.DiskCache.html#method.with_max_bytes) or `RYFT_COMPILATION_CACHE_MAX_BYTES` | Evicts the least recently used entries after a write that brings the cache above `bytes`. Reads and writes both count as uses. |
 | [`DiskCache::with_write_thresholds(duration, size)`](../api/ryft/struct.DiskCache.html#method.with_write_thresholds) | Writes only executables that took at least `duration` to compile and whose serialized size is at least `size` bytes. The defaults are one second and zero bytes. Reads are not affected. |
@@ -150,28 +150,26 @@ cover tuning or profiling records. Keep the home directory and the key private, 
 only you can write. Platforms other than Unix have no key store, so their sessions do not restore executables from a
 disk cache.
 
-To use one key on several machines or for several users, put the same 32 random bytes in a file on each machine and set
-`RYFT_COMPILATION_CACHE_KEY_FILE` to its path. The file must belong to you, no one else may have access to it, and it
-must not be in the directory of the cache. The session does not build with a key file that breaks one of these rules,
-or with any key file on platforms other than Unix. Everyone with the key can supply native code that your processes
-run, so treat it like a password. After a change of the key, the existing entries in the local directory are misses,
-and the session compiles those programs again.
+To share a key, put the same 32 random bytes in a private file on each machine and set
+`RYFT_COMPILATION_CACHE_KEY_FILE` to its path. Use a regular file that you own outside the local cache directory,
+with mode `0600`. Anyone with the key can supply native code that your processes run. An explicit key file that is
+unreadable, insecure or the wrong size makes the session build fail. Only Unix supports explicit key files.
 
 ## Sharing Entries Between Machines
 
-A remote directory lets the nodes of a job, and jobs on later days, reuse each other's executables. It works behind the
-local directory. If the local directory has no entry, the session downloads the entry from the remote directory, checks
-it and keeps a copy. If neither has one, the session compiles the program, stores the entry locally and uploads it.
-Entries that were in the local directory before are not uploaded.
+A remote directory lets several machines reuse the same executables. On a local miss, the cache checks the remote
+directory and keeps a local copy of any entry it downloads. If both lookups miss, the session compiles the program.
+New entries that meet the [write thresholds](../api/ryft/struct.DiskCache.html#method.with_write_thresholds) go to
+both directories. Adding a remote directory does not upload existing local entries.
 
 For Amazon S3, enable the `s3` feature of `ryft` and build the session with `disk_cache_from_env()`. The bucket must
-exist. Create the key once and copy it to every machine:
+exist. Create the key once and copy it privately to every machine.
 
 ```bash
-(umask 077 && head -c 32 /dev/urandom > "$HOME/compilations.key")
+(set -C && umask 077 && head -c 32 /dev/urandom > "$HOME/compilations.key")
 ```
 
-Then start every process with these variables:
+Set these variables before starting each process, substituting your bucket and region.
 
 ```bash
 export RYFT_COMPILATION_CACHE_DIR="$HOME/.cache/compilations"
@@ -180,21 +178,23 @@ export RYFT_COMPILATION_CACHE_KEY_FILE="$HOME/compilations.key"
 export AWS_REGION=us-east-1
 ```
 
-[`FileSystemPath::parse`](../api/ryft/struct.FileSystemPath.html#method.parse) lists the supported locations and the
-credentials that they use. For S3, the credentials must allow `s3:GetObject`, `s3:PutObject` and `s3:ListBucket`.
+[`FileSystemPath::parse`](../api/ryft_core/filesystems/struct.FileSystemPath.html#method.parse) lists the supported
+locations and credentials. For S3, grant `s3:GetObject` and `s3:ListBucket` for lookups and `s3:PutObject` for uploads.
+Without `s3:ListBucket`, S3 reports a missing entry as a failure and the cache stops using the remote directory.
 
-All machines need the same key. A machine with another key rejects the shared entries, compiles again and replaces them.
+All machines need the same key. After a key change, a local entry with an old signature triggers recompilation even
+if the remote directory already has a replacement. Start with a fresh local directory to reuse those replacements.
 [Compatibility Checks](#compatibility-checks) apply to remote entries as well, so a job on two nodes does not reuse an
 executable that was compiled for one node.
 
 Tuning and profiling records are shared as well. They have no signature, so only let people whom you trust write to the
 bucket.
 
-A failure of the remote directory never fails a compilation. For executables, the `persistent_errors` statistic counts
-it, and an [event reporter](../api/ryft/struct.CompilationCache.html#method.with_event_reporter) receives its message.
-After a lookup cannot reach the remote directory, the session sends no more requests, because each one can take minutes
-to fail. The time budget of kernel tuning includes the wait for these lookups. Size limits only apply to the local
-directory. Use a lifecycle rule of the bucket to delete old entries.
+Remote I/O failures never fail a compilation. For executables, the `persistent_errors` statistic counts them and an
+[event reporter](../api/ryft/struct.CompilationCache.html#method.with_event_reporter) receives the error messages.
+If a lookup cannot reach the remote directory, that cache stops sending requests. A failed upload alone leaves
+lookups enabled. Time spent waiting for lookups counts against the kernel tuning budget. The cache size limit applies
+only to the local directory. Use a bucket lifecycle rule to delete old entries.
 
 ## Further Examples
 
