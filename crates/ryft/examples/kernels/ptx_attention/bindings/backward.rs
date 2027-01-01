@@ -8,10 +8,10 @@ use super::super::backward::{self, BackwardFormulas, CLUSTER_KEYS, Dimension, Op
 use super::super::dataflow::{Affine, Dataflow, Result, mismatch, one};
 use super::super::definitions::BACKWARD_PARAMETERS;
 use super::super::postprocess::TileOrder;
-use super::super::workload::{Array, CHANNELS, HEADS_PER_GROUP, TILE_ROWS, TILE_VALUES, Workload};
+use super::super::workload::{self, Array, CHANNELS, HEADS_PER_GROUP, TILE_ROWS, TILE_VALUES, Workload};
 use super::{
-    MATRIX_AXES, Window, compared, comparison, cover, is_product, matrix_windows, validate_product, validate_signature,
-    validate_window,
+    MATRIX_AXES, Window, bind_length, compared, comparison, cover, in_front_of_length, is_product, matrix_windows,
+    sampled_visits, validate_product, validate_signature, validate_window,
 };
 
 /// Number of matrices that the products of a visit read.
@@ -29,12 +29,15 @@ pub(crate) struct BackwardBindings {
     /// Cotangent of a score from its probability, the cotangent of the probability and the row sum.
     score_cotangent: Elementwise,
 
-    /// Boundary between the hidden and the visible query rows of each key.
-    mask: Mask,
+    /// Boundary between the hidden and the visible query rows of each key for a causal mask.
+    mask: Option<Mask>,
 }
 
 impl BackwardBindings {
     /// Matches a definition with the parameters [`BACKWARD_PARAMETERS`] against the schedule of a workload.
+    ///
+    /// For [`workload::Mask::Lengths`], the schedule omits each cluster without tokens. All of its keys are hidden, so
+    /// the definition only adds products with a probability of zero there.
     ///
     /// # Errors
     ///
@@ -44,6 +47,7 @@ impl BackwardBindings {
         let subgroups = HEADS_PER_GROUP / workload.pack_factor();
         let grid = [workload.key_value_heads(), subgroups, workload.tokens() / CLUSTER_KEYS];
         let access = KernelParameterAccess::ReadWrite;
+        bind_length(&mut flow, workload)?;
         validate_signature(&flow, workload, &grid, &BACKWARD_PARAMETERS, 6, access)?;
         let (updates, mut windows) = updates(&mut flow)?;
         let (products, operands) = products(&mut flow, updates)?;
@@ -64,12 +68,24 @@ impl BackwardBindings {
 
         let comparison =
             flow.find(flow.body(), "mask", |operation, _| matches!(operation, ArrayOperation::Compare(_)))?;
-        let (mask, excess) = Mask::new(&mut flow, comparison, workload)?;
+        let boundary = match workload.mask() {
+            workload::Mask::Causal => Boundary::Row(Mask::new(&mut flow, comparison, workload)?),
+            workload::Mask::Lengths { .. } => {
+                Boundary::Length(in_front_of_length(&mut flow, comparison, &[0], [CLUSTER_KEYS, TILE_ROWS])?)
+            }
+        };
 
         let sources = [score, flow.output(normalizer), flow.output(comparison)];
         let probability_formula = probability_formula(&mut flow, sources, probability)?;
         let sources = [probability, probability_cotangent, flow.output(row_sum)];
         let score_cotangent = score_cotangent_formula(&mut flow, sources, score_cotangent)?;
+
+        let visits = match workload.mask() {
+            workload::Mask::Causal => flow.visits()?,
+            workload::Mask::Lengths { .. } => {
+                flow.visits_for_length(|_, length| backward::sequence_visits(workload, length))?
+            }
+        };
 
         windows.push(Window::new(&mut flow, normalizer, [1, TILE_ROWS], Array::RowNormalizer, &BACKWARD_PARAMETERS)?);
         windows.push(Window::new(&mut flow, row_sum, [1, TILE_ROWS], Array::RowSum, &BACKWARD_PARAMETERS)?);
@@ -85,9 +101,13 @@ impl BackwardBindings {
 
         windows.extend(matrix_windows(&mut flow, &BACKWARD_PARAMETERS, &matrices)?);
 
-        let visits = flow.visits()?;
         flow.finish()?;
-        validate_points(&flow, workload, visits, &windows, &mask, excess)?;
+        validate_points(&flow, workload, visits, &windows, &boundary)?;
+        let mask = match boundary {
+            Boundary::Row((mask, _)) => Some(mask),
+            Boundary::Length(_) => None,
+        };
+
         Ok(Self { probability: probability_formula, score_cotangent, mask })
     }
 }
@@ -95,7 +115,7 @@ impl BackwardBindings {
 impl BackwardFormulas for BackwardBindings {
     fn first_visible_row<'k>(&self, position: ScorePosition<'k>) -> Value<'k, i32> {
         // The difference wraps around for negative rows, like the constants.
-        let mask = &self.mask;
+        let mask = self.mask.expect("only a causal mask depends on the row");
         let [tile_keys, key_rows, tile_rows, offset] =
             [mask.key_tile / mask.key_row, mask.key_row, mask.query_tile, mask.offset].map(|value| value as u32);
         let key = (position.key_tile() * tile_keys + position.key_row()) * key_rows;
@@ -115,6 +135,17 @@ impl BackwardFormulas for BackwardBindings {
     ) -> Value<'k, Pair<f32>> {
         self.score_cotangent.evaluate(&[probabilities, products, row_sums])
     }
+}
+
+/// Condition for visible keys in a definition.
+#[derive(Copy, Clone, Debug)]
+enum Boundary {
+    /// Boundary that depends on the query row. The second value is the first visible row as a function of the grid and
+    /// the visit.
+    Row((Mask, Affine)),
+
+    /// Length of the sequence. The value contains the positions of the keys.
+    Length(Affine),
 }
 
 /// Boundary between hidden and visible query rows as a function of the [`ScorePosition`].
@@ -146,7 +177,7 @@ impl Mask {
 
         flow.claim(id)?;
         let shape = [CLUSTER_KEYS, TILE_ROWS];
-        let (keys, queries) = (compared(flow, id, 0, 0, shape)?, compared(flow, id, 1, 1, shape)?);
+        let (keys, queries) = (compared(flow, id, 0, &[0], shape)?, compared(flow, id, 1, &[1], shape)?);
 
         // The visit is the distance of the query tile from the first one of the cluster.
         let first_tile = Affine::constant(offset) + keys - queries.without(Affine::ELEMENT);
@@ -276,20 +307,19 @@ fn validate_order(positions: &[u32], order: TileOrder) -> Option<()> {
 }
 
 /// Compares the visits, windows and mask of a backward definition with the schedule at every point of the grid.
-/// The first visible row is `boundary`, which `mask` expresses in other variables.
 fn validate_points(
     flow: &Dataflow,
     workload: &Workload,
     visits: Affine,
     windows: &[Window],
-    mask: &Mask,
-    boundary: Affine,
+    boundary: &Boundary,
 ) -> Result<()> {
     let index = |value: u32| i64::from(value);
     let subgroups = HEADS_PER_GROUP / workload.pack_factor();
     for cluster in 0..workload.tokens() / CLUSTER_KEYS {
         for row_head in 0..workload.row_heads() {
-            let mut point = [index(row_head / subgroups), index(row_head % subgroups), index(cluster), 0, 0];
+            let mut point = [0; Affine::VARIABLES];
+            point[..3].copy_from_slice(&[row_head / subgroups, row_head % subgroups, cluster].map(index));
             let head = backward::key_value_head(workload, row_head);
             let start = [backward::key_token(cluster, 0), head * CHANNELS];
 
@@ -300,13 +330,24 @@ fn validate_points(
 
             // Each block adds to its own tile, so both tiles of a cluster have to be neighbors.
             let tiles = [0, 1].map(|rank| backward::key_accumulator_tile(workload, cluster, row_head, rank));
-            let count = backward::visits(workload, cluster);
-            if visits.at(&point) != index(count) || tiles[1] != tiles[0] + 1 {
-                return Err(mismatch("loop", "the visits of the cluster"));
+            if tiles[1] != tiles[0] + 1 {
+                return Err(mismatch("window", "neighboring tiles for the blocks of a cluster"));
             }
 
-            for visit in 0..count {
-                point[Affine::VISIT] = index(visit);
+            let samples = match boundary {
+                Boundary::Row(_) => {
+                    let count = backward::visits(workload, cluster);
+                    (0..count).map(|visit| [count, visit]).collect()
+                }
+                Boundary::Length(_) => sampled_visits(2, workload.rows() / TILE_ROWS),
+            };
+
+            for [count, visit] in samples {
+                (point[Affine::VISITS], point[Affine::VISIT]) = (index(count), index(visit));
+                if visits.at(&point) != index(count) {
+                    return Err(mismatch("loop", "the visits of the cluster"));
+                }
+
                 let query_tile = backward::query_tile(workload, cluster, visit);
                 for window in windows {
                     let start = match window.array {
@@ -332,6 +373,14 @@ fn validate_points(
                 if !flow.is_exact(&point) {
                     return Err(mismatch("window", "complete tiles and indices that do not wrap around"));
                 }
+
+                let (mask, boundary) = match boundary {
+                    Boundary::Row(boundary) => boundary,
+                    Boundary::Length(keys) if keys.at(&point) == index(backward::key_token(cluster, 0)) => continue,
+                    Boundary::Length(_) => {
+                        return Err(mismatch("mask", "the positions of the keys in the sequence"));
+                    }
+                };
 
                 // The schedule does not evaluate the mask after the first visits. The boundary is linear in the key.
                 for key_row in [0, CLUSTER_KEYS - 1] {
@@ -625,7 +674,7 @@ mod tests {
         // These two only change a formula, so the kernel has to change with them.
         assert_eq!(
             bind::<4>().unwrap(),
-            BackwardBindings { mask: Mask { offset: 1, ..expected.mask }, ..expected.clone() }
+            BackwardBindings { mask: expected.mask.map(|mask| Mask { offset: 1, ..mask }), ..expected.clone() }
         );
         let changed = bind::<7>().unwrap();
         assert_ne!(changed.score_cotangent, expected.score_cotangent);

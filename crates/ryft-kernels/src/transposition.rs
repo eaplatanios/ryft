@@ -6,14 +6,19 @@ use std::collections::{BTreeMap, HashMap};
 use ryft_core::macros::check_count;
 use ryft_core::{
     AddOperation, Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType,
-    AtomId, Context, ConvertElementTypeOperation, DataType, DifferentiableType, Dimension, EagerContext, EffectClass,
-    Instruction, InterpretableOperation, Operation, PartialEvaluationOutput, Placeholder, ProgramBuilder, ProgramError,
-    ReduceOperation, ReductionKind, RegionRef, ResidualInputSource, ShardingDimension, Type, Typed, TypedProgram,
-    Value, ValueProjection, ZeroOperation,
+    AtomId, Context, ConvertElementTypeOperation, CotangentAccumulator, DataType, DifferentiableType,
+    DifferentiationError, Dimension, EagerContext, EffectClass, ElementwiseDerivativeAlignment, Instruction,
+    InterpretableOperation, MaybeZero, MemberTransposableOperation, Operation, OperationProvider,
+    ParallelReduceOperation, PartialEvaluationOutput, PartialValue, Placeholder, ProgramBuilder, ProgramError,
+    ReduceOperation, ReductionKind, RegionRef, ResidualInputSource, ShardingDimension, Tracer, TracingContext,
+    TransposableOperation, TranspositionContext, TranspositionDriver, Type, Typed, TypedProgram, Value,
+    ValueProjection, ZeroOperation,
 };
 
+use crate::authoring::KernelCallContext;
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelParameter};
-use crate::differentiation::{differentiable_positions, validate_selection};
+use crate::contracts::KernelEffects;
+use crate::differentiation::{differentiable_positions, unsupported_derivative, validate_selection};
 use crate::grids::{Grid, GridExecution};
 use crate::initialization::{KernelInitializationError, WindowQualification};
 use crate::mappings::{BlockMapping, BoundaryPolicy};
@@ -659,6 +664,193 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     }
 }
 
+impl TransposableOperation<ArrayIrValue<Array>, Self> for KernelOperation {
+    fn transpose<D: TranspositionDriver<ArrayIrValue<Array>, Self>>(
+        &self,
+        context: &mut TranspositionContext<ArrayIrValue<Array>, Self>,
+        driver: &D,
+        inputs: &[PartialValue<Tracer<TracingContext<ArrayIrValue<Array>, Self>>>],
+        outputs: &[MaybeZero<Tracer<TracingContext<ArrayIrValue<Array>, Self>>>],
+        accumulators: &[CotangentAccumulator],
+    ) -> Result<(), DifferentiationError> {
+        match self {
+            Self::Portable(operation) => operation.transpose_in_parent(context, driver, inputs, outputs, accumulators),
+            Self::Call(call) => {
+                call.transpose_in_family(context, driver, inputs, outputs, accumulators, |call, body| {
+                    KernelDefinition::new(call.clone(), body.to_program())
+                })
+            }
+            Self::Composite(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::CompositeTranspose(operation) => operation.transpose(context, driver, inputs, outputs, accumulators),
+            Self::Scratch(_)
+            | Self::TileLoad(_)
+            | Self::TileStore(_)
+            | Self::AsyncCopy(_)
+            | Self::Wait(_)
+            | Self::MaskedLoad(_)
+            | Self::MaskedStore(_)
+            | Self::MaskedSwap(_)
+            | Self::MaskedAtomicAddUpdate(_)
+            | Self::WindowMask(_)
+            | Self::Extension(_) => Err(ProgramError::UnsupportedOperation {
+                message: format!(
+                    "kernel operation `{}` must be transposed through its complete kernel call",
+                    self.name(),
+                ),
+            }
+            .into()),
+        }
+    }
+}
+
+impl KernelCallOperation {
+    /// Transposes a call to this kernel that belongs to a program of another operation family. An operation family that
+    /// can hold kernel calls uses this function in its [`TransposableOperation::transpose`] implementation.
+    ///
+    /// The rule replaces the call with the calls and array operations of the [`KernelTranspose`] that
+    /// [`VerifiedKernel::transpose`](crate::VerifiedKernel::transpose) derives from its body. The kernel must be linear
+    /// in all unknown inputs together. If no output has a cotangent or no input needs one, then the rule only keeps the
+    /// runtime checks of the kernel.
+    ///
+    /// # Parameters
+    ///
+    ///   - `context`: Transposition context of the instruction.
+    ///   - `driver`: Transposition driver that provides the kernel body as its only region.
+    ///   - `inputs`: Known values of the inputs, or the types of the inputs with respect to which to transpose.
+    ///   - `outputs`: Cotangents of the outputs.
+    ///   - `accumulators`: Destinations of the input cotangents.
+    ///   - `definition`: Function that recovers the [`KernelDefinition`] of a call from its body in the enclosing
+    ///     family. The rule only calls it if it needs the transpose.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgramError::UnsupportedOperation`] if the kernel has no automatic transpose or if an unknown input
+    /// has no cotangent. It also returns the errors of `definition` and of staging the new operations.
+    pub fn transpose_in_family<V, O, D, Extension, F>(
+        &self,
+        context: &mut TranspositionContext<V, O>,
+        driver: &D,
+        inputs: &[PartialValue<Tracer<TracingContext<V, O>>>],
+        outputs: &[MaybeZero<Tracer<TracingContext<V, O>>>],
+        accumulators: &[CotangentAccumulator],
+        definition: F,
+    ) -> Result<(), DifferentiationError>
+    where
+        V: Value<Type = ArrayIrType> + ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>,
+        O: Operation<Type = ArrayIrType>
+            + From<ArrayOperation<<V as ValueProjection<ArrayType>>::Projected>>
+            + OperationProvider<ArrayIrType, AddOperation<ArrayIrType>, Operation = O>,
+        TracingContext<V, O>:
+            KernelCallContext<Extension, Value = Tracer<TracingContext<V, O>>, Constant = V, Operation = O>,
+        Tracer<TracingContext<V, O>>: Value<Type = ArrayIrType>
+            + ValueProjection<ArrayType, Projected: ElementwiseDerivativeAlignment<ArrayType>>,
+        D: TranspositionDriver<V, O>,
+        Extension: KernelExtension,
+        F: FnOnce(&Self, RegionRef<'_, V, O>) -> Result<KernelDefinition<Extension>, KernelError>,
+    {
+        self.validate_region_count(driver.region_count())?;
+        check_count!("input", inputs, self.input_types().len(), ProgramError);
+        check_count!("output", outputs, self.parameter_output_types().count(), ProgramError);
+        check_count!("accumulator", accumulators, inputs.len(), DifferentiationError);
+
+        // With no destination, only the checks of the call and its body matter. They need no output cotangents.
+        let body = driver.region(0)?;
+        let outputs = if accumulators.iter().any(CotangentAccumulator::is_needed) { outputs } else { &[] };
+        let (output_indices, seeds): (Vec<_>, Vec<_>) = outputs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, output)| Some((index, output.as_value()?.clone())))
+            .unzip();
+        if seeds.is_empty()
+            && KernelEffects::from(self.effects().summary().union(body.effects())) == KernelEffects::Local
+        {
+            return Ok(());
+        }
+
+        // Select every unknown input, even one whose cotangent is ignored. The call only has to be linear in all of
+        // them together, and an unknown input has no value that the transposed call could take in its place.
+        let mut input_indices = Vec::new();
+        let mut arguments = Vec::new();
+        for (index, input) in inputs.iter().enumerate() {
+            match input {
+                PartialValue::Known(value) => arguments.push(value.clone()),
+                PartialValue::Unknown(r#type) if r#type.cotangent()?.is_zero_space() => {
+                    return Err(ProgramError::UnsupportedOperation {
+                        message: format!(
+                            "kernel call cannot be transposed because input {index} of type `{type}` is unknown and \
+                             has no cotangent, so transpose the program only with respect to inputs that this value \
+                             does not depend on",
+                        ),
+                    }
+                    .into());
+                }
+                PartialValue::Unknown(_) => input_indices.push(index),
+            }
+        }
+        arguments.extend(seeds);
+
+        let definition = definition(self, body).map_err(ProgramError::custom)?;
+        let verified = definition.verify().map_err(unsupported_derivative)?;
+        let transposed = verified.transpose(&input_indices, &output_indices).map_err(unsupported_derivative)?;
+        let cotangents =
+            transposed.apply(&**context, &arguments, |definition, inputs| context.call_kernel(definition, inputs))?;
+        check_count!("output", cotangents, input_indices.len(), ProgramError);
+
+        // The checks have been staged. Keep the input cotangents structural zeros so earlier rules can skip them.
+        if output_indices.is_empty() {
+            return Ok(());
+        }
+
+        for (index, cotangent) in input_indices.into_iter().zip(cotangents) {
+            if accumulators[index].is_needed() {
+                let target = inputs[index].r#type().cotangent()?;
+                let cotangent = place_cotangent(&**context, cotangent, &target)?;
+                accumulators[index].accumulate(context, MaybeZero::Value(cotangent))?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Converts a `cotangent` that a transposed kernel call returned to `target`, which is the cotangent type of the input
+/// that it belongs to. All outputs of a kernel call vary over every manual axis that any of its inputs varies over, and
+/// they carry no other placement.
+fn place_cotangent<C: Context<Type = ArrayIrType>>(
+    context: &C,
+    mut cotangent: C::Value,
+    target: &ArrayIrType,
+) -> Result<C::Value, DifferentiationError>
+where
+    C::Constant: ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>,
+    C::Value: ValueProjection<ArrayType, Projected: ElementwiseDerivativeAlignment<ArrayType>>,
+    ArrayOperation<<C::Constant as ValueProjection<ArrayType>>::Projected>: Into<C::Operation>,
+{
+    let target = <&ArrayType>::try_from(target)?;
+
+    // Each shard along an axis over which the input does not vary holds one contribution to its cotangent. The
+    // transposition rule of `CallOperation` sums the cotangents of its inputs in the same way.
+    let sharding = <&ArrayType>::try_from(cotangent.r#type().as_ref())?.sharding().cloned();
+    if let Some(sharding) = sharding {
+        for axis in sharding.varying_manual_axes() {
+            if !target.sharding().is_some_and(|target| target.varying_manual_axes().contains(axis)) {
+                let sum =
+                    ParallelReduceOperation::new(ReductionKind::Sum, axis.clone()).with_mesh(sharding.mesh().clone());
+                cotangent = context
+                    .bind(
+                        ArrayOperation::<<C::Constant as ValueProjection<ArrayType>>::Projected>::from(sum),
+                        vec![],
+                        &[cotangent],
+                    )?
+                    .remove(0);
+            }
+        }
+    }
+
+    let cotangent = ValueProjection::<ArrayType>::into_projected(cotangent)?;
+    Ok(C::Value::from_projected(cotangent.unalign_cotangent(target)?))
+}
+
 /// A product often feeds both an update and a reduction. Share its rounded seed, and keep its result wide
 /// when the only use of the conversion is to return a cotangent to the caller.
 fn product_contributions(program: PortableProgram) -> Result<PortableProgram, ProgramError> {
@@ -1082,13 +1274,14 @@ mod tests {
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{Reshape, Tracer, TracingContext};
+    use ryft_core::{EmptyRegionDriver, Reshape, Tracer, TracingContext};
     use ryft_macros::kernel;
 
     use crate::authoring::KernelCallContext;
     use crate::differentiation::tests::integer_matrix;
     use crate::grids::GridExecution::{Parallel, Sequential};
     use crate::initialization::DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS;
+    use crate::memory::ScratchOperation;
 
     use super::*;
 
@@ -1155,6 +1348,21 @@ mod tests {
         });
 
         Array::vector(elements.collect::<Vec<f32>>()).unwrap().reshape(shape.clone()).unwrap()
+    }
+
+    #[test]
+    fn test_kernel_operation_transpose_rejects_body_operation() {
+        let operation = KernelOperation::from(ScratchOperation::new(ArrayType::scalar(DataType::F32), 4).unwrap());
+        let mut context = TranspositionContext::new(TracingContext::<ArrayIrValue<Array>, KernelOperation>::new());
+        assert_eq!(
+            operation.transpose(&mut context, &EmptyRegionDriver, &[], &[], &[]),
+            Err(DifferentiationError::from(ProgramError::UnsupportedOperation {
+                message: format!(
+                    "kernel operation `{}` must be transposed through its complete kernel call",
+                    operation.name(),
+                ),
+            })),
+        );
     }
 
     #[test]

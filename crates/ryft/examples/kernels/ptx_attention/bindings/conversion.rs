@@ -1,12 +1,13 @@
 //! Bindings of the conversions of the accumulators.
 
+use ryft::ArrayOperation;
 use ryft::cuda::kernels::ptx::{Elementwise, ElementwiseArithmetic, ElementwiseSource, Value};
 use ryft::kernels::{KernelParameterAccess, VerifiedKernel};
 
 use super::super::dataflow::{Dataflow, Result, mismatch, one};
 use super::super::postprocess::{ConversionFormulas, TileOrder};
-use super::super::workload::{Array, CHANNELS, TILE_ROWS, TILE_VALUES, Workload};
-use super::{MATRIX_AXES, cover, validate_signature, validate_window, written};
+use super::super::workload::{Array, CHANNELS, Mask, TILE_ROWS, TILE_VALUES, Workload};
+use super::{MATRIX_AXES, bind_length, cover, validate_signature, validate_window, without_padding, written};
 
 /// Formula of a definition of a conversion that matches the schedule of the PTX kernel.
 #[derive(Clone, Debug, PartialEq)]
@@ -28,6 +29,7 @@ impl ConversionBindings {
         let (row_heads, tiles) = (workload.shape(accumulator)[0], workload.shape(accumulator)[1] / TILE_VALUES);
         let pack_factor = workload.shape(cotangent)[1] / row_heads;
         let access = KernelParameterAccess::ReadWrite;
+        bind_length(&mut flow, workload)?;
         validate_signature(&flow, workload, &[row_heads, tiles], &parameters, 1, access)?;
 
         // The rounding is a part of the schedule. The formula covers everything between the last change of layout and
@@ -36,6 +38,17 @@ impl ConversionBindings {
         let result = flow.rounded(result)?;
         if flow.shape(result).is_none_or(|(_, extents)| extents.len() != 2) {
             return Err(mismatch("conversion", "a matrix as the input of the rounding"));
+        }
+
+        // The schedule selects zeros instead of the accumulator before it changes the layout.
+        let mut first_tokens = None;
+        if let Mask::Lengths { .. } = workload.mask() {
+            let selection =
+                flow.find(flow.entry(), "padding", |operation, _| matches!(operation, ArrayOperation::Select(_)))?;
+            let selected = flow.output(selection);
+            let (sums, tokens) = without_padding(&mut flow, selected, 0.0, &[], [TILE_ROWS, CHANNELS])?;
+            flow.set_equivalent(selected, sums);
+            first_tokens = Some(tokens);
         }
 
         let (parameter, sums) = one(flow.reads(result), "source of the conversion")?;
@@ -63,6 +76,11 @@ impl ConversionBindings {
         for row_head in 0..row_heads {
             for tile in 0..tiles {
                 let tokens = TILE_ROWS / pack_factor;
+                let point = [row_head, tile, 0, 0, 0, 0].map(i64::from);
+                if first_tokens.is_some_and(|first| first.at(&point) != i64::from(tile * tokens)) {
+                    return Err(mismatch("padding", "the positions of the tokens in the sequence"));
+                }
+
                 let windows = [
                     ([(row_head * tiles + tile) * TILE_ROWS, 0], [TILE_ROWS, CHANNELS]),
                     ([tile * tokens, row_head * pack_factor * CHANNELS], [tokens, pack_factor * CHANNELS]),

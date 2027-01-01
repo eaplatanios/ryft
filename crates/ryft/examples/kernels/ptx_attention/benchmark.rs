@@ -14,6 +14,10 @@
 //! last group of heads of the results of the last replay as `native-o.bin`, `native-dq.bin`, `native-dk.bin` and
 //! `native-dv.bin`.
 //!
+//! A name with the prefix `s<sequences>-` stands for [`Mask::Lengths`] with sequences of `<tokens>` tokens, including
+//! padding. Each array then contains one sequence after another, and `lengths.bin` contains the length of each sequence
+//! as little-endian `U32`.
+//!
 //! # Setup Times
 //!
 //! Each run prints one line that starts with `SETUP`. It has the milliseconds of the steps before the measured replays:
@@ -86,7 +90,7 @@ use super::compiler::Formulas;
 use super::device::Device;
 use super::graph::{Kernel, Kernels};
 use super::preprocess::{ZERO_BLOCK_BYTES, ZERO_KERNEL};
-use super::workload::{Array, Arrays, CHANNELS, HEADS_PER_GROUP, Workload};
+use super::workload::{Array, Arrays, CHANNELS, HEADS_PER_GROUP, Mask, Workload};
 
 /// Names of the input files.
 const INPUTS: [(Array, &str); 4] =
@@ -180,13 +184,27 @@ pub(super) fn run_case(
     protocol: Protocol,
 ) -> Result<(), Box<dyn Error>> {
     let workload = parse_case(case)?;
+    let mut files = INPUTS.to_vec();
+    if let Mask::Lengths { .. } = workload.mask() {
+        files.push((Array::Length, "lengths"));
+    }
+
     let mut inputs = Vec::new();
-    for (array, name) in INPUTS {
+    for (array, name) in files {
         let path = case.join(format!("{name}.bin"));
         let bytes = fs::read(&path).map_err(|error| format!("cannot read `{}`: {}", path.display(), error))?;
         if bytes.len() != workload.size_bytes(array) {
             let (path, expected) = (path.display(), workload.size_bytes(array));
             return Err(format!("`{}` has {} bytes instead of {}", path, bytes.len(), expected).into());
+        }
+
+        if array == Array::Length {
+            let lengths = bytes.as_chunks::<4>().0.iter().map(|bytes| u32::from_le_bytes(*bytes));
+            if let Some(length) = lengths.max().filter(|length| *length > workload.tokens()) {
+                return Err(
+                    format!("the length {} exceeds the {} tokens of a sequence", length, workload.tokens()).into()
+                );
+            }
         }
 
         inputs.push((array, bytes));
@@ -290,16 +308,19 @@ fn replay(
 /// Returns an error if the name has another form or describes a shape that the kernels do not support.
 fn parse_case(case: &Path) -> Result<Workload, Box<dyn Error>> {
     let name = case.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-    let numbers = name
-        .split('-')
-        .zip(["m", "c", "h", ""])
-        .map(|(part, prefix)| part.strip_prefix(prefix)?.parse::<u32>().ok())
-        .collect::<Option<Vec<_>>>();
+    let numbers = |name: &str, prefixes: &[&str]| {
+        let parts = name.split('-').zip(prefixes);
+        let numbers = parts.map(|(part, prefix)| part.strip_prefix(prefix)?.parse::<u32>().ok());
+        numbers.collect::<Option<Vec<_>>>().filter(|_| name.split('-').count() == prefixes.len())
+    };
+
+    let numbers = numbers(name, &["m", "c", "h", ""]).or_else(|| numbers(name, &["s", "m", "c", "h", ""]));
     match numbers.as_deref() {
-        Some(&[members, channels, heads, tokens]) if members != 0 && name.split('-').count() == 4 => {
-            Workload::new(tokens, heads, heads / members, channels)
+        Some(&[ref sequences @ .., members, channels, heads, tokens]) if members != 0 => {
+            let workload = Workload::new(tokens, heads, heads / members, channels)?;
+            sequences.first().map_or(Ok(workload), |sequences| workload.with_lengths(*sequences))
         }
-        _ => Err(format!("`{name}` does not have the form `m4-c128-h32-2048`").into()),
+        _ => Err(format!("`{name}` does not have the form `m4-c128-h32-2048` or `s4-m4-c128-h32-2048`").into()),
     }
 }
 
@@ -363,8 +384,13 @@ mod tests {
             parse_case(Path::new("/inputs/m4-c128-h32-8192")).unwrap(),
             Workload::new(8192, 32, 8, 128).unwrap(),
         );
-        for name in ["m4-c128-h32", "m0-c128-h32-2048", "m4-c128-h32-2048-1", "m4-h32-c128-2048"] {
-            let expected = format!("`{name}` does not have the form `m4-c128-h32-2048`");
+        assert_eq!(
+            parse_case(Path::new("s4-m4-c128-h32-8192")).unwrap(),
+            Workload::new(8192, 32, 8, 128).unwrap().with_lengths(4).unwrap(),
+        );
+        for name in ["m4-c128-h32", "4-m4-c128-h32-2048", "m0-c128-h32-2048", "m4-c128-h32-2048-1", "m4-h32-c128-2048"]
+        {
+            let expected = format!("`{name}` does not have the form `m4-c128-h32-2048` or `s4-m4-c128-h32-2048`");
             assert_eq!(parse_case(Path::new(name)).unwrap_err().to_string(), expected);
         }
     }

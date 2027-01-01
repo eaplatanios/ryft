@@ -2,14 +2,16 @@
 
 use ryft::cuda::kernels::ptx::{BF16, Elementwise, ElementwiseArithmetic, ElementwiseSource, Value};
 use ryft::kernels::{KernelParameterAccess, VerifiedKernel};
-use ryft::{ReductionKind, ValueId};
+use ryft::{ArrayOperation, ReductionKind, ValueId};
 
 use super::super::backward;
-use super::super::dataflow::{Dataflow, Result, mismatch, one};
+use super::super::dataflow::{Affine, Dataflow, Result, mismatch, one};
 use super::super::definitions::STATISTICS_PARAMETERS;
 use super::super::preprocess::RowFormulas;
-use super::super::workload::{Array, CHANNELS, TILE_ROWS, Workload};
-use super::{MATRIX_AXES, cover, is_source, reduced, validate_signature, validate_window, written};
+use super::super::workload::{Array, CHANNELS, Mask, TILE_ROWS, Workload};
+use super::{
+    MATRIX_AXES, bind_length, cover, is_source, reduced, validate_signature, validate_window, without_padding, written,
+};
 
 /// Formulas of a definition of the row statistics that matches the schedule of the PTX kernel.
 #[derive(Clone, Debug, PartialEq)]
@@ -34,6 +36,7 @@ impl StatisticsBindings {
         let mut flow = Dataflow::new(kernel)?;
         let grid = [workload.row_heads(), workload.rows() / TILE_ROWS];
         let access = KernelParameterAccess::WriteOnly;
+        bind_length(&mut flow, workload)?;
         validate_signature(&flow, workload, &grid, &STATISTICS_PARAMETERS, 3, access)?;
         let mut statistic = |array| {
             let (value, order) = written(&mut flow, &STATISTICS_PARAMETERS, array)?;
@@ -46,25 +49,61 @@ impl StatisticsBindings {
             Ok(value)
         };
 
-        let (cotangent, sum) = (statistic(Array::OutputCotangent)?, statistic(Array::RowSum)?);
+        let (cotangent, mut sum) = (statistic(Array::OutputCotangent)?, statistic(Array::RowSum)?);
         let normalizer = statistic(Array::RowNormalizer)?;
 
         if !is_source(&row_formula(&mut flow, workload, cotangent, &[Array::OutputCotangent])?, 0) {
             return Err(mismatch("cotangent of the sums", "the cotangent of the output"));
         }
 
+        // The schedule does not load the rows of a tile without tokens. The sums of zeros are zero, too.
+        let mut first_tokens = None;
+        if let Mask::Lengths { .. } = workload.mask() {
+            let (value, tokens) = without_padding(&mut flow, sum, 0.0, &[], [1, TILE_ROWS])?;
+            (sum, first_tokens) = (value, Some(tokens));
+        }
+
         let terms = reduced(&mut flow, sum, ReductionKind::Sum)?;
         let product = row_formula(&mut flow, workload, terms, &[Array::Output, Array::OutputCotangent])?.product();
         let (_, _, negated) = product.ok_or_else(|| mismatch("row sum", "products of the output and its cotangent"))?;
+
+        // The rows of the padding get an infinite normalizer, which the formula has to preserve.
+        let mut positions = None;
+        if let Mask::Lengths { .. } = workload.mask() {
+            let selection = flow.find(flow.entry(), "padding", |operation, id| {
+                matches!(operation, ArrayOperation::Select(_)) && !flow.is_covered(id)
+            })?;
+
+            let shape = [workload.pack_factor(), TILE_ROWS / workload.pack_factor()];
+            let selected = flow.output(selection);
+            let (logarithms, tokens) = without_padding(&mut flow, selected, f32::INFINITY, &[1], shape)?;
+            flow.set_equivalent(selected, logarithms);
+            positions = Some(tokens);
+
+            // The schedule selects after the formula and the definition before it.
+            let (_, source) = one(flow.reads(normalizer), "source of a statistic")?;
+            let sources = [(source, ElementwiseSource::Number(f32::INFINITY))];
+            let padding = flow.formula(&sources, normalizer, ElementwiseArithmetic::default())?;
+            if padding.constant() != Some(f32::INFINITY) {
+                return Err(mismatch("padding", "an infinite normalizer"));
+            }
+        }
+
         let normalizer = row_formula(&mut flow, workload, normalizer, &[Array::LogNormalizer])?;
         flow.finish()?;
 
         for row_head in 0..grid[0] {
             for tile in 0..grid[1] {
                 let coordinates = [row_head, tile].map(i64::from);
+                let mut point = [0; Affine::VARIABLES];
+                point[..2].copy_from_slice(&coordinates);
                 let (token, row) = (backward::query_token(workload, tile, 0), tile * TILE_ROWS);
                 let pack_factor = workload.pack_factor();
                 let (head, tokens) = (row_head * pack_factor, TILE_ROWS / pack_factor);
+
+                if [first_tokens, positions].into_iter().flatten().any(|tokens| tokens.at(&point) != i64::from(token)) {
+                    return Err(mismatch("mask", "the positions of the queries in the sequence"));
+                }
 
                 for (parameter, array) in STATISTICS_PARAMETERS.into_iter().enumerate() {
                     let tile = match array {
@@ -103,7 +142,7 @@ impl RowFormulas for StatisticsBindings {
 fn row_formula(flow: &mut Dataflow, workload: &Workload, value: ValueId, arrays: &[Array]) -> Result<Elementwise> {
     let reads = flow.reads(value);
     let sources = arrays.iter().map(|array| {
-        let matches = reads.iter().filter(|(parameter, _)| STATISTICS_PARAMETERS[*parameter] == *array);
+        let matches = reads.iter().filter(|(parameter, _)| STATISTICS_PARAMETERS.get(*parameter) == Some(array));
         one(matches, "source of a statistic").map(|(_, source)| *source)
     });
 

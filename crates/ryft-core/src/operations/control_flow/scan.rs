@@ -2321,8 +2321,8 @@ impl<
             Type = T,
             Operation: ResidualZeroProvider<T, Operation = C::Operation>
                            + ResidualStorageOperation<T>
+                           + OperationProvider<T, GuardOperation<T>, Operation = C::Operation>
                            + From<ScanOperation<T>>
-                           + From<GuardOperation<T>>
                            + From<CastOperation<T>>
                            + From<T::IdentityWitnessOperation>,
         > + Zero<C::Value>,

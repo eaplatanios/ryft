@@ -12,10 +12,11 @@ use ryft::{ArrayOperation, ComparisonDirection, DataType, InstructionId, MaxOper
 use super::super::dataflow::{Affine, Dataflow, Result, mismatch, one};
 use super::super::definitions::FORWARD_PARAMETERS;
 use super::super::forward::{self, ForwardFormulas, RowPosition, RowShift};
-use super::super::workload::{Array, CHANNELS, HEADS_PER_GROUP, TILE_ROWS, Workload};
+use super::super::workload::{Array, CHANNELS, HEADS_PER_GROUP, Mask, TILE_ROWS, Workload};
 use super::{
-    MATRIX_AXES, Window, compared, comparison, cover, is_product, is_source, matrix_windows, reduced, validate_product,
-    validate_signature, validate_window, written,
+    MATRIX_AXES, Window, bind_length, compared, comparison, cover, in_front_of_length, is_product, is_source,
+    matrix_windows, reduced, sampled_visits, validate_product, validate_signature, validate_window, without_padding,
+    written,
 };
 
 /// Axes of a source with one column, whose elements belong to the rows of the result.
@@ -27,8 +28,8 @@ const ROWS: u32 = TILE_ROWS * forward::STAGES as u32;
 /// Formulas and mask of a forward definition whose other parts match the schedule of the PTX kernel.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ForwardBindings {
-    /// Boundary between visible and hidden keys.
-    visibility: Visibility,
+    /// Boundary between visible and hidden keys of a causal mask.
+    visibility: Option<Visibility>,
 
     /// Formulas that choose the shift of a row.
     shifts: ShiftFormulas,
@@ -55,19 +56,44 @@ impl ForwardBindings {
     /// The schedule treats the first block of keys separately and skips a factor of one. The definition has to give
     /// the same results without these special cases.
     ///
+    /// For [`Mask::Lengths`], a work tile without tokens computes nothing that matters, because the schedule and the
+    /// definition replace all of its results.
+    ///
     /// # Errors
     ///
     /// Returns an error that names the first part of the definition that the schedule does not implement.
     pub(crate) fn new(kernel: VerifiedKernel<'_>, workload: &Workload, exponentials: Exponentials) -> Result<Self> {
         let mut flow = Dataflow::new(kernel)?;
-        let grid = [workload.key_value_heads(), workload.tokens() / TILE_ROWS, 2];
+        let is_causal = workload.mask() == Mask::Causal;
+        let grid = match workload.mask() {
+            Mask::Causal => vec![workload.key_value_heads(), workload.tokens() / TILE_ROWS, 2],
+            Mask::Lengths { .. } => vec![workload.key_value_heads(), workload.tokens() / forward::TILE_TOKENS],
+        };
+
         let access = KernelParameterAccess::WriteOnly;
+        bind_length(&mut flow, workload)?;
         validate_signature(&flow, workload, &grid, &FORWARD_PARAMETERS, 3, access)?;
         let (entry, body) = (flow.entry(), flow.body());
 
         // The output needs the final sums, the logarithm needs the final shift, and both need the final row sum.
-        let (output, order) = written(&mut flow, &FORWARD_PARAMETERS, Array::Output)?;
-        let (logarithm, positions) = written(&mut flow, &FORWARD_PARAMETERS, Array::LogNormalizer)?;
+        let (mut output, mut order) = written(&mut flow, &FORWARD_PARAMETERS, Array::Output)?;
+        let (mut logarithm, mut positions) = written(&mut flow, &FORWARD_PARAMETERS, Array::LogNormalizer)?;
+        let mut tokens = Vec::new();
+        if !is_causal {
+            if !order.is_sorted() || !positions.is_sorted() {
+                return Err(mismatch("padding", "a selection after the last change of the layout"));
+            }
+
+            let shape = [forward::TILE_TOKENS, HEADS_PER_GROUP * CHANNELS];
+            let rounded = flow.rounded(output)?;
+            let (value, output_tokens) = without_padding(&mut flow, rounded, 0.0, &[0], shape)?;
+            (output, order) = flow.arrangement(value)?;
+            let shape = [HEADS_PER_GROUP, forward::TILE_TOKENS];
+            let (value, logarithm_tokens) = without_padding(&mut flow, logarithm, f32::NEG_INFINITY, &[1], shape)?;
+            (logarithm, positions) = flow.arrangement(value)?;
+            tokens.extend([output_tokens, logarithm_tokens]);
+        }
+
         let is_log_order = |(index, row): (u32, &u32)| {
             let (head, token) = (index / forward::TILE_TOKENS, index % forward::TILE_TOKENS);
             *row == token * HEADS_PER_GROUP + head
@@ -81,7 +107,7 @@ impl ForwardBindings {
             return Err(mismatch("log normalizer", "the query rows, transposed after the last computation"));
         }
 
-        let output = flow.rounded(output)?;
+        let output = if is_causal { flow.rounded(output)? } else { output };
         let results = flow.results();
         let uses = results.iter().map(|result| [output, logarithm].map(|value| flow.depends(value, *result, &[])));
         let uses = uses.collect::<Vec<_>>();
@@ -117,7 +143,19 @@ impl ForwardBindings {
 
         let mask = compares(&flow, "mask", DataType::U32)?;
         let is_kept = compares(&flow, "choice of the shift", DataType::F32)?;
-        let (visibility, distance) = Visibility::new(&mut flow, mask)?;
+        let visits = match workload.mask() {
+            Mask::Causal => None,
+            Mask::Lengths { .. } => Some(flow.visits_for_length(forward::sequence_key_blocks)?),
+        };
+
+        let boundary = match workload.mask() {
+            Mask::Causal => Boundary::Row(Visibility::new(&mut flow, mask)?),
+            Mask::Lengths { .. } => {
+                let keys = in_front_of_length(&mut flow, mask, &[1], [ROWS, TILE_ROWS])?;
+                Boundary::Length { keys, tokens }
+            }
+        };
+
         let (score, mask) = (flow.output(score), flow.output(mask));
 
         // The maximum covers the shift and this block of keys. Hidden scores are negative infinity.
@@ -203,16 +241,21 @@ impl ForwardBindings {
         cover(&mut flow, &[&log_normalizer, &row_scale, &normalized]);
 
         let windows = matrix_windows(&mut flow, &FORWARD_PARAMETERS, &matrices)?;
-        let visits = flow.visits()?;
+        let visits = visits.map_or_else(|| flow.visits(), Ok)?;
         flow.finish()?;
-        validate_work_tiles(&flow, workload, visits, &windows, &visibility, distance)?;
+        validate_work_tiles(&flow, workload, visits, &windows, &boundary)?;
+        let visibility = match boundary {
+            Boundary::Row((visibility, _)) => Some(visibility),
+            Boundary::Length { .. } => None,
+        };
+
         Ok(Self { visibility, shifts, offset, exponentials, log_normalizer, row_scale, output: normalized })
     }
 }
 
 impl ForwardFormulas for ForwardBindings {
     fn visible_keys<'k>(&self, position: RowPosition<'k>) -> Value<'k, i32> {
-        let Visibility { key, tile, key_block } = self.visibility;
+        let Visibility { key, tile, key_block } = self.visibility.expect("only a causal mask depends on the row");
         let [key, tile, key_block] = [key, tile / key, key_block / key].map(|rows| rows as u32);
         let token = position.tile() * tile + position.row() / key;
         (token + 1 - position.key_block() * key_block).reinterpret()
@@ -350,6 +393,23 @@ impl ShiftFormulas {
     }
 }
 
+/// Condition for visible keys in a definition.
+#[derive(Clone, Debug)]
+enum Boundary {
+    /// Boundary that depends on the query row. The second value is the distance of the first query row from the first
+    /// key, as a function of the grid and the visit.
+    Row((Visibility, Affine)),
+
+    /// Length of the sequence.
+    Length {
+        /// Positions of the keys.
+        keys: Affine,
+
+        /// Positions of the query tokens for each result that depends on them.
+        tokens: Vec<Affine>,
+    },
+}
+
 /// Boundary between visible and hidden keys as a function of the [`RowPosition`], in query rows.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct Visibility {
@@ -373,7 +433,7 @@ impl Visibility {
 
         flow.claim(mask)?;
         let shape = [ROWS, TILE_ROWS];
-        let (keys, rows) = (compared(flow, mask, 0, 1, shape)?, compared(flow, mask, 1, 0, shape)?);
+        let (keys, rows) = (compared(flow, mask, 0, &[1], shape)?, compared(flow, mask, 1, &[0], shape)?);
 
         // The grid splits the work tile into a pair and a half, and the blocks of keys start with the one of the pair.
         let distance = rows.without(Affine::ELEMENT) - keys.without(Affine::ELEMENT);
@@ -427,21 +487,25 @@ fn products(
 }
 
 /// Compares the visits, windows and mask of a forward definition with the schedule at every point of the grid, and
-/// checks that the launch computes every point once. `distance` is the one that `visibility` expresses in other
-/// variables.
+/// checks that the launch computes every point once.
 fn validate_work_tiles(
     flow: &Dataflow,
     workload: &Workload,
     visits: Affine,
     windows: &[Window],
-    visibility: &Visibility,
-    distance: Affine,
+    boundary: &Boundary,
 ) -> Result<()> {
     let mut points = BTreeSet::new();
     for block in 0..workload.forward_grid().into_iter().product() {
         let work_tile = forward::work_tile(workload, block);
         let (tile, head) = (work_tile.tile(), work_tile.key_value_head());
-        let mut point = [head, tile / 2, tile % 2, 0, 0].map(i64::from);
+        let coordinates = match boundary {
+            Boundary::Row(_) => [head, tile / 2, tile % 2],
+            Boundary::Length { .. } => [head, tile, 0],
+        };
+
+        let mut point = [0; Affine::VARIABLES];
+        point[..3].copy_from_slice(&coordinates.map(i64::from));
         if !points.insert((tile, head)) {
             return Err(mismatch("grid", "one block for each work tile"));
         }
@@ -464,17 +528,24 @@ fn validate_work_tiles(
                 }
             };
 
-            validate_window(flow, workload, parameter, array, &point[..3], tile)?;
+            validate_window(flow, workload, parameter, array, &point[..flow.grid().len()], tile)?;
         }
 
-        let count = forward::key_blocks(tile);
-        if visits.at(&point) != i64::from(count) {
-            return Err(mismatch("loop", "the blocks of keys up to the work tile"));
-        }
+        let samples = match boundary {
+            Boundary::Row(_) => {
+                let count = forward::key_blocks(tile);
+                (0..count).map(|visit| [count, visit]).collect()
+            }
+            Boundary::Length { .. } => sampled_visits(1, workload.tokens() / TILE_ROWS),
+        };
 
-        for visit in 0..count {
+        for [count, visit] in samples {
             // The schedule starts with the last block of keys.
-            point[Affine::VISIT] = i64::from(visit);
+            (point[Affine::VISITS], point[Affine::VISIT]) = (i64::from(count), i64::from(visit));
+            if visits.at(&point) != i64::from(count) {
+                return Err(mismatch("loop", "the blocks of keys up to the work tile"));
+            }
+
             let key_block = count - 1 - visit;
             let start = i64::from((key_block * TILE_ROWS * workload.key_value_heads() + head) * CHANNELS);
             let is_inside = |window: &Window| window.column.at(&point) <= window.last_column;
@@ -485,6 +556,18 @@ fn validate_work_tiles(
             if !flow.is_exact(&point) {
                 return Err(mismatch("window", "complete tiles and indices that do not wrap around"));
             }
+
+            let (visibility, distance) = match boundary {
+                Boundary::Row(boundary) => boundary,
+                Boundary::Length { keys, tokens } => {
+                    let is_token = |token: &Affine| token.at(&point) == i64::from(forward::first_token(tile, 0));
+                    if keys.at(&point) != i64::from(key_block * TILE_ROWS) || !tokens.iter().all(is_token) {
+                        return Err(mismatch("mask", "the positions of the keys and queries in the sequence"));
+                    }
+
+                    continue;
+                }
+            };
 
             // The first row sees a key in the first visit, and every row sees all keys afterwards.
             let distance = distance.at(&point);

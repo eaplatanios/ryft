@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use crate::arrays::{ArrayIrType, ShardingDimension};
+use crate::arrays::{ArrayIrType, ArrayReferenceTransform, ShardingDimension};
 use crate::axes::Axis;
 use crate::batching::{
     BatchAxis, BatchableOperation, BatchedProgram, BatchingContext, BatchingDriver, BatchingError, BatchingLevelExtent,
@@ -46,10 +46,11 @@ use crate::partial::{
 use crate::programs::serialization::{SerializationEncoder, SerializationError};
 use crate::programs::{
     AttachedRegions, EffectsSummary, InputRegionProvenance, MaybeZero, Operation, OperationBoundaryPruning,
-    OperationFormatter, OperationProvider, OutputRegionProvenance, ProgramBuilder, ProgramError, ReferenceBoundary,
-    ReferenceDischargeContext, ReferenceDischargeDriver, ReferenceDischargePolicy, ReferenceDischargeValue,
-    ReferenceDischargeableOperation, RegionDataFlow, RegionInterface, RegionLiveness, RegionRef, RegionSlot,
-    SemanticKeyEncoder, Type, TypeError, TypeIdentityRenaming, Typed, TypedProgram, Value,
+    OperationFormatter, OperationProvider, OutputRegionProvenance, ProgramBuilder, ProgramError,
+    ReferenceAccessDescriptor, ReferenceAccessOperation, ReferenceBoundary, ReferenceDischargeContext,
+    ReferenceDischargeDriver, ReferenceDischargePolicy, ReferenceDischargeValue, ReferenceDischargeableOperation,
+    RegionDataFlow, RegionInterface, RegionLiveness, RegionRef, RegionSlot, SemanticKeyEncoder, Type, TypeError,
+    TypeIdentityRenaming, Typed, TypedProgram, Value,
 };
 use crate::tracing::{TracingContext, TracingScope};
 
@@ -1019,6 +1020,39 @@ impl<V: Typed<Type: DifferentiableType + Eq + Hash> + Parameter, O, S: CustomRul
     #[inline]
     fn composite_key(&self) -> Option<&CompositeKey> {
         self.key()
+    }
+}
+
+impl<V: Value<Type = ArrayIrType>, O, S> ReferenceAccessOperation for CompositeOperation<V, O, S>
+where
+    CompositeOperation<V, O, S>: Operation<Type = ArrayIrType>,
+{
+    // Composites only access references inside their regions, as `ArrayIrOperation`
+    // reports for its own composite variants.
+
+    type Transform = ArrayReferenceTransform;
+
+    #[inline]
+    fn base_input_count(&self) -> usize {
+        0
+    }
+
+    #[inline]
+    fn reference_access_descriptor(
+        &self,
+        _input_index: usize,
+    ) -> Option<ReferenceAccessDescriptor<'_, ArrayReferenceTransform>> {
+        None
+    }
+
+    fn with_reference_access_transforms(
+        &self,
+        input_index: usize,
+        _transforms: Vec<ArrayReferenceTransform>,
+    ) -> Result<Self, ProgramError> {
+        Err(ProgramError::UnsupportedOperation {
+            message: format!("`{}` cannot replace the reference transforms at input {}", self.name(), input_index),
+        })
     }
 }
 
@@ -4524,6 +4558,21 @@ mod tests {
         // A call of a definition without a named composite has no key.
         let unnamed = CustomRuleRegistration::new(IrDefinition::new("doubled").with_reference_discharge());
         assert_eq!(key(&ir_custom_rule_program(&unnamed, 0, primal)), None);
+    }
+
+    #[test]
+    fn test_composite_reference_access() {
+        let operation = CompositeOperation::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::from_rule_regions(
+            CompositeJvpRule::Absent,
+            false,
+        );
+        assert_eq!(operation.base_input_count(), 0);
+        assert_eq!(operation.reference_access_descriptor(0), None);
+        assert!(matches!(
+            operation.with_reference_access_transforms(0, vec![]),
+            Err(ProgramError::UnsupportedOperation { message })
+                if message == "`composite` cannot replace the reference transforms at input 0",
+        ));
     }
 
     #[test]

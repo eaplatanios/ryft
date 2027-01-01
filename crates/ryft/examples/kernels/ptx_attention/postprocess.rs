@@ -17,6 +17,9 @@
 //! └───────────────────────┘        └───────────────────────┘        └───────────────────────┘
 //! ```
 //!
+//! With [`Mask::Lengths`](super::workload::Mask::Lengths), a tile without tokens becomes zero without a look at its
+//! accumulator.
+//!
 //! There are three differences. The score scale of this example is one, so [`FlashAttention`] does not multiply by it.
 //! The query kernel omits a second barrier and a fence for asynchronous copies, because both of its accesses to shared
 //! memory are ordinary loads and stores. A warp barrier follows the loads of a row to keep them together.
@@ -51,8 +54,8 @@ pub(super) fn query_program(workload: &Workload) -> Result<Program, Error> {
 }
 
 /// Returns the launch arguments of [`query_program`].
-pub(super) fn query_arguments<'o>(arrays: &Arrays<'o>) -> Vec<CudaKernelArgument<'o>> {
-    QUERY_ARRAYS.map(|array| arrays.get(array).into()).into()
+pub(super) fn query_arguments<'o>(workload: &Workload, arrays: &Arrays<'o>) -> Vec<CudaKernelArgument<'o>> {
+    workload.arguments(arrays, &QUERY_ARRAYS)
 }
 
 /// Traces the kernel that writes the key or the value cotangent, depending on its arguments.
@@ -61,13 +64,13 @@ pub(super) fn key_value_program(workload: &Workload) -> Result<Program, Error> {
 }
 
 /// Returns the launch arguments of [`key_value_program`] for the key cotangent.
-pub(super) fn key_arguments<'o>(arrays: &Arrays<'o>) -> Vec<CudaKernelArgument<'o>> {
-    KEY_ARRAYS.map(|array| arrays.get(array).into()).into()
+pub(super) fn key_arguments<'o>(workload: &Workload, arrays: &Arrays<'o>) -> Vec<CudaKernelArgument<'o>> {
+    workload.arguments(arrays, &KEY_ARRAYS)
 }
 
 /// Returns the launch arguments of [`key_value_program`] for the value cotangent.
-pub(super) fn value_arguments<'o>(arrays: &Arrays<'o>) -> Vec<CudaKernelArgument<'o>> {
-    [Array::ValueAccumulator, Array::ValueCotangent].map(|array| arrays.get(array).into()).into()
+pub(super) fn value_arguments<'o>(workload: &Workload, arrays: &Arrays<'o>) -> Vec<CudaKernelArgument<'o>> {
+    workload.arguments(arrays, &[Array::ValueAccumulator, Array::ValueCotangent])
 }
 
 /// Elementwise expression of the conversion. [`schedule`] decides which thread evaluates it and rounds the result.
@@ -136,21 +139,30 @@ pub(super) fn schedule(
 
     // Each row axis of the accumulator interleaves `pack_factor` heads of the array.
     let (tiles, heads) = (workload.shape(accumulator)[1] / TILE_VALUES, workload.shape(cotangent)[1]);
-    let pack_factor = heads / workload.shape(accumulator)[0];
+    let row_heads = workload.shape(accumulator)[0] / workload.sequences();
+    let pack_factor = heads / row_heads;
     let accumulator = signature.pointer::<f32>("accumulator", 16);
     let array = signature.pointer::<Pair<BF16>>("cotangent", 16);
+    let lengths = workload.lengths(&mut signature);
 
     Program::trace(&signature, &WarpLayout::uniform(TILE_ROWS / 32), |k| {
         let thread = k.special(SpecialRegister::ThreadIndex);
         let tile = k.special(SpecialRegister::BlockIndex(Axis::X));
         let row_head = k.special(SpecialRegister::BlockIndex(Axis::Y));
+        let [sequence, sequence_row_head] = workload.split_head(k, row_head, row_heads);
 
         // Each thread converts one row. Neighboring threads read adjacent vectors.
         let start = (row_head * tiles + tile) * TILE_VALUES + order.row_offset(thread);
         let source = k.parameter(accumulator).offset(start);
-        let row = from_fn::<_, { CHANNELS as usize / 4 }, _>(|index| {
-            source.offset(order.column_offset(index as u32 * 4)).load_vector::<4>()
-        });
+        let load = || {
+            from_fn::<_, { CHANNELS as usize / 4 }, _>(|index| {
+                source.offset(order.column_offset(index as u32 * 4)).load_vector::<4>()
+            })
+        };
+
+        // Nothing clears the accumulator of a tile without tokens.
+        let has_tokens = workload.is_token(k, lengths, || [sequence, tile * (TILE_ROWS / pack_factor)]);
+        let row = k.when_else(has_tokens, load, || [[k.value(0f32); 4]; CHANNELS as usize / 4]);
 
         // Memory accesses stay on their side of a warp barrier, which leads `ptxas` to issue most loads together.
         // Without it, `ptxas` mixes loads and conversions to save registers, and each thread waits for memory after a
@@ -181,8 +193,8 @@ pub(super) fn schedule(
         let position = chunk / ROW_CHUNKS * panel_pairs + row * row_pairs + ((chunk % ROW_CHUNKS) ^ row) * CHUNK_PAIRS;
         let source = buffer.offset(position);
 
-        let token = tile * (TILE_ROWS / pack_factor) + row / pack_factor;
-        let head = token * heads + row_head * pack_factor + row % pack_factor;
+        let token = workload.array_token(sequence, tile * (TILE_ROWS / pack_factor) + row / pack_factor);
+        let head = token * heads + sequence_row_head * pack_factor + row % pack_factor;
         let target = k.parameter(array).offset(head * (CHANNELS / 2) + chunk * CHUNK_PAIRS);
 
         for index in 0..TILE_ROWS / ROW_CHUNKS {
@@ -247,14 +259,16 @@ mod tests {
     fn check_program(
         workload: Workload,
         kernel: Kernel,
-        arguments: for<'o> fn(&Arrays<'o>) -> Vec<CudaKernelArgument<'o>>,
+        arguments: for<'o> fn(&Workload, &Arrays<'o>) -> Vec<CudaKernelArgument<'o>>,
         [accumulator, cotangent]: [Array; 2],
         order: TileOrder,
         pack_factor: u32,
     ) {
         let values = accumulated(workload.size_bytes(accumulator) / 4);
         let inputs = [(accumulator, float_bytes(&values))];
-        let [result] = launch(workload, kernel, |_, _, arrays| Ok(arguments(arrays)), &inputs, [cotangent]).unwrap();
+        let [result] =
+            launch(workload, kernel, |workload, _, arrays| Ok(arguments(workload, arrays)), &inputs, [cotangent])
+                .unwrap();
 
         let (positions, heads) = (positions(order), workload.shape(cotangent)[1]);
         let tiles = workload.shape(accumulator)[1] / TILE_VALUES;

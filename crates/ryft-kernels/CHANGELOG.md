@@ -8,6 +8,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Programs over `KernelOperation` without an extension now support forward and reverse mode differentiation, so the
+  gradients of functions that call kernels can be computed on the host without XLA. Calls without a derivative rule use
+  kernels that are derived from their bodies.
+- Added `KernelOperation::Composite` and `KernelOperation::CompositeTranspose` for composites whose derivative rules
+  call kernels. Kernel bodies cannot contain them, and they cannot be serialized.
+- Added `KernelCallOperation::jvp_in_family`, `KernelCallOperation::transpose_in_family` and
+  `KernelCallOperation::fold_or_residualize_in_family` for operation types of other crates that contain kernel calls.
+
+### Changed
+
+- Partial evaluation of a program over `KernelOperation` now runs a kernel call early if all its inputs are known,
+  like other operations. It always kept the call in the residual program before. Specialization with an eager context
+  still does.
+
 ## [0.0.3] - 2026-12-30
 
 ### Added

@@ -181,11 +181,49 @@ pub trait Coordinate:
     + Rem<u32, Output = Self>
     + BitXor<u32, Output = Self>
 {
+    /// Returns the smaller number.
+    #[track_caller]
+    fn minimum(self, other: u32) -> Self;
+
+    /// Returns the larger number.
+    #[track_caller]
+    fn maximum(self, other: u32) -> Self;
+
+    /// Returns `accepted` if this number is less than `bound`, and `rejected` otherwise.
+    #[track_caller]
+    fn select_below(self, bound: Self, accepted: Self, rejected: u32) -> Self;
 }
 
-impl Coordinate for u32 {}
+impl Coordinate for u32 {
+    fn minimum(self, other: u32) -> Self {
+        self.min(other)
+    }
 
-impl Coordinate for Value<'_, u32> {}
+    fn maximum(self, other: u32) -> Self {
+        self.max(other)
+    }
+
+    fn select_below(self, bound: Self, accepted: Self, rejected: u32) -> Self {
+        if self < bound { accepted } else { rejected }
+    }
+}
+
+impl Coordinate for Value<'_, u32> {
+    #[track_caller]
+    fn minimum(self, other: u32) -> Self {
+        Self::minimum(self, other)
+    }
+
+    #[track_caller]
+    fn maximum(self, other: u32) -> Self {
+        Self::maximum(self, other)
+    }
+
+    #[track_caller]
+    fn select_below(self, bound: Self, accepted: Self, rejected: u32) -> Self {
+        self.less_than(bound).select(accepted, rejected)
+    }
+}
 
 /// Host number or device value that converts to a [`Value`] of element type `T`. Host numbers become immediates.
 pub trait IntoValue<'k, T: Element> {
@@ -653,6 +691,28 @@ mod tests {
         assert_eq!(
             trace_error(|_, data, sink| sink.keep(data.load().reinterpret::<f64>())),
             ("reinterpret".to_string(), "cannot reinterpret `u32` as `f64` because their sizes differ".to_string(),),
+        );
+    }
+
+    #[test]
+    fn test_coordinate() {
+        /// Limits a coordinate to the range from 2 to 5 and replaces it with 9 at or behind `bound`.
+        fn limit<I: Coordinate>(coordinate: I, bound: I) -> I {
+            coordinate.select_below(bound, coordinate.maximum(2).minimum(5), 9)
+        }
+
+        assert_eq!([0, 3, 6, 7, 8].map(|coordinate| limit(coordinate, 7)), [2, 3, 5, 9, 9]);
+        assert_eq!(
+            instructions(|_, data, sink| sink.keep(limit(data.load(), data.offset(1).load()))),
+            indoc! {"
+                ld.param.b64 %rd2, [test_data];
+                ld.global.b32 %r1, [%rd2];
+                ld.global.b32 %r2, [%rd2+4];
+                max.u32 %r3, %r1, 2;
+                min.u32 %r4, %r3, 5;
+                setp.lt.u32 %p1, %r1, %r2;
+                selp.b32 %r5, %r4, 9, %p1;
+            "},
         );
     }
 

@@ -11,6 +11,11 @@
 //! row normalizer     row 0     row 1 ...   row 15   row 16    ...         row 31  ...
 //! ```
 //!
+//! With [`Mask::Lengths`](super::workload::Mask::Lengths), a row of padding gets a normalizer of infinity.
+//! Its probabilities are then zero in the backward pass, which needs no other mask for the rows. Both kernels skip the
+//! arrays of a tile without tokens. They do not clear its accumulators either, because `postprocess` does not read
+//! them.
+//!
 //! There are three differences. FlashAttention-4 lets the upper half of the block write the normalizers of the next
 //! tile a second time, while this kernel only writes its own rows. The tiles here are always complete, so no row needs
 //! a bounds check. The original can start before the preceding kernel ends and then waits with `griddepcontrol.wait`,
@@ -49,17 +54,18 @@ pub(super) fn program(workload: &Workload) -> Result<Program, Error> {
 }
 
 /// Returns the launch arguments of [`program`] and [`schedule`].
-pub(super) fn arguments<'o>(arrays: &Arrays<'o>) -> Vec<CudaKernelArgument<'o>> {
-    let arguments = [
-        Array::Output,
-        Array::OutputCotangent,
-        Array::LogNormalizer,
-        Array::RowNormalizer,
-        Array::RowSum,
-        Array::QueryAccumulator,
-    ];
-
-    arguments.map(|array| arrays.get(array).into()).into()
+pub(super) fn arguments<'o>(workload: &Workload, arrays: &Arrays<'o>) -> Vec<CudaKernelArgument<'o>> {
+    workload.arguments(
+        arrays,
+        &[
+            Array::Output,
+            Array::OutputCotangent,
+            Array::LogNormalizer,
+            Array::RowNormalizer,
+            Array::RowSum,
+            Array::QueryAccumulator,
+        ],
+    )
 }
 
 /// Elementwise expressions of the statistics of a row. [`schedule`] decides which thread evaluates them and how the
@@ -105,6 +111,7 @@ pub(super) fn schedule(workload: &Workload, formulas: &impl RowFormulas) -> Resu
     let row_normalizer = signature.pointer::<f32>("row_normalizer", 4);
     let row_sum = signature.pointer::<f32>("row_sum", 4);
     let accumulator = signature.pointer::<f32>("query_accumulator", 16);
+    let lengths = workload.lengths(&mut signature);
 
     let (tokens, query_heads, pack_factor) = (workload.tokens(), workload.query_heads(), workload.pack_factor());
     let rows = workload.rows();
@@ -115,6 +122,7 @@ pub(super) fn schedule(workload: &Workload, formulas: &impl RowFormulas) -> Resu
         let row_head = k.special(SpecialRegister::BlockIndex(Axis::Y));
         let first_token = tile * (TILE_ROWS / pack_factor);
         let first_row = row_head * rows + tile * TILE_ROWS;
+        let [sequence, sequence_row_head] = workload.split_head(k, row_head, workload.row_heads());
 
         // One thread per row reads the normalizer early, so that its latency overlaps with the larger loads.
         let owns_row = thread.less_than(TILE_ROWS);
@@ -130,13 +138,20 @@ pub(super) fn schedule(workload: &Workload, formulas: &impl RowFormulas) -> Resu
 
         // Each thread holds the same eight channels of every sixteenth row.
         let (row, chunk) = (thread / ROW_THREADS, thread % ROW_THREADS);
-        let head = (first_token + row / pack_factor) * query_heads + row_head * pack_factor + row % pack_factor;
+        let token = workload.array_token(sequence, first_token + row / pack_factor);
+        let head = token * query_heads + sequence_row_head * pack_factor + row % pack_factor;
         let start = head * (CHANNELS / 2) + chunk * 4;
         let stride = ROW_THREADS / pack_factor * query_heads * (CHANNELS / 2);
-        let [output, cotangent] = [output, cotangent].map(|array| {
-            let first = k.parameter(array).offset(start);
-            from_fn::<_, 8, _>(|index| first.offset(index as u32 * stride).load_vector::<4>())
-        });
+        let has_tokens = workload.is_token(k, lengths, || [sequence, first_token]);
+        let load = || {
+            [output, cotangent].map(|array| {
+                let first = k.parameter(array).offset(start);
+                from_fn::<_, 8, _>(|index| first.offset(index as u32 * stride).load_vector::<4>())
+            })
+        };
+
+        let zero = Pair::new(BF16::from_bits(0), BF16::from_bits(0));
+        let [output, cotangent] = k.when_else(has_tokens, load, || [[[k.value(zero); 4]; 8]; 2]);
 
         // The order of the additions determines the rounding. Each thread adds its values in the order of the
         // channels, and then the threads of a row combine their sums in pairs.
@@ -162,10 +177,17 @@ pub(super) fn schedule(workload: &Workload, formulas: &impl RowFormulas) -> Resu
             }
         });
 
-        zero_tile(k, k.parameter(accumulator).offset(first_row * CHANNELS));
+        k.when(has_tokens, || zero_tile(k, k.parameter(accumulator).offset(first_row * CHANNELS)));
 
         k.when(owns_row, || {
-            let normalizer = formulas.normalizer(normalizer);
+            let mut normalizer = formulas.normalizer(normalizer);
+            if let Some(lengths) = lengths {
+                // `ptxas` spills registers of the derived formulas if `Workload::is_token` computes this.
+                let length = k.parameter(lengths).offset(sequence).load();
+                let is_token = (first_token + thread / pack_factor).less_than(length);
+                normalizer = is_token.select(normalizer, f32::INFINITY);
+            }
+
             k.parameter(row_normalizer).offset(first_row + thread).store(normalizer);
         });
 
@@ -179,21 +201,31 @@ pub(super) fn zero_program(workload: &Workload) -> Result<Program, Error> {
     let accumulators =
         ["key_accumulator", "value_accumulator"].map(|accumulator| signature.pointer::<f32>(accumulator, 16));
 
+    let lengths = workload.lengths(&mut signature);
     let tiles = workload.tokens() / TILE_ROWS;
     Program::trace(&signature, &WarpLayout::uniform(WARPS), |k| {
-        let tile = k.special(SpecialRegister::BlockIndex(Axis::Y)) * tiles;
-        let tile = tile + k.special(SpecialRegister::BlockIndex(Axis::X));
-        for accumulator in accumulators {
-            zero_tile(k, k.parameter(accumulator).offset(tile * TILE_VALUES));
-        }
+        let head = k.special(SpecialRegister::BlockIndex(Axis::Y));
+        let first_tile = head * tiles;
+        let tile = k.special(SpecialRegister::BlockIndex(Axis::X));
+        let has_tokens = workload.is_token(k, lengths, || {
+            let [sequence, _] = workload.split_head(k, head, workload.key_value_heads());
+            [sequence, tile * TILE_ROWS]
+        });
+
+        let tile = first_tile + tile;
+        k.when(has_tokens, || {
+            for accumulator in accumulators {
+                zero_tile(k, k.parameter(accumulator).offset(tile * TILE_VALUES));
+            }
+        });
 
         Ok(())
     })
 }
 
 /// Returns the launch arguments of [`zero_program`].
-pub(super) fn zero_arguments<'o>(arrays: &Arrays<'o>) -> Vec<CudaKernelArgument<'o>> {
-    [Array::KeyAccumulator, Array::ValueAccumulator].map(|array| arrays.get(array).into()).into()
+pub(super) fn zero_arguments<'o>(workload: &Workload, arrays: &Arrays<'o>) -> Vec<CudaKernelArgument<'o>> {
+    workload.arguments(arrays, &[Array::KeyAccumulator, Array::ValueAccumulator])
 }
 
 /// Records stores of zeros to a complete accumulation tile. All threads of the block take part, and `tile` is a
@@ -246,8 +278,14 @@ mod tests {
             (Array::LogNormalizer, float_bytes(&normalizers)),
         ];
         let results = [Array::RowNormalizer, Array::RowSum, Array::QueryAccumulator];
-        let [row_normalizers, row_sums, accumulator] =
-            launch(workload, Kernel::Preprocess, |_, _, arrays| Ok(arguments(arrays)), &inputs, results).unwrap();
+        let [row_normalizers, row_sums, accumulator] = launch(
+            workload,
+            Kernel::Preprocess,
+            |workload, _, arrays| Ok(arguments(workload, arrays)),
+            &inputs,
+            results,
+        )
+        .unwrap();
 
         let (output, cotangent) = (widen(&output), widen(&cotangent));
         let (tokens, heads, pack) = (workload.tokens(), workload.query_heads(), workload.pack_factor());
@@ -273,7 +311,8 @@ mod tests {
     fn check_zero_program(workload: Workload) {
         let results = [Array::KeyAccumulator, Array::ValueAccumulator];
         let accumulators =
-            launch(workload, Kernel::Zero, |_, _, arrays| Ok(zero_arguments(arrays)), &[], results).unwrap();
+            launch(workload, Kernel::Zero, |workload, _, arrays| Ok(zero_arguments(workload, arrays)), &[], results)
+                .unwrap();
         for (array, accumulator) in results.into_iter().zip(accumulators) {
             assert!(accumulator.iter().all(|byte| *byte == 0), "`{array:?}` is not zero for {workload:?}");
         }

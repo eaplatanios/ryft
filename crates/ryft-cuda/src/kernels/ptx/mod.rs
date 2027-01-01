@@ -259,6 +259,8 @@
 //!     [`KernelBuilder::proxy_fence`] precedes the synchronization between the roles that hand it over. The verifier
 //!     reports many missing calls of [`KernelBuilder::tensor_fence`]. [`TensorMemory`] lists the cases that it accepts
 //!     and the other duties for its columns.
+//!   - Values behind [`Pointer::load_invariant`] do not change during the launch. The verifier rejects stores and
+//!     atomic additions through the same parameter, even to other elements, and finds no other write.
 //!   - A cluster makes no further [request](KernelBuilder::request_cluster) once a claim has not succeeded.
 //!   - A block does not end before it has received all copies and arrivals from the other blocks of its cluster.
 //!     A thread whose copies store results ends with [`KernelBuilder::wait_for_bulk_writes`], because
@@ -273,6 +275,7 @@ mod builder;
 mod emission;
 mod errors;
 mod instructions;
+mod invariant_loads;
 mod matrix_products;
 mod pipelines;
 mod programs;
@@ -357,6 +360,7 @@ pub const PTX_LANGUAGE_SHA256: &str = sources_sha256!(
     include_str!("instructions/tensor_cores.rs"),
     include_str!("instructions/transaction_barriers.rs"),
     include_str!("instructions/warps.rs"),
+    include_str!("invariant_loads.rs"),
     include_str!("matrix_products.rs"),
     include_str!("pipelines.rs"),
     include_str!("portable.rs"),

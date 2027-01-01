@@ -3518,7 +3518,9 @@ impl Plan {
             | KernelOperation::MaskedStore(_)
             | KernelOperation::MaskedSwap(_)
             | KernelOperation::MaskedAtomicAddUpdate(_)
-            | KernelOperation::WindowMask(_) => {}
+            | KernelOperation::WindowMask(_)
+            | KernelOperation::Composite(_)
+            | KernelOperation::CompositeTranspose(_) => {}
         }
 
         Ok(())
@@ -4325,6 +4327,8 @@ fn validate_instruction<Extension: GpuExtension>(
             return validate_copy(kernel, instruction_id, operation, target, options);
         }
         KernelOperation::Call(_)
+        | KernelOperation::Composite(_)
+        | KernelOperation::CompositeTranspose(_)
         | KernelOperation::MaskedAtomicAddUpdate(_)
         | KernelOperation::Portable(
             ArrayIrOperation::Zero(_)
@@ -6013,7 +6017,9 @@ impl OrdinaryLaunch {
                 | KernelOperation::MaskedStore(_)
                 | KernelOperation::MaskedSwap(_)
                 | KernelOperation::MaskedAtomicAddUpdate(_)
-                | KernelOperation::WindowMask(_) => continue,
+                | KernelOperation::WindowMask(_)
+                | KernelOperation::Composite(_)
+                | KernelOperation::CompositeTranspose(_) => continue,
             };
 
             threads = 128;

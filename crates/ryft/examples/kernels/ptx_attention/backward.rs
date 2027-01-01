@@ -6,10 +6,10 @@
 //!
 //! # Work of a Cluster
 //!
-//! Two blocks form a _cluster_. It owns 256 keys for one row head, which is one query head or two packed ones.
-//! It visits the tiles of 128 query rows that attend to these keys, from the tile with the first of its keys to the
-//! last tile of the sequence. For 1,024 tokens and a pack factor of one, these are the visits with a mask (`m`), the
-//! visits without one (`v`) and the tiles that a cluster skips (`.`):
+//! Two blocks form a _cluster_. It owns 256 keys for one row head, which is one query head or several packed ones.
+//! With a causal mask, it visits the tiles of 128 query rows that attend to these keys, from the tile with the first of
+//! its keys to the last tile of the sequence. For 1,024 tokens and a pack factor of one, these are the visits with a
+//! mask (`m`), the visits without one (`v`) and the tiles that a cluster skips (`.`):
 //!
 //! ```text
 //!   Tile of 128 query rows     0  1  2  3  4  5  6  7
@@ -45,8 +45,24 @@
 //!
 //! Several clusters contribute to each cotangent, so they all add to accumulators with atomic operations. The order of
 //! these additions is not fixed, and repeated launches can differ in the last bits. That is always possible for dQ.
-//! For dK and dV it needs a pack factor of one, where four clusters add to each value. With two of them the order does
-//! not matter.
+//! For dK and dV it needs a pack factor of one, where four clusters add to each value. Long causal sequences and some
+//! batches with padding use it. With two clusters the order does not matter.
+//!
+//! # Sequences with Padding
+//!
+//! With [`Mask::Lengths`], a cluster visits all tiles of query rows that contain tokens of its sequence, starting with
+//! the first one. It hides the keys behind the length in each visit. The rows behind the length need no mask, because
+//! the preprocess kernel gives them an infinite normalizer and so a probability of zero. A cluster whose keys are all
+//! padding ends at once. The pack factor depends on how well the clusters fill the GPU, as
+//! `Workload::lengths_pack_factor` explains.
+//!
+//! For most shapes, FlashAttention-4 packs all four query heads of a group for this mask. One cluster then has the
+//! complete dK and dV and stores them in their arrays itself. This kernel adds them to `F32` accumulators with each
+//! pack factor, so other kernels have to clear these before and convert them afterwards. For one sequence of 2,048
+//! tokens on a B200, this kernel alone takes 3% less time than the one of FlashAttention-4, but all launches of the
+//! backward pass together take 3% more. The faster forward pass more than makes up for it. With more tokens in a
+//! sequence the loss shrinks, because the additional work grows with the tokens and the one of the products with their
+//! square.
 //!
 //! # Roles
 //!
@@ -144,7 +160,7 @@ use ryft::cuda::kernels::ptx::{
 use ryft::cuda::{CudaKernelArgument, CudaKernelLauncher, CudaTensorMapSwizzle};
 
 use super::postprocess::TileOrder;
-use super::workload::{Array, Arrays, CHANNELS, TILE_ROWS, TILE_VALUES, Workload};
+use super::workload::{Array, Arrays, CHANNELS, Mask, TILE_ROWS, TILE_VALUES, Workload};
 
 /// Key rows of one cluster.
 pub(super) const CLUSTER_KEYS: u32 = 2 * TILE_ROWS;
@@ -202,13 +218,14 @@ pub(super) fn arguments<'o>(
         [Array::RowNormalizer, Array::RowSum, Array::QueryAccumulator, Array::KeyAccumulator, Array::ValueAccumulator];
 
     let maps = maps.iter().map(|(array, map)| Ok(launcher.encode_tensor_map(arrays.get(*array), map)?.into()));
-    maps.chain(pointers.map(|array| Ok(arrays.get(array).into()))).collect()
+    maps.chain(workload.arguments(arrays, &pointers).into_iter().map(Ok)).collect()
 }
 
 /// Traces the schedule with the given elementwise formulas.
 pub(super) fn schedule(workload: &Workload, formulas: &impl BackwardFormulas) -> Result<Program, Error> {
     let mut signature = KernelSignature::new("attention_backward");
     let parameters = Parameters::new(&mut signature);
+    let lengths = workload.lengths(&mut signature);
 
     Program::trace(&signature, &layout(), |k| {
         // The first copies start sooner if their tensor maps are already in the cache of the copy hardware.
@@ -222,6 +239,18 @@ pub(super) fn schedule(workload: &Workload, formulas: &impl BackwardFormulas) ->
         let [first, second] = [0, 1].map(|group| Role::Compute { group });
         let tensor_users = k.named_barrier([Role::Reduce, first, second, Role::Matrix]);
         let (compute, reduce) = (k.named_barrier([first, second]), k.named_barrier([Role::Reduce]));
+
+        // A cluster ends here if all of its keys are padding, because its accumulators are already zero. Both of its
+        // blocks have to decide the same. They do, because only the coordinates of the cluster matter.
+        let length = lengths.map(|lengths| {
+            let row_head = k.special(SpecialRegister::ClusterIndex(Axis::Y));
+            let [sequence, _] = workload.split_head(k, row_head, workload.row_heads());
+            let length = k.parameter(lengths).offset(sequence).load_invariant();
+            let first_key = key_token(k.special(SpecialRegister::ClusterIndex(Axis::X)), k.value(0));
+            k.when(first_key.greater_than_or_equal(length), || k.retire());
+            length
+        });
+
         k.initialize_transaction_barriers();
 
         // Each role reads the coordinates again. If all roles shared them, they would stay in registers while the
@@ -236,7 +265,11 @@ pub(super) fn schedule(workload: &Workload, formulas: &impl BackwardFormulas) ->
                 cluster,
                 row_head: k.special(SpecialRegister::ClusterIndex(Axis::Y)),
                 rank: k.special(SpecialRegister::ClusterBlockRank),
-                visits: visits(workload, cluster),
+                length,
+                visits: match length {
+                    None => visits(workload, cluster),
+                    Some(length) => sequence_visits(workload, length),
+                },
                 signals,
                 buffers,
                 tensors,
@@ -452,13 +485,22 @@ pub(super) fn masked_visits(workload: &Workload) -> u32 {
     CLUSTER_KEYS * workload.pack_factor() / TILE_ROWS
 }
 
-/// Returns the tile of query rows of a visit. The first one starts at the token of the first key of the cluster,
-/// because earlier query rows attend to none of its keys.
+/// Returns the tile of query rows of a visit. With a causal mask, the first one starts at the token of the first key of
+/// the cluster, because earlier query rows attend to none of its keys. Otherwise it is the first tile of the sequence.
 pub(super) fn query_tile<I: Coordinate>(workload: &Workload, cluster: I, visit: I) -> I {
-    cluster * masked_visits(workload) + visit
+    match workload.mask() {
+        Mask::Causal => cluster * masked_visits(workload) + visit,
+        Mask::Lengths { .. } => visit,
+    }
 }
 
-/// Returns the number of visits of a cluster, which is at least two.
+/// Returns the number of visits of a cluster of a sequence with `length` tokens. It is at least two, because the
+/// schedule starts the second visit before it finishes the first one.
+pub(super) fn sequence_visits<I: Coordinate>(workload: &Workload, length: I) -> I {
+    ((length * workload.pack_factor() + (TILE_ROWS - 1)) / TILE_ROWS).maximum(2)
+}
+
+/// Returns the number of visits of a cluster with a causal mask, which is at least two.
 pub(super) fn visits<I: Coordinate>(workload: &Workload, cluster: I) -> I
 where
     u32: Sub<I, Output = I>,
@@ -846,6 +888,9 @@ struct Schedule<'k, 'w, F> {
     /// Position of the block in its cluster.
     rank: Value<'k, u32>,
 
+    /// Number of tokens of the sequence, or [`None`] for a causal mask.
+    length: Option<Value<'k, u32>>,
+
     /// Number of tiles of query rows that the cluster visits.
     visits: Value<'k, u32>,
 
@@ -1021,14 +1066,15 @@ impl<'k, F: BackwardFormulas> Schedule<'k, '_, F> {
         barrier: TransactionBarrier<'k>,
     ) {
         let (map, zero) = (self.k.parameter(map), self.k.value(0u32));
+        let [sequence, row_head] = self.workload.split_head(self.k, self.row_head, self.workload.row_heads());
         match self.workload.pack_factor() {
             1 => {
                 let tiles = map.tiles([64, rows, 1, 1]);
-                tiles.load([channel, token, self.row_head, zero], buffer, barrier);
+                tiles.load([channel, token, row_head, sequence], buffer, barrier);
             }
             packed => {
                 let tiles = map.tiles([64, packed, rows / packed, 1, 1]);
-                tiles.load([channel, zero, token, self.row_head, zero], buffer, barrier);
+                tiles.load([channel, zero, token, row_head, sequence], buffer, barrier);
             }
         }
     }
@@ -1043,9 +1089,12 @@ impl<'k, F: BackwardFormulas> Schedule<'k, '_, F> {
         buffer: Pointer<'k, Shared, BF16>,
         barrier: TransactionBarrier<'k>,
     ) {
+        // TODO(eaplatanios): Accept NaN and infinity in the padding. This needs zeros in its place behind the copies
+        //  here and in `load_query_panel`, and in the row sums of `preprocess`.
         let head = key_value_head(self.workload, self.row_head);
+        let [sequence, head] = self.workload.split_head(self.k, head, self.workload.key_value_heads());
         let tiles = self.k.parameter(map).tiles([64, rows, 1, 1]);
-        tiles.load([channel, token, head, self.k.value(0)], buffer, barrier);
+        tiles.load([channel, token, head, sequence], buffer, barrier);
     }
 
     /// Records the matrix role. Both blocks own tensor memory, while only the first one issues products.
@@ -1220,6 +1269,8 @@ impl<'k, F: BackwardFormulas> Schedule<'k, '_, F> {
         let Self { k, parameters, signals, buffers, tensors, .. } = *self;
         let leader = k.elect();
         let key = k.special(SpecialRegister::ThreadIndex) % TILE_ROWS;
+        let is_padding =
+            self.length.map(|length| (key_token(self.cluster, self.rank) + key).greater_than_or_equal(length));
         self.tensor_users.join();
 
         // Only the first block issues products, so these arrivals cross to it.
@@ -1259,11 +1310,15 @@ impl<'k, F: BackwardFormulas> Schedule<'k, '_, F> {
                 k.when(leader, || score_cotangents_ready.arrive());
             });
 
-            let visible = k.when_else(
-                visit.less_than(masked_visits(self.workload)),
-                || self.hide_scores(group, key, visit, loaded),
-                || loaded,
-            );
+            // The mask is known while Rust records the kernel, so each kernel contains only one of these branches.
+            let visible = match is_padding {
+                None => k.when_else(
+                    visit.less_than(masked_visits(self.workload)),
+                    || self.hide_scores(group, key, visit, loaded),
+                    || loaded,
+                ),
+                Some(is_padding) => self.hide_padding(is_padding, loaded),
+            };
 
             // The products read rounded probabilities. The score cotangents need the original ones.
             let probabilities = [0, 1].map(|half| {
@@ -1399,6 +1454,17 @@ impl<'k, F: BackwardFormulas> Schedule<'k, '_, F> {
             let scores = scores[half as usize];
             from_fn(|row| (visible & (1 << row)).not_equal(0).select(scores[row], f32::NEG_INFINITY))
         })
+    }
+
+    /// Replaces the scores of a key with negative infinity if it is padding. Padding of the queries needs no mask,
+    /// because its normalizers are infinite.
+    fn hide_padding(&self, is_padding: Predicate<'k>, scores: [[Value<'k, f32>; 32]; 2]) -> [[Value<'k, f32>; 32]; 2] {
+        // Only one cluster of a sequence has both kinds of keys, so most warps skip the selection.
+        self.k.when_else(
+            is_padding.any(),
+            || scores.map(|scores| scores.map(|score| is_padding.select(f32::NEG_INFINITY, score))),
+            || scores,
+        )
     }
 
     /// Copies the score cotangents for the query rows of the other block to that block.
@@ -1840,6 +1906,22 @@ mod tests {
     }
 
     #[test]
+    fn test_sequence_visits() {
+        // The visits cover all query rows of the tokens. Only the second one can have no token.
+        for pack_factor in [1, 2, 4] {
+            let workload = workload(512).with_lengths(1).unwrap().with_pack_factor(pack_factor).unwrap();
+            for length in 0..=512 {
+                let count = sequence_visits(&workload, length);
+                assert!(count >= 2 && count * TILE_ROWS <= workload.rows());
+                let last = query_tile(&workload, 1, count - 1);
+                assert_eq!(last, count - 1);
+                assert!(query_token(&workload, last + 1, 0) >= length);
+                assert!(count == 2 || query_token(&workload, last, 0) < length);
+            }
+        }
+    }
+
+    #[test]
     fn test_visits() {
         // The visits of a cluster cover exactly the tiles with a visible key, and hidden keys only occur in the first
         // `masked_visits`.
@@ -1863,6 +1945,38 @@ mod tests {
                         let last_token = (tile * TILE_ROWS + TILE_ROWS - 1) / pack_factor;
                         assert_eq!(visited.contains(&(cluster, tile)), key_token(cluster, 0) <= last_token);
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_sequences() {
+        // The arrays of a sequence follow those of the previous one and have the positions of a single sequence.
+        for pack_factor in [1, 2, 4] {
+            let workload = workload(512).with_lengths(3).unwrap().with_pack_factor(pack_factor).unwrap();
+            let single = workload.single_sequence();
+            let [statistics, key_values] =
+                [Array::RowSum, Array::KeyAccumulator].map(|array| (single.size_bytes(array) / 4) as u32);
+
+            for (sequence, head) in
+                (0..3).flat_map(|sequence| (0..single.row_heads()).map(move |head| (sequence, head)))
+            {
+                let row_head = sequence * single.row_heads() + head;
+                for tile in 0..single.rows() / TILE_ROWS {
+                    let row = statistics_row(&single, head, tile);
+                    assert_eq!(statistics_row(&workload, row_head, tile), sequence * statistics + row);
+                    let row = query_accumulator_tile(&single, head, tile) * TILE_ROWS;
+                    assert_eq!(
+                        query_accumulator_tile(&workload, row_head, tile) * TILE_ROWS,
+                        sequence * statistics + row
+                    );
+                }
+
+                for (cluster, rank) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                    let tile = key_accumulator_tile(&single, cluster, head, rank);
+                    let expected = sequence * (key_values / TILE_VALUES) + tile;
+                    assert_eq!(key_accumulator_tile(&workload, cluster, row_head, rank), expected);
                 }
             }
         }

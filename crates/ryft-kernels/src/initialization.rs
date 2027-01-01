@@ -936,7 +936,9 @@ impl<'o> Initialization<'o> {
 
                     self.analyze_accesses(region, instruction_id, bindings, None, false)?;
                 }
-                KernelOperation::Call(_) => unreachable!("validated by validate_kernel_structure"),
+                KernelOperation::Call(_) | KernelOperation::Composite(_) | KernelOperation::CompositeTranspose(_) => {
+                    unreachable!("validated by validate_kernel_structure")
+                }
                 KernelOperation::Scratch(operation) => {
                     let root = ReferenceRoot::Allocation { instruction: instruction_id, output_index: 0 };
                     self.initialized_ranges_by_root.insert(root, InitializedRanges::default());
@@ -2233,7 +2235,9 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
                         || (!instruction.regions().is_empty()
                             && !matches!(operation, ArrayIrOperation::Condition(_) | ArrayIrOperation::While(_)))
                 }
-                KernelOperation::Call(_) => true,
+                KernelOperation::Call(_) | KernelOperation::Composite(_) | KernelOperation::CompositeTranspose(_) => {
+                    true
+                }
                 _ => false,
             };
 

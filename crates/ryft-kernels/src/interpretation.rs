@@ -1902,9 +1902,11 @@ where
 
                 Ok(outputs)
             }
-            KernelOperation::Call(_) => Err(ProgramError::UnsupportedOperation {
-                message: format!("kernel interpretation does not support `{reported_name}` inside a kernel body"),
-            }),
+            KernelOperation::Call(_) | KernelOperation::Composite(_) | KernelOperation::CompositeTranspose(_) => {
+                Err(ProgramError::UnsupportedOperation {
+                    message: format!("kernel interpretation does not support `{reported_name}` inside a kernel body"),
+                })
+            }
             KernelOperation::Scratch(scratch) => {
                 scratch.infer_output_types(&input_types.collect::<Vec<_>>(), &[])?;
 
@@ -3034,7 +3036,11 @@ where
             | KernelOperation::MaskedStore(_)
             | KernelOperation::MaskedAtomicAddUpdate(_)
             | KernelOperation::WindowMask(_)
-            | KernelOperation::Extension(_) => unreachable!("only swaps have a validated store lowering"),
+            | KernelOperation::Extension(_)
+            | KernelOperation::Composite(_)
+            | KernelOperation::CompositeTranspose(_) => {
+                unreachable!("only swaps have a validated store lowering")
+            }
         }
 
         output_types

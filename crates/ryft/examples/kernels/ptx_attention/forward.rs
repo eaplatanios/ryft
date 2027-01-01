@@ -88,6 +88,14 @@
 //! from the hardware when they are nearly done, and only short tiles are left when the blocks run out of work.
 //! See [`work_tile`].
 //!
+//! # Sequences with Padding
+//!
+//! With [`Mask::Lengths`](super::workload::Mask::Lengths), every token attends to all tokens of its sequence, so the
+//! boundary between visible and hidden keys is the same for all rows. The roles read the length of the sequence for
+//! each work tile and visit the blocks of keys that contain tokens. A tile that only contains padding visits the first
+//! block and discards the result, because the roles then exchange the same messages as for any other tile.
+//! The correction warps write zeros and a logarithm of negative infinity for the rows of the padding.
+//!
 //! # Fences of the Tensor Cores
 //!
 //! PTX asks for a `tcgen05.fence` between a wait and the accesses to the tensor memory behind it, and its examples
@@ -100,9 +108,9 @@
 //!
 //! # Differences from FlashAttention-4
 //!
-//! - The kernel is specialized for whole tiles and a fully causal mask. This removes the loop over further masked key
-//!   blocks, the checks for empty inputs and for rows outside the sequence, and the parameters with extents, strides
-//!   and divisors, all of which are constants here.
+//! - The kernel is specialized for whole tiles and one of two masks. This removes the loop over further masked key
+//!   blocks, the checks for empty inputs and the parameters with extents, strides and divisors, all of which are
+//!   constants here. Only the kernel for sequences with padding checks whether a row belongs to a token.
 //! - Transaction barriers without waiting threads are gone, and so is the last `expect_tx` of the load warp.
 //! - One elected thread issues each copy to device memory. FlashAttention-4 issues it from the whole warp and relies
 //!   on the assembler to merge the copies.
@@ -410,9 +418,22 @@ pub(super) fn first_token<I: Coordinate>(tile: I, stage: u32) -> I {
     tile * TILE_TOKENS + stage * STAGE_TOKENS
 }
 
-/// Returns the number of blocks of 128 keys that the rows of a tile can attend to. Only the last one has hidden keys.
+/// Returns the number of blocks of 128 keys that the rows of a tile can attend to with a causal mask. Only the last one
+/// has hidden keys.
 pub(super) fn key_blocks<I: Coordinate>(tile: I) -> I {
     tile / (TILE_ROWS / TILE_TOKENS) + 1
+}
+
+/// Returns the number of blocks of 128 keys for a tile of a sequence with `length` tokens. Only the last one has hidden
+/// keys. It is one for a tile that only contains padding, because each role always works on the first block.
+pub(super) fn sequence_key_blocks<I: Coordinate>(tile: I, length: I) -> I {
+    first_token(tile, 0).select_below(length, (length + (TILE_ROWS - 1)) / TILE_ROWS, 1)
+}
+
+/// Returns how many keys of the last block belong to a sequence with `length` tokens, if a tile visits `key_blocks`
+/// blocks.
+pub(super) fn sequence_visible_keys<I: Coordinate>(length: I, key_blocks: I) -> I {
+    (length - (key_blocks - 1) * TILE_ROWS).minimum(TILE_ROWS)
 }
 
 /// Traces the kernel with the formulas of FlashAttention-4.
@@ -425,6 +446,7 @@ pub(super) fn schedule(workload: &Workload, formulas: &impl ForwardFormulas) -> 
     let mut signature = KernelSignature::new("attention_forward");
     let maps = ["query", "key", "value", "output"].map(|name| signature.tensor_map(name));
     let log_normalizer = signature.pointer::<f32>("log_normalizer", 4);
+    let lengths = workload.lengths(&mut signature);
 
     Program::trace(&signature, &layout(), |k| {
         let maps = maps.map(|map| k.parameter(map));
@@ -434,7 +456,7 @@ pub(super) fn schedule(workload: &Workload, formulas: &impl ForwardFormulas) -> 
             }
         });
 
-        let block = Block::new(k, *workload);
+        let block = Block::new(k, *workload, lengths.map(|lengths| k.parameter(lengths)));
         let log_normalizer = k.parameter(log_normalizer);
         k.initialize_transaction_barriers();
 
@@ -461,13 +483,15 @@ pub(super) fn arguments<'o>(
 ) -> Result<Vec<CudaKernelArgument<'o>>, ryft::cuda::Error> {
     let queries = workload.query_map(HEADS_PER_GROUP, TILE_ROWS);
     let keys = workload.key_value_map(TILE_ROWS);
-    Ok(vec![
+    let mut arguments: Vec<CudaKernelArgument<'o>> = vec![
         launcher.encode_tensor_map(arrays.get(Array::Query), &queries)?.into(),
         launcher.encode_tensor_map(arrays.get(Array::Key), &keys)?.into(),
         launcher.encode_tensor_map(arrays.get(Array::Value), &keys)?.into(),
         launcher.encode_tensor_map(arrays.get(Array::Output), &queries)?.into(),
-        arrays.get(Array::LogNormalizer).into(),
-    ])
+    ];
+
+    arguments.extend(workload.arguments(arrays, &[Array::LogNormalizer]));
+    Ok(arguments)
 }
 
 /// Task of a group of warps.
@@ -512,6 +536,9 @@ struct Block<'k> {
 
     /// Shapes of the problem.
     workload: Workload,
+
+    /// Number of tokens of each sequence, or [`None`] for a causal mask.
+    lengths: Option<Pointer<'k, Global, u32>>,
 
     /// Factor for the earlier sums of each of the 256 rows. After the last block of keys it is the row sum instead.
     factors: Pointer<'k, Shared, f32>,
@@ -592,7 +619,7 @@ impl<'k> Block<'k> {
     /// sums follow a product that waits for the first probabilities, and the last probabilities follow new scores.
     /// Only `statistics_empty` promises its order. A softmax warp waits there before it reports new statistics through
     /// `statistics_full`, which is no transaction barrier.
-    fn new(k: KernelBuilder<'k>, workload: Workload) -> Self {
+    fn new(k: KernelBuilder<'k>, workload: Workload, lengths: Option<Pointer<'k, Global, u32>>) -> Self {
         let queries_empty = k.transaction_barriers(1);
         let key_values_empty = k.transaction_barriers(1);
         let outputs_empty = k.transaction_barriers(32);
@@ -612,6 +639,7 @@ impl<'k> Block<'k> {
         Self {
             k,
             workload,
+            lengths,
             queries_full,
             queries_empty,
             scores_ready: scores_ready.with_release(first_probabilities_ready),
@@ -665,6 +693,26 @@ impl<'k> Block<'k> {
         state
     }
 
+    /// Splits the key/value head of a tile, which counts the heads of all sequences, into the sequence and the head.
+    fn split_head(&self, tile: WorkTile<Value<'k, u32>>) -> [Value<'k, u32>; 2] {
+        self.workload.split_head(self.k, tile.key_value_head, self.workload.key_value_heads())
+    }
+
+    /// Returns the length of the sequence of a tile, or [`None`] for a causal mask. All warps rely on the same length,
+    /// because it determines how many blocks of keys they exchange.
+    fn length(&self, tile: WorkTile<Value<'k, u32>>) -> Option<Value<'k, u32>> {
+        let [sequence, _] = self.split_head(tile);
+        self.lengths.map(|lengths| lengths.offset(sequence).load_invariant())
+    }
+
+    /// Returns the number of blocks of keys that a tile visits.
+    fn key_blocks(&self, tile: WorkTile<Value<'k, u32>>) -> Value<'k, u32> {
+        match self.length(tile) {
+            None => key_blocks(tile.tile),
+            Some(length) => sequence_key_blocks(tile.tile, length),
+        }
+    }
+
     /// Copies the operands of each work tile in the order in which the products need them. Then claims the next tile,
     /// so that the answer arrives while the other warps still work.
     fn load(&self, query_tiles: TensorTiles<'k, BF16, 5>, key_value_tiles: [TensorTiles<'k, BF16, 4>; 2]) {
@@ -673,7 +721,7 @@ impl<'k> Block<'k> {
         let cursors = (Cursor::released(k), Cursor::released(k), Cursor::released(k));
 
         let (queries, key_values, claims) = self.for_each_tile(cursors, |tile, (queries, key_values, claims)| {
-            let last = key_blocks(tile.tile) - 1;
+            let last = self.key_blocks(tile) - 1;
             let key_values = self.load_key_values(key_tiles, tile, last, key_values);
             for stage in 0..STAGES {
                 self.load_queries(query_tiles, tile, stage, queries);
@@ -714,13 +762,14 @@ impl<'k> Block<'k> {
         let k = self.k;
         let _ = self.queries_empty.at(stage as u32).wait(empty);
         let full = self.queries_full.at(stage as u32);
+        let [sequence, key_value_head] = self.split_head(tile);
         k.when(k.elect(), || {
             full.arrive_expecting(TILE_BYTES);
             for panel in 0..2 {
                 let (channel, head, token) =
                     (k.value(panel * PANEL_CHANNELS), k.value(0), first_token(tile.tile, stage as u32));
                 let target = self.queries[stage].offset(panel * TILE_VALUES / 2);
-                tiles.load([channel, head, token, tile.key_value_head, k.value(0)], target, full);
+                tiles.load([channel, head, token, key_value_head, sequence], target, full);
             }
         });
     }
@@ -733,15 +782,18 @@ impl<'k> Block<'k> {
         key_block: Value<'k, u32>,
         empty: Cursor<'k, KEY_VALUE_SLOTS>,
     ) -> Cursor<'k, KEY_VALUE_SLOTS> {
+        // TODO(eaplatanios): Accept NaN and infinity in the padding of the values. This needs zeros in its place behind
+        //  these copies.
         let k = self.k;
         let next = self.key_values.empty().wait(empty);
         let full = self.key_values.full().slot(empty);
+        let [sequence, key_value_head] = self.split_head(tile);
         k.when(k.elect(), || {
             full.arrive_expecting(TILE_BYTES);
             for panel in 0..2 {
                 let channel = k.value(panel * PANEL_CHANNELS);
                 let target = self.key_values.buffer(empty).offset(panel * TILE_VALUES / 2);
-                tiles.load([channel, key_block * TILE_ROWS, tile.key_value_head, k.value(0)], target, full);
+                tiles.load([channel, key_block * TILE_ROWS, key_value_head, sequence], target, full);
             }
         });
 
@@ -768,7 +820,7 @@ impl<'k> Block<'k> {
             self.commit(leader, self.key_values.empty().slot(keys));
 
             // The first product with values replaces the sums of the previous work tile, and the others add to it.
-            let state = (key_blocks(tile.tile) - 1, k.predicate(false), values, probabilities);
+            let state = (self.key_blocks(tile) - 1, k.predicate(false), values, probabilities);
             let state = k.repeat(state, |iteration, state| {
                 let (remaining, accumulate, values, probabilities) = state;
                 iteration.exit_when(remaining.equal(0), state);
@@ -874,8 +926,11 @@ impl<'k> Block<'k> {
 
         let cursors = (Cursor::new(k), Cursor::released(k));
         self.for_each_tile(cursors, |tile, (scores, statistics)| {
-            let last = key_blocks(tile.tile) - 1;
-            let visible_keys = formulas.visible_keys(RowPosition { tile: tile.tile, row, key_block: last });
+            let last = self.key_blocks(tile) - 1;
+            let visible_keys = match self.length(tile) {
+                None => formulas.visible_keys(RowPosition { tile: tile.tile, row, key_block: last }),
+                Some(length) => sequence_visible_keys(length, last + 1).reinterpret(),
+            };
 
             let statistics = self.statistics_empty.at(stage).wait(statistics);
             let cursors = (scores, statistics);
@@ -1005,7 +1060,7 @@ impl<'k> Block<'k> {
                 self.statistics_empty.at(stage as u32).arrive();
             }
 
-            k.repeat(key_blocks(tile.tile) - 1, |iteration, remaining| {
+            k.repeat(self.key_blocks(tile) - 1, |iteration, remaining| {
                 iteration.exit_when(remaining.equal(0), remaining);
                 for stage in 0..STAGES {
                     self.correct_sums(formulas, stage, row);
@@ -1014,12 +1069,19 @@ impl<'k> Block<'k> {
                 remaining - 1
             });
 
-            let statistics: [_; STAGES] = from_fn(|stage| self.normalize(formulas, stage, row, sums, outputs));
+            let token = |stage: usize| first_token(tile.tile, stage as u32) + row / HEADS_PER_GROUP;
+            let is_token = |stage| self.length(tile).map(|length| token(stage).less_than(length));
+            let statistics: [_; STAGES] =
+                from_fn(|stage| self.normalize(formulas, stage, row, is_token(stage), sums, outputs));
             for (stage, statistics) in statistics.into_iter().enumerate() {
-                let token = first_token(tile.tile, stage as u32) + row / HEADS_PER_GROUP;
+                let token = token(stage);
                 let head = tile.key_value_head * HEADS_PER_GROUP + row % HEADS_PER_GROUP;
                 let target = log_normalizer.offset(self.workload.position(Array::LogNormalizer, [head, token]));
-                target.store(formulas.log_normalizer(statistics.reference, statistics.sum));
+                let log_normalizer = formulas.log_normalizer(statistics.reference, statistics.sum);
+                target.store(match is_token(stage) {
+                    None => log_normalizer,
+                    Some(is_token) => is_token.select(log_normalizer, f32::NEG_INFINITY),
+                });
             }
 
             (sums.next(), outputs.next())
@@ -1058,12 +1120,15 @@ impl<'k> Block<'k> {
         self.first_probabilities_ready.at(stage as u32).arrive();
     }
 
-    /// Writes one normalized row of the output to shared memory and returns the statistics of the row.
+    /// Writes one normalized row of the output to shared memory and returns the statistics of the row. `is_token` tells
+    /// whether the row belongs to a token of its sequence and not to padding, whose output is zero. It is [`None`] if
+    /// there is no padding.
     fn normalize(
         &self,
         formulas: &impl ForwardFormulas,
         stage: usize,
         row: Value<'k, u32>,
+        is_token: Option<Predicate<'k>>,
         sums: Cursor<'k>,
         outputs: Cursor<'k>,
     ) -> RowStatistics<'k> {
@@ -1082,6 +1147,7 @@ impl<'k> Block<'k> {
         // Copies to device memory expect the eight chunks in each row of a panel in an order that depends on the row.
         let (row_pairs, chunk_pairs) = (PANEL_CHANNELS / 2, 4);
         let target = self.outputs[stage].cast::<Pair<BF16>>();
+        let zeros = Pair::new(BF16::from_bits(0), BF16::from_bits(0));
         for column in (0..CHANNELS).step_by(16) {
             let sums = self.sums[stage].load::<16>(column);
             let words: [_; 8] =
@@ -1091,7 +1157,10 @@ impl<'k> Block<'k> {
                 let position =
                     row * row_pairs + CudaTensorMapSwizzle::Bytes128.chunk_position(row, chunk) * chunk_pairs;
                 let panel = column / PANEL_CHANNELS * (TILE_VALUES / 4);
-                target.offset(position).offset(panel).store_vector(*words);
+                target.offset(position).offset(panel).store_vector(words.map(|word| match is_token {
+                    None => word,
+                    Some(is_token) => is_token.select(word, zeros),
+                }));
             }
         }
 
@@ -1111,11 +1180,12 @@ impl<'k> Block<'k> {
         self.for_each_tile(Cursor::new(k), |tile, outputs| {
             for stage in 0..STAGES {
                 let _ = self.outputs_full.at(stage as u32).wait(outputs);
+                let [sequence, key_value_head] = self.split_head(tile);
                 k.when(k.elect(), || {
                     for panel in 0..2 {
                         let (channel, token) = (k.value(panel * PANEL_CHANNELS), first_token(tile.tile, stage as u32));
                         let source = self.outputs[stage].offset(panel * TILE_VALUES / 2);
-                        tiles.store(source, [channel, k.value(0), token, tile.key_value_head, k.value(0)]);
+                        tiles.store(source, [channel, k.value(0), token, key_value_head, sequence]);
                     }
                 });
 
@@ -1311,6 +1381,36 @@ mod tests {
                 assert_eq!(token / 128, last);
                 assert_eq!(visible_keys(tile, row, last), token - 128 * last + 1);
             }
+        }
+    }
+
+    #[test]
+    fn test_sequence_key_blocks() {
+        // The blocks cover all tokens of the sequence, and only the last one has padding.
+        for length in 0..=512 {
+            for tile in 0..8 {
+                let blocks = sequence_key_blocks(tile, length);
+                if 64 * tile < length {
+                    let visible = sequence_visible_keys(length, blocks);
+                    assert_eq!((blocks - 1) * 128 + visible, length);
+                    assert!((1..=128).contains(&visible));
+                } else {
+                    assert_eq!(blocks, 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_work_tile_with_lengths() {
+        // The blocks compute each tile of each head of all sequences once.
+        for (tokens, sequences) in [(256, 3), (2048, 5), (8192, 4), (32768, 3)] {
+            let workload = workload(tokens).with_lengths(sequences).unwrap();
+            let blocks = workload.forward_grid().into_iter().product::<u32>();
+            let visited = (0..blocks).map(|index| work_tile(&workload, index));
+            let visited = visited.map(|tile| (tile.key_value_head, tile.tile)).collect::<HashSet<_>>();
+            assert_eq!(visited.len(), blocks as usize);
+            assert!(visited.into_iter().all(|(head, tile)| tile < tokens / 64 && head < 8 * sequences));
         }
     }
 

@@ -11,8 +11,12 @@
 //!
 //! Indices of windows and masks become [`Affine`] functions of the grid coordinates and the loop counter. The bindings
 //! then compare them with the coordinate functions of the schedule at every point.
+//!
+//! The number of visits is such a function too, unless it depends on the length of a sequence.
+//! [`Dataflow::visits_for_length`] then compares it with the schedule for every length, and the indices treat it as
+//! another variable.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Add, Mul, Range, Sub};
 
 use ryft::cuda::kernels::ptx::{Elementwise, ElementwiseArithmetic, ElementwiseSource, Error};
@@ -22,14 +26,15 @@ use ryft::kernels::{
 };
 use ryft::{
     AddOperation, Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayOperation, ArrayType, Atom,
-    ConvertElementTypeOperation, DataType, DimensionOperation, DimensionValue, Instruction, InstructionId,
-    MulOperation, Operation, Region, RegionId, Reshape, ReshapeOperation, SubOperation, Transpose, Typed, ValueId,
+    ComparisonDirection, ConvertElementTypeOperation, DataType, DimensionOperation, DimensionValue, DivOperation,
+    Instruction, InstructionId, MaxOperation, MulOperation, Operation, Region, RegionId, Reshape, ReshapeOperation,
+    SubOperation, Transpose, Typed, ValueId,
 };
 
 /// Result of matching a definition.
 pub(super) type Result<T> = std::result::Result<T, KernelCompilationError<Error>>;
 
-/// Integer function of the grid coordinates, the loop counter and the position in a vector.
+/// Integer function of the grid coordinates, the loop counter, the position in a vector and the number of visits.
 ///
 /// All arithmetic saturates. Numbers of this size are outside every limit of an index, so they are always rejected.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -43,13 +48,16 @@ pub(super) struct Affine {
 
 impl Affine {
     /// Number of variables. The first three are the coordinates of the grid.
-    pub(super) const VARIABLES: usize = 5;
+    pub(super) const VARIABLES: usize = 6;
 
     /// Variable that counts the visits of the loop.
     pub(super) const VISIT: usize = 3;
 
     /// Variable that counts the elements of a vector.
     pub(super) const ELEMENT: usize = 4;
+
+    /// Number of visits of the loop, if it depends on the length of the sequence.
+    pub(super) const VISITS: usize = 5;
 
     /// Returns a constant function.
     pub(super) fn constant(constant: i64) -> Self {
@@ -170,6 +178,15 @@ pub(super) struct Dataflow<'o> {
 
     /// Indices that have to be non-negative and less than a limit at every point.
     limits: Vec<(Affine, i64)>,
+
+    /// Values and the ones that take their places in [`Self::reads`].
+    equivalents: BTreeMap<ValueId, ValueId>,
+
+    /// Largest length of the sequence if the last parameter is this length.
+    largest_length: Option<u32>,
+
+    /// Number of visits, if it depends on the length of the sequence.
+    count: Option<ValueId>,
 }
 
 impl<'o> Dataflow<'o> {
@@ -189,6 +206,9 @@ impl<'o> Dataflow<'o> {
             extents: [1; Affine::VARIABLES],
             covered: BTreeSet::new(),
             limits: Vec::new(),
+            equivalents: BTreeMap::new(),
+            largest_length: None,
+            count: None,
         };
 
         let grid = this.grid();
@@ -234,9 +254,10 @@ impl<'o> Dataflow<'o> {
         Ok(this)
     }
 
-    /// Returns the parameters.
+    /// Returns the parameters without the length of the sequence.
     pub(super) fn parameters(&self) -> &'o [KernelParameter] {
-        self.kernel.definition().operation().parameters()
+        let parameters = self.kernel.definition().operation().parameters();
+        &parameters[..parameters.len() - usize::from(self.largest_length.is_some())]
     }
 
     /// Returns the grid.
@@ -289,6 +310,11 @@ impl<'o> Dataflow<'o> {
         one(candidates.filter(|id| self.array_operation(*id).is_some_and(|operation| filter(operation, *id))), subject)
     }
 
+    /// Returns whether the schedule already covers an instruction.
+    pub(super) fn is_covered(&self, id: InstructionId) -> bool {
+        self.covered.contains(&id)
+    }
+
     /// Returns the instruction that produces a value.
     pub(super) fn producer(&self, value: ValueId) -> Option<InstructionId> {
         let index = self.producers[value.region().index()].get(value.atom())?;
@@ -324,6 +350,49 @@ impl<'o> Dataflow<'o> {
         }
 
         Ok(count)
+    }
+
+    /// Declares that the last parameter is the length of the sequence, which is at most `largest`. It is no longer one
+    /// of the [`Self::parameters`].
+    pub(super) fn set_length(&mut self, largest: u32) {
+        self.largest_length = Some(largest);
+    }
+
+    /// Covers the load of the length of the sequence if a value is this length, and returns whether it is.
+    pub(super) fn is_length(&mut self, value: ValueId) -> bool {
+        let value = self.resolve(value);
+        let is_length = self.largest_length.is_some() && self.read(value) == Some(self.parameters().len());
+        if is_length {
+            self.covered.extend(self.producer(value));
+        }
+
+        is_length
+    }
+
+    /// Covers the computation of a number of visits that depends on the length of the sequence, and returns it as a
+    /// variable. It must be equal to `expected` for each value of the last grid coordinate and each length, which are
+    /// the arguments of the function, and must not depend on the other coordinates.
+    pub(super) fn visits_for_length(&mut self, expected: impl Fn(u32, u32) -> u32) -> Result<Affine> {
+        let (Some(step), Some(largest)) = (self.step, self.largest_length) else {
+            return Err(mismatch("loop", "a loop whose visits depend on the length of the sequence"));
+        };
+
+        let count = self.input(step.instruction, step.limit);
+        let lengths = (0..=i64::from(largest)).collect::<Vec<_>>();
+        for coordinate in 0..self.grid().last().map_or(0, |extent| *extent as u32) {
+            let counts = self.evaluate(count, i64::from(coordinate), &lengths)?;
+            let is_expected = |(length, count): (u32, &i64)| {
+                *count == i64::from(expected(coordinate, length)) && *count <= step.bound as i64
+            };
+
+            if !(0..).zip(&counts).all(is_expected) {
+                return Err(self.unsupported(step.instruction, "the visits of the schedule for each length"));
+            }
+        }
+
+        self.count = Some(count);
+        self.extents[Affine::VISITS] = step.bound as i64 + 1;
+        Ok(Affine::variable(Affine::VISITS))
     }
 
     /// Returns whether the results of [`Self::affine`] are correct at a point. Otherwise, the definition clips a tile
@@ -513,6 +582,12 @@ impl<'o> Dataflow<'o> {
         Ok((source, positions.elements().unwrap()))
     }
 
+    /// Lets [`Self::reads`] treat `value` as `replacement`, and covers the load of `replacement` if it is a parameter.
+    pub(super) fn set_equivalent(&mut self, value: ValueId, replacement: ValueId) {
+        self.equivalents.insert(value, replacement);
+        self.covered.extend(self.producer(replacement).filter(|_| self.read(replacement).is_some()));
+    }
+
     /// Returns the parameters that a value of the entry region depends on. Each one comes with the last value that has
     /// the elements of the parameter in some layout.
     pub(super) fn reads(&self, value: ValueId) -> Vec<(usize, ValueId)> {
@@ -525,7 +600,9 @@ impl<'o> Dataflow<'o> {
                 continue;
             }
 
-            if let Some(parameter) = self.read(self.origin(value).0) {
+            let source = self.origin(value).0;
+            let source = self.equivalents.get(&source).copied().unwrap_or(source);
+            if let Some(parameter) = self.read(source) {
                 reads.push((parameter, value));
             } else if let Some(id) = self.producer(value) {
                 pending.extend((0..self.instruction(id).inputs().len()).map(|position| self.input(id, position)));
@@ -593,6 +670,10 @@ impl<'o> Dataflow<'o> {
             return Ok(Affine::constant(constant));
         }
 
+        if self.count == Some(value) {
+            return Ok(Affine::variable(Affine::VISITS));
+        }
+
         let Some(id) = self.producer(value) else {
             if self
                 .step
@@ -601,7 +682,8 @@ impl<'o> Dataflow<'o> {
                 return Ok(Affine::variable(Affine::VISIT));
             }
             // A verified definition has no scalars after the coordinates, because it needs none before its launch.
-            let coordinate = self.parameter(value).and_then(|position| position.checked_sub(self.parameters().len()));
+            let parameters = self.kernel.definition().operation().parameters().len();
+            let coordinate = self.parameter(value).and_then(|position| position.checked_sub(parameters));
             return coordinate.map(Affine::variable).ok_or_else(|| mismatch("index", "a coordinate of the grid"));
         };
 
@@ -666,6 +748,69 @@ impl<'o> Dataflow<'o> {
         let result = result.ok_or_else(|| self.unsupported(id, "an affine index"))?;
         self.require(result - Affine::constant(range.start), range.end - range.start);
         Ok(result)
+    }
+
+    /// Evaluates an integer of the entry region for each of the given lengths at one value of the last grid coordinate,
+    /// and covers its computation.
+    fn evaluate(&mut self, value: ValueId, coordinate: i64, lengths: &[i64]) -> Result<Vec<i64>> {
+        if self.is_length(value) {
+            return Ok(lengths.to_vec());
+        }
+
+        let Some(id) = self.producer(value) else {
+            let function = self.affine(value)?;
+            let last = self.grid().len() - 1;
+            if function.without(last).as_constant().is_none() {
+                return Err(mismatch("loop", "visits that only depend on the last coordinate and the length"));
+            }
+
+            let mut point = [0; Affine::VARIABLES];
+            point[last] = coordinate;
+            return Ok(vec![function.at(&point); lengths.len()]);
+        };
+
+        self.cover(id);
+        let operation = self.instruction(id).operation();
+        let mut input = |position| self.evaluate(self.input(id, position), coordinate, lengths);
+        let combine = |first: Vec<i64>, second: Vec<i64>, function: fn(i64, i64) -> i64| {
+            first.into_iter().zip(second).map(|(first, second)| function(first, second)).collect::<Vec<_>>()
+        };
+
+        let result = match operation {
+            KernelOperation::Portable(ArrayIrOperation::DimensionToScalar(_)) => Some(input(0)?),
+            KernelOperation::Portable(ArrayIrOperation::Array(operation)) => match operation {
+                ArrayOperation::ConvertElementType(conversion) if !conversion.bitcast() => Some(input(0)?),
+                ArrayOperation::Add(_) if is_addition(operation) => Some(combine(input(0)?, input(1)?, |a, b| a + b)),
+                ArrayOperation::Mul(_) if is_multiplication(operation) => {
+                    Some(combine(input(0)?, input(1)?, i64::saturating_mul))
+                }
+                ArrayOperation::Div(division) if *division == DivOperation::default() => {
+                    let (dividends, divisors) = (input(0)?, input(1)?);
+                    divisors.iter().all(|divisor| *divisor > 0).then(|| combine(dividends, divisors, |a, b| a / b))
+                }
+                ArrayOperation::Max(maximum) if *maximum == MaxOperation::default() => {
+                    Some(combine(input(0)?, input(1)?, i64::max))
+                }
+                ArrayOperation::Compare(comparison) if comparison.direction() == ComparisonDirection::LessThan => {
+                    Some(combine(input(0)?, input(1)?, |a, b| i64::from(a < b)))
+                }
+                ArrayOperation::Select(_) => {
+                    let (accepted, rejected) = (input(1)?, input(2)?);
+                    let values = input(0)?.into_iter().zip(accepted.into_iter().zip(rejected));
+                    Some(values.map(|(condition, (a, b))| if condition == 1 { a } else { b }).collect())
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+
+        // The definition computes most of these numbers with 32-bit integers, which must not wrap.
+        let is_scalar = self.shape(self.output(id)).is_some_and(|(data_type, extents)| {
+            matches!(data_type, DataType::U32 | DataType::I64 | DataType::Boolean) && extents.is_empty()
+        });
+        result
+            .filter(|values| is_scalar && values.iter().all(|value| (0..1 << 32).contains(value)))
+            .ok_or_else(|| self.unsupported(id, "a scalar below 2³² that follows from the length"))
     }
 
     /// Returns the extents of an integer or of a vector of integers, and the non-negative numbers below `2^32` that
@@ -873,6 +1018,44 @@ mod tests {
         outputs.store(sum);
     }
 
+    /// Counts its visits from a length. The count is correct if `DEFECT` is zero. Any other value selects one change.
+    #[kernel(grid(row = 2, tile = 4))]
+    fn counted<const DEFECT: usize>(
+        #[output(data_type = F32, shape = [8, 8], block = [1, 8], index = [row * 4 + tile, 0])] outputs: &mut Array,
+        #[input(data_type = U32, rank = 0)] length: &Array,
+    ) {
+        let end = length.load();
+        let first = (tile as u32) * 8u32;
+        #[specialize]
+        let blocks = if DEFECT == 1 {
+            (end + 6u32) / 8u32
+        } else if DEFECT == 2 {
+            ((end + (row as u32)) + 7u32) / 8u32
+        } else if DEFECT == 3 {
+            (end * 268435456u32) / 268435456u32
+        } else if DEFECT == 4 {
+            (end + 7u32) / first
+        } else {
+            (end + 7u32) / 8u32
+        };
+        #[specialize]
+        let count = if DEFECT == 5 {
+            blocks.maximum(1u32)
+        } else if DEFECT == 6 {
+            select(first < end, blocks, 0u32)
+        } else {
+            select(first < end, blocks.maximum(1u32), 1u32)
+        };
+        let mut sum = zeros::<f32>([1, 8]);
+        let mut visit = 0u32;
+        #[bound(4)]
+        while visit < count {
+            sum += 1.0f32.broadcast([1, 8], []);
+            visit += 1u32;
+        }
+        outputs.store(sum);
+    }
+
     /// Returns the definition of [`sums`].
     fn definition() -> KernelDefinition {
         let values = ArrayType::new_static(DataType::F32, [8, 8]);
@@ -888,15 +1071,15 @@ mod tests {
     fn test_affine() {
         let visit = Affine::variable(Affine::VISIT);
         let index = Affine::variable(0) * 3 - visit * 2 + Affine::constant(7);
-        assert_eq!(index.at(&[5, 0, 0, 4, 0]), 14);
-        assert_eq!(index.range(&[6, 1, 1, 5, 1]), (-1, 22));
+        assert_eq!(index.at(&[5, 0, 0, 4, 0, 0]), 14);
+        assert_eq!(index.range(&[6, 1, 1, 5, 1, 1]), (-1, 22));
         assert_eq!((index.coefficient(0), index.coefficient(Affine::VISIT)), (3, -2));
         assert_eq!(index.without(0).without(Affine::VISIT).as_constant(), Some(7));
         assert_eq!(index.as_constant(), None);
 
         // Numbers that exceed 64 bits stay outside every limit.
         let index = Affine::variable(0) * i64::MAX * 4 + Affine::constant(i64::MAX);
-        assert_eq!((index.at(&[2, 0, 0, 0, 0]), index.range(&[3, 1, 1, 1, 1])), (i64::MAX, (i64::MAX, i64::MAX)));
+        assert_eq!((index.at(&[2, 0, 0, 0, 0, 0]), index.range(&[3, 1, 1, 1, 1, 1])), (i64::MAX, (i64::MAX, i64::MAX)));
     }
 
     #[test]
@@ -917,14 +1100,40 @@ mod tests {
     }
 
     #[test]
+    fn test_dataflow_visits_for_length() {
+        /// Compares the count for lengths up to `largest`.
+        fn bind<const DEFECT: usize>(largest: u32) -> std::result::Result<Affine, String> {
+            let definition = counted::definition::<DEFECT>(&ArrayType::new_static(DataType::U32, [])).unwrap();
+            let mut flow = Dataflow::new(definition.verify().unwrap()).unwrap();
+            flow.set_length(largest);
+            let expected = |tile, length: u32| if 8 * tile < length { length.div_ceil(8) } else { 1 };
+            flow.visits_for_length(expected).map_err(|error| error.to_string())
+        }
+
+        assert_eq!(bind::<0>(32), Ok(Affine::variable(Affine::VISITS)));
+        let schedule = "the visits of the schedule for each length";
+        for (name, result, expected) in [
+            ("more visits than the bound", bind::<0>(33), schedule),
+            ("one visit too few", bind::<1>(32), schedule),
+            ("other coordinate", bind::<2>(32), "visits that only depend on the last coordinate and the length"),
+            ("overflow", bind::<3>(32), "a scalar below 2³² that follows from the length"),
+            ("division by zero", bind::<4>(32), "a scalar below 2³² that follows from the length"),
+            ("visits for padding", bind::<5>(32), schedule),
+            ("no visit for padding", bind::<6>(32), schedule),
+        ] {
+            assert!(result.as_ref().is_err_and(|error| error.contains(expected)), "{name}: {result:?}");
+        }
+    }
+
+    #[test]
     fn test_dataflow_affine() {
         let definition = definition();
         let mut flow = Dataflow::new(definition.verify().unwrap()).unwrap();
         let load = find(&flow, flow.body(), "tile_load");
         let start = flow.affine(flow.input(load, 1)).unwrap();
         assert_eq!(start, (Affine::variable(0) + Affine::variable(Affine::VISIT)) * 2);
-        assert!(flow.is_exact(&[1, 0, 0, 2, 0]));
-        assert!(!flow.is_exact(&[1, 0, 0, 3, 0]));
+        assert!(flow.is_exact(&[1, 0, 0, 2, 0, 0]));
+        assert!(!flow.is_exact(&[1, 0, 0, 3, 0, 0]));
 
         let error = flow.affine(flow.output(load)).unwrap_err();
         assert!(error.to_string().contains("an integer operation"), "{error}");
@@ -937,7 +1146,7 @@ mod tests {
             let mut flow = Dataflow::new(definition.verify().unwrap()).unwrap();
             let load = find(&flow, flow.entry(), "tile_load");
             let index = flow.affine(flow.input(load, 1))?;
-            Ok((index, [0, 1, 2, 3].map(|row| flow.is_exact(&[row, 0, 0, 0, 0]))))
+            Ok((index, [0, 1, 2, 3].map(|row| flow.is_exact(&[row, 0, 0, 0, 0, 0]))))
         };
         let values = ArrayType::new_static(DataType::F32, [400, 8]);
         let expected = Affine::variable(0) * 100;

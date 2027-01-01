@@ -187,7 +187,10 @@ impl InstructionFamily for BulkCopyOperation {
             Self::WaitForGroups { remaining, .. } => vec![TransactionEffect::WaitForGroups(remaining)],
             Self::ProxyFence => vec![TransactionEffect::ProxyFence],
         };
-        effects.into_iter().map(Effect::Transaction).chain([Effect::Fence]).collect()
+
+        // The other bulk copies name the memory that they write. A tile names only its tensor map.
+        let write = matches!(self, Self::Store { .. }).then_some(Effect::Write(AddressSpace::Global));
+        effects.into_iter().map(Effect::Transaction).chain(write).chain([Effect::Fence]).collect()
     }
 
     fn variation(&self, _inputs: &[Variation]) -> Variation {

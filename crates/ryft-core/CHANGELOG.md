@@ -17,9 +17,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   as `s3://bucket/compilations`. `DiskCache::from_env` reads it from `RYFT_COMPILATION_CACHE_REMOTE_DIR`.
 - Added `DiskCache::with_key_file`, which gives a backend the file with the secret that authenticates entries.
   `DiskCache::from_env` reads its path from `RYFT_COMPILATION_CACHE_KEY_FILE`.
+- `ArrayIrOperation` now implements `MemberDifferentiableOperation` and `MemberTransposableOperation`. An operation type
+  that contains it next to other operations can use them to differentiate its array operations. Composites in
+  `ArrayIrOperation` return an error there, because their rules only support array operations.
+- `CompositeOperation` and `CompositeTransposeOperation` now implement `ReferenceAccessOperation` for array IR, so an
+  operation type with these variants can derive it.
 
 ### Changed
 
+- The differentiation rules of `GuardOperation` and `ScanOperation` now need an operation type that implements
+  `OperationProvider` for `GuardOperation` instead of `From<GuardOperation>`. `#[derive(Operation)]` implements it.
 - `HuggingFaceFileSystem::compare_and_swap` no longer returns `FileSystemError::Conflict` if someone else has only
   changed other files on the branch. It continues from the latest commit and compares the file again.
 

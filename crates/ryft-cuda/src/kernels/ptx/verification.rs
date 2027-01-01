@@ -12,6 +12,7 @@ use std::panic::Location;
 use crate::kernels::ptx::emission::{Ptx, PtxVersion};
 use crate::kernels::ptx::errors::Error;
 use crate::kernels::ptx::instructions::{Effect, InputKind, Instruction, Operand, Register, Variation};
+use crate::kernels::ptx::invariant_loads::verify_invariant_loads;
 use crate::kernels::ptx::programs::{BarrierKind, Program, Region, Statement, StatementKind};
 use crate::kernels::ptx::signatures::KernelSignature;
 use crate::kernels::ptx::targets::{Capability, Target};
@@ -125,6 +126,7 @@ impl VerifiedProgram {
         }
 
         let Verifier { uniform_branches, requirement, .. } = verifier;
+        verify_invariant_loads(&program)?;
         verify_tensor_memory(&program, &uniform_branches)?;
         verify_transactions(&program, &uniform_branches)?;
         Ok(Self { target, uniform_branches, requirement, program })

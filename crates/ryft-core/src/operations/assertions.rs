@@ -2079,7 +2079,9 @@ impl<T: DifferentiableType + CastType, C> DifferentiableOperation<C> for GuardOp
 where
     C: Context<
             Type = T,
-            Operation: From<GuardOperation<T>> + From<CastOperation<T>> + From<T::IdentityWitnessOperation>,
+            Operation: OperationProvider<T, GuardOperation<T>, Operation = C::Operation>
+                           + From<CastOperation<T>>
+                           + From<T::IdentityWitnessOperation>,
         >,
 {
     fn jvp<D: DifferentiationDriver<C>, P: DifferentiationPolicy<C>>(
@@ -2095,7 +2097,9 @@ where
         // preceding standalone assertions. Partitioned tangents run after the primal completes and therefore
         // retain only the identity witnesses they need.
         let primals = inputs.iter().map(|input| input.primal().clone()).collect::<Vec<_>>();
-        let outputs = context.primal().bind(self.clone(), Vec::new(), &primals)?;
+        let primal_types = primals.iter().map(|primal| primal.r#type().into_owned()).collect::<Vec<_>>();
+        let guard = C::Operation::provide(self.clone(), &primal_types.iter().collect::<Vec<_>>())?;
+        let outputs = context.primal().bind(guard, Vec::new(), &primals)?;
         let members = self
             .declared_types
             .iter()

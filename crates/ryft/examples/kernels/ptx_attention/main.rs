@@ -1,5 +1,4 @@
-//! Compute causal grouped-query attention and its pullback on B200 with kernels written at the level of PTX
-//! instructions.
+//! Compute grouped-query attention and its pullback on B200 with kernels written at the level of PTX instructions.
 //!
 //! Start with the example `kernels_ptx_matrix_product` in `ptx_matrix_product.rs`, which introduces the language with
 //! one short kernel.
@@ -15,7 +14,7 @@
 //! - A **tensor map** describes the shape and strides of an array, so that one instruction can copy a box of it.
 //! - A **CUDA graph** is a recorded sequence of launches that the driver replays as a whole.
 //! - In **grouped-query attention**, several **query heads** (four here) share the keys and values of one **key/value
-//!   head**. A **row head** is a row axis of the backward pass, which interleaves the rows of one or two query heads.
+//!   head**. A **row head** is a row axis of the backward pass, which interleaves the rows of one or more query heads.
 //! - The **cotangent** of an array, such as dO for O, is the derivative of a scalar with respect to it.
 //!   The **pullback** computes dQ, dK and dV from dO.
 //!
@@ -46,6 +45,10 @@
 //!                           └────────────┘            └──────────┘
 //! ```
 //!
+//! The kernels have two masks. With the causal one, each token attends to itself and to earlier tokens. The other one
+//! serves a batch of [sequences with padding](#sequences-with-padding), in which every token attends to all tokens of
+//! its sequence.
+//!
 //! - `workload` owns the shapes, grids and tensor maps, and rejects unsupported problems.
 //! - `preprocess` prepares the statistics of each row and clears the accumulators. It is a good first kernel to read.
 //! - `postprocess` converts the accumulators and shows how threads exchange values through shared memory.
@@ -54,6 +57,42 @@
 //! - `graph` owns the launch order and assembles and captures the kernels.
 //! - `device` provides the context, stream and memory that a framework normally owns. Other PTX examples share it.
 //! - `benchmark` replays the graph and exchanges files with other implementations.
+//!
+//! # Sequences with Padding
+//!
+//! The sequences of a batch rarely have the same length. `Workload::with_lengths` gives each of them room for `T`
+//! tokens and lets the kernels read from an array how many of these it has. The rest is **padding**. For two sequences
+//! with three and five tokens and `T` equal to eight, every token (`t`) attends to all tokens of the same row and to no
+//! padding (`.`):
+//!
+//! ```text
+//!   lengths = [3, 5]        Token        0  1  2  3  4  5  6  7
+//!                           Sequence 0   t  t  t  .  .  .  .  .
+//!                           Sequence 1   t  t  t  t  t  .  .  .
+//! ```
+//!
+//! | Array                       | Tokens                                      | Padding                           |
+//! | --------------------------- | ------------------------------------------- | --------------------------------- |
+//! | Q, K, V and dO              | Inputs                                      | Finite, at most 1e18 in magnitude |
+//! | O, dQ, dK and dV            | Results as if the sequence were alone       | Zero                              |
+//! | Logarithm of the normalizer | Over the keys of the tokens of the sequence | Negative infinity                 |
+//!
+//! - **Lengths:** the array has one `U32` from zero to `T` for each sequence. A sequence of length zero has only
+//!   padding. The lengths are data, so the same kernels and the same graph serve every batch with this number of
+//!   sequences and this `T`. They must not change while the graph runs, because the warps would wait for different
+//!   numbers of messages. The kernels do not check them. `benchmark` rejects a length above `T`.
+//! - **Padding of the inputs must be finite:** a caller that does not know what the padding contains has to fill it
+//!   with zeros before the launch. NaN or infinity in the padding of V reaches the outputs of real tokens, and in the
+//!   padding of any input it reaches their cotangents. No error reports this. The kernels give padding the weight zero,
+//!   but zero times NaN or infinity is NaN, which the tensor cores add to the sums of tokens. The magnitude of all
+//!   inputs, those of tokens included, can be at most 1e18. A product of two such values stays finite in `F32`, and the
+//!   padding then changes no result. FlashAttention-4 accepts any padding, because its copies replace it with zeros.
+//! - **Layout:** the sequences follow each other along the first axis of each array, as `workload` describes.
+//! - **Limits:** `T` is a multiple of 256, and each token attends in both directions. There is no mask with lengths
+//!   that is also causal. The elements of an array need 32-bit indices, so with 32 query heads all sequences together
+//!   need fewer than 1,048,576 tokens including padding. They can have at most 65,535 query heads together.
+//! - **Work:** the time depends on the lengths, because the kernels skip tiles without tokens. The arrays and the grids
+//!   still have their full size, so a much smaller `T` for a batch of short sequences saves memory and launches.
 //!
 //! # Running the Example
 //!
@@ -66,8 +105,8 @@
 //! replays the graph on synthetic inputs. Set `RYFT_PTXAS` to select an assembler, and `FORMULAS=derived` to take the
 //! formulas from the portable definitions with derived gradients. Their exponentials are slower than the ones of the
 //! default, unless you add the approximation of FlashAttention-4 with `FORMULAS=derived+polynomial`.
-//! `compiler` describes the other choices, and `benchmark` describes runs on given inputs. `PTX=<folder>` writes the
-//! PTX of all kernels, which the next section reads.
+//! `compiler` describes the other choices, and `benchmark` describes runs on given inputs, which is also the way to run
+//! sequences with padding. `PTX=<folder>` writes the PTX of all kernels, which the next section reads.
 //!
 //! # From Rust to the Machine Code
 //!

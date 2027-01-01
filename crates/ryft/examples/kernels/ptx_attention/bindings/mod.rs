@@ -14,9 +14,14 @@
 //! errors. So is every attribute of an operation, a parameter or a type that the bindings do not interpret, unless it
 //! has its default value. Nothing falls back to the handwritten formulas.
 //!
+//! For a workload with [`Mask::Lengths`], a definition describes one sequence and has its length as the last parameter.
+//! The schedule contains the comparisons with this length and the values for padding, so the bindings compare them with
+//! those of the definition for every possible length. They return only the formulas for tokens.
+//!
 //! The backward pass adds to accumulators, and its bindings prove what each cluster adds and where, but not the
 //! initial values. The result is the gradient if every accumulator starts at zero. The preprocess kernel clears the
-//! one of the queries, and the zero kernel clears those of the keys and values.
+//! one of the queries, and the zero kernel clears those of the keys and values. Both leave out the tiles without
+//! tokens, which the conversions do not read.
 //!
 //! The bindings ignore these attributes, because they have no effect on the result:
 //!
@@ -28,8 +33,8 @@
 //!   - The names of grid axes and dimensions, and the provenance of instructions, only describe the definition.
 //!
 //! The results may round differently from the definition. Exponentials and logarithms use base two and share a
-//! rounding with sums (see [`ElementwiseArithmetic`](ryft::cuda::kernels::ptx::ElementwiseArithmetic)), the reciprocal
-//! of a row sum is approximate, and sums over a row or over several products use the order of the PTX kernel.
+//! rounding with sums (see [`ElementwiseArithmetic`]), the reciprocal of a row sum is approximate, and sums over a row
+//! or over several products use the order of the PTX kernel.
 //! A polynomial replaces some of the exponentials only if the caller asks for it (see [`Exponentials`]).
 //! The normalizers, the probabilities and all products must be finite, since a hidden score only then has a
 //! probability of zero.
@@ -44,7 +49,9 @@ pub(super) use conversion::ConversionBindings;
 pub(super) use forward::{Exponentials, ForwardBindings};
 pub(super) use statistics::StatisticsBindings;
 
-use ryft::cuda::kernels::ptx::Elementwise;
+use std::collections::BTreeSet;
+
+use ryft::cuda::kernels::ptx::{Elementwise, ElementwiseArithmetic, ElementwiseSource};
 use ryft::kernels::{KernelOperation, KernelParameterAccess};
 use ryft::{
     ArrayIrOperation, ArrayOperation, ArrayType, ComparisonDirection, DataType, DotDimensionNumbers, DotOperation,
@@ -52,7 +59,7 @@ use ryft::{
 };
 
 use super::dataflow::{Affine, Dataflow, Result, mismatch, one};
-use super::workload::{Array, CHANNELS, Workload};
+use super::workload::{Array, CHANNELS, Mask, Workload};
 
 /// Axes of a source with the shape of the result of a formula.
 const MATRIX_AXES: [Option<usize>; 2] = [Some(0), Some(1)];
@@ -156,26 +163,107 @@ fn comparison(flow: &Dataflow, id: InstructionId) -> Option<ComparisonDirection>
     }
 }
 
-/// Covers the broadcast of a vector along one axis of a comparison of `U32` matrices, and returns its elements.
-/// `shape` is the shape of the matrices.
+/// Takes the last parameter of a definition for [`Mask::Lengths`] as the length of the sequence, and checks its type.
+fn bind_length(flow: &mut Dataflow, workload: &Workload) -> Result<()> {
+    if workload.mask() == Mask::Causal {
+        return Ok(());
+    }
+
+    let r#type = ArrayType::new_static(DataType::U32, []);
+    match flow.parameters().last() {
+        Some(length) if *length.r#type() == r#type && length.access() == KernelParameterAccess::ReadOnly => {
+            flow.set_length(workload.tokens());
+            Ok(())
+        }
+        _ => Err(mismatch("parameters", "the length of the sequence behind the arrays")),
+    }
+}
+
+/// Covers a comparison that holds for the positions in front of the length of the sequence, and returns the positions.
+/// They grow along the given axes of the result, of which there is at most one. `shape` is the shape of the result.
+fn in_front_of_length(flow: &mut Dataflow, id: InstructionId, axes: &[usize], shape: [u32; 2]) -> Result<Affine> {
+    let length = flow.producer(flow.input(id, 1)).filter(|broadcast| match flow.array_operation(*broadcast) {
+        Some(ArrayOperation::Broadcast(broadcast)) => broadcast.output_axes().is_empty(),
+        _ => false,
+    });
+
+    let length = length.filter(|broadcast| flow.is_length(flow.input(*broadcast, 0)));
+    let (Some(ComparisonDirection::LessThan), Some(length)) = (comparison(flow, id), length) else {
+        return Err(flow.unsupported(id, "positions in front of the length of the sequence"));
+    };
+
+    flow.claim(id)?;
+    flow.cover(length);
+    let positions = compared(flow, id, 0, axes, shape)?;
+    if positions.coefficient(Affine::ELEMENT) != axes.len() as i64 {
+        return Err(flow.unsupported(id, "consecutive positions"));
+    }
+
+    Ok(positions)
+}
+
+/// Covers the selection of a constant for the tokens of the padding, whose positions grow along the given axes.
+/// Returns the `F32` matrix with the values of the other tokens, and the positions of all tokens.
+fn without_padding(
+    flow: &mut Dataflow,
+    value: ValueId,
+    padding: f32,
+    axes: &[usize],
+    shape: [u32; 2],
+) -> Result<(ValueId, Affine)> {
+    let selection = flow
+        .producer(value)
+        .filter(|id| matches!(flow.array_operation(*id), Some(ArrayOperation::Select(_))));
+    let selection = selection.ok_or_else(|| mismatch("padding", "a selection of the value for padding"))?;
+    let (mask, tokens) = (flow.input(selection, 0), flow.input(selection, 1));
+    let comparison = flow.producer(mask).ok_or_else(|| flow.unsupported(selection, "a comparison with the length"))?;
+    let positions = in_front_of_length(flow, comparison, axes, shape)?;
+
+    let sources = [(tokens, ElementwiseSource::Input), (mask, ElementwiseSource::Condition(false))];
+    let constant = flow.formula(&sources, value, ElementwiseArithmetic::default())?;
+    if constant.constant() != Some(padding) || flow.shape(tokens) != flow.shape(value) {
+        return Err(flow.unsupported(selection, format!("{padding} for padding")));
+    }
+
+    flow.claim(selection)?;
+    cover(flow, &[&constant]);
+    Ok((tokens, positions))
+}
+
+/// Returns numbers of visits and visits at which two [`Affine`] functions of both can only be equal if they are equal
+/// everywhere, together with the last visits. `least` and `most` are the limits of the number of visits.
+fn sampled_visits(least: u32, most: u32) -> Vec<[u32; 2]> {
+    let counts = BTreeSet::from([least, (least + 1).min(most), most]);
+    counts
+        .into_iter()
+        .flat_map(|count| BTreeSet::from([0, 1.min(count - 1), count - 1]).into_iter().map(move |visit| [count, visit]))
+        .collect()
+}
+
+/// Covers the broadcast of a scalar or of a vector along the given axes of a comparison of `U32` matrices, and returns
+/// its elements. `shape` is the shape of the matrices.
 fn compared(
     flow: &mut Dataflow,
     comparison: InstructionId,
     position: usize,
-    axis: usize,
+    axes: &[usize],
     shape: [u32; 2],
 ) -> Result<Affine> {
     let broadcast = flow.producer(flow.input(comparison, position)).filter(|id| match flow.array_operation(*id) {
-        Some(ArrayOperation::Broadcast(broadcast)) => broadcast.output_axes() == [axis],
+        Some(ArrayOperation::Broadcast(broadcast)) => broadcast.output_axes() == axes,
         _ => false,
     });
 
     let broadcast = broadcast.ok_or_else(|| flow.unsupported(comparison, "a key and a query for each score"))?;
     let extents = shape.map(|extent| extent as usize);
+    let elements = axes.iter().map(|axis| extents[*axis]).collect::<Vec<_>>();
     if flow.shape(flow.output(broadcast)) != Some((DataType::U32, extents.to_vec()))
-        || flow.shape(flow.input(broadcast, 0)) != Some((DataType::U32, vec![extents[axis]]))
+        || flow.shape(flow.input(broadcast, 0)) != Some((DataType::U32, elements.clone()))
     {
-        return Err(flow.unsupported(broadcast, format!("one `U32` element for each of {} positions", extents[axis])));
+        return Err(flow.unsupported(
+            broadcast,
+            format!("one `U32` element for each of {} positions", elements.iter().product::<usize>()),
+        ));
     }
     flow.cover(broadcast);
     flow.affine(flow.input(broadcast, 0))
@@ -328,8 +416,84 @@ fn describe(error: ryft::kernels::KernelCompilationError<ryft::cuda::kernels::pt
 
 #[cfg(test)]
 mod tests {
+    use ryft::kernel;
+
     use super::super::definitions::{self, Derivation, STATISTICS_PARAMETERS};
     use super::*;
+
+    /// Copies the rows in front of the length. It is correct if `DEFECT` is zero. Any other value selects one change.
+    #[kernel(grid(tile = values.shape()[0] / 2))]
+    fn altered_padding<const DEFECT: usize>(
+        #[input(data_type = F32, rank = 2, block = [2, 4], index = [tile, 0])] values: &Array,
+        #[output(data_type = F32, shape = [values.shape()[0], 4], block = [2, 4], index = [tile, 0])]
+        outputs: &mut Array,
+        #[input(data_type = U32, rank = 0)] length: &Array,
+    ) {
+        let end = length.load();
+        #[specialize]
+        let rows = if DEFECT == 1 { iota::<u32>(2) * 2u32 } else { iota::<u32>(2) + (tile as u32) * 2u32 };
+        let positions = rows.broadcast([2, 4], [0]);
+        #[specialize]
+        let mask = if DEFECT == 2 {
+            positions <= end.broadcast([2, 4], [])
+        } else if DEFECT == 3 {
+            positions < (end + 1u32).broadcast([2, 4], [])
+        } else if DEFECT == 4 {
+            (iota::<u32>(4) + (tile as u32) * 2u32).broadcast([2, 4], [1]) < end.broadcast([2, 4], [])
+        } else {
+            positions < end.broadcast([2, 4], [])
+        };
+        let value = values.load();
+        #[specialize]
+        let output = if DEFECT == 5 {
+            value
+        } else if DEFECT == 6 {
+            select(mask, value, 1.0f32)
+        } else if DEFECT == 7 {
+            select(mask, 0.0f32, value)
+        } else {
+            select(mask, value, 0.0f32)
+        };
+        outputs.store(output);
+    }
+
+    #[test]
+    fn test_without_padding() {
+        /// Returns the first row of the second tile.
+        fn bind<const DEFECT: usize>() -> std::result::Result<i64, (String, String)> {
+            let workload = Workload::new(256, 4, 1, CHANNELS).unwrap().with_lengths(1).unwrap();
+            let values = ArrayType::new_static(DataType::F32, [256, 4]);
+            let length = ArrayType::new_static(DataType::U32, []);
+            let definition = altered_padding::definition::<DEFECT>(&values, &length).unwrap();
+            let mut flow = Dataflow::new(definition.verify().unwrap()).unwrap();
+            bind_length(&mut flow, &workload).map_err(describe)?;
+            let (output, _) = written(&mut flow, &[Array::Output; 2], Array::Output).map_err(describe)?;
+            let (value, rows) = without_padding(&mut flow, output, 0.0, &[0], [2, 4]).map_err(describe)?;
+            assert_eq!(flow.read(value), Some(0));
+            Ok(rows.at(&[1, 0, 0, 0, 0, 0]))
+        }
+
+        // The callers compare the position with the one of the schedule.
+        assert_eq!(bind::<0>(), Ok(2));
+        for (name, result, operation, capability) in [
+            ("every second row", bind::<1>(), "compare", "consecutive positions"),
+            ("includes the length", bind::<2>(), "compare", "positions in front of the length of the sequence"),
+            ("other length", bind::<3>(), "compare", "positions in front of the length of the sequence"),
+            ("columns", bind::<4>(), "compare", "a key and a query for each score"),
+            ("no selection", bind::<5>(), "padding", "a selection of the value for padding"),
+            ("other padding", bind::<6>(), "select", "0 for padding"),
+            ("exchanged", bind::<7>(), "reference_read", "a source for its result"),
+        ] {
+            assert_eq!(result, Err((operation.to_string(), capability.to_string())), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_sampled_visits() {
+        assert_eq!(sampled_visits(1, 1), [[1, 0]]);
+        assert_eq!(sampled_visits(2, 2), [[2, 0], [2, 1]]);
+        assert_eq!(sampled_visits(1, 5), [[1, 0], [2, 0], [2, 1], [5, 0], [5, 1], [5, 4]]);
+    }
 
     #[test]
     fn test_matrix() {

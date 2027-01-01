@@ -29,6 +29,9 @@ pub(crate) enum MemoryOperation {
         count: u32,
     },
 
+    /// Load of one register from global memory that nothing changes during the launch.
+    LoadInvariant(RegisterClass),
+
     /// Store of consecutive registers.
     Store {
         /// Address space of the memory operand.
@@ -61,6 +64,7 @@ impl InstructionFamily for MemoryOperation {
     fn inputs(&self) -> Vec<InputKind> {
         match self {
             Self::Load { space, .. } => vec![InputKind::Memory(*space)],
+            Self::LoadInvariant(_) => vec![InputKind::Memory(AddressSpace::Global)],
             Self::Store { space, class, count } => {
                 // PTX stores accept no immediates for elements of half precision, so all narrow elements use registers.
                 let value = if *class == RegisterClass::Bits16 {
@@ -85,6 +89,7 @@ impl InstructionFamily for MemoryOperation {
     fn outputs(&self) -> Vec<RegisterClass> {
         match self {
             Self::Load { class, count, .. } => vec![*class; *count as usize],
+            Self::LoadInvariant(class) => vec![*class],
             Self::Store { .. } | Self::AtomicAdd => vec![],
             Self::LoadParameter(r#type) => vec![r#type.register_class()],
             Self::ParameterAddress => vec![RegisterClass::Bits64],
@@ -94,8 +99,10 @@ impl InstructionFamily for MemoryOperation {
     }
 
     fn validate(&self) -> Result<(), String> {
-        let (Self::Load { space, class, count } | Self::Store { space, class, count }) = self else {
-            return Ok(());
+        let (space, class, count) = match self {
+            Self::Load { space, class, count } | Self::Store { space, class, count } => (space, class, count),
+            Self::LoadInvariant(class) => (&AddressSpace::Global, class, &1),
+            _ => return Ok(()),
         };
 
         let bytes = count
@@ -121,7 +128,11 @@ impl InstructionFamily for MemoryOperation {
             Self::Load { space, .. } => vec![Effect::Read(*space)],
             Self::Store { space, .. } => vec![Effect::Write(*space)],
             Self::AtomicAdd => vec![Effect::Write(AddressSpace::Global)],
-            Self::LoadParameter(_) | Self::ParameterAddress | Self::AddressOf(_) | Self::ClusterAddress => vec![],
+            Self::LoadInvariant(_)
+            | Self::LoadParameter(_)
+            | Self::ParameterAddress
+            | Self::AddressOf(_)
+            | Self::ClusterAddress => vec![],
         }
     }
 
@@ -154,6 +165,7 @@ impl InstructionFamily for MemoryOperation {
         let vector = |count: &u32| if *count == 1 { String::new() } else { format!(".v{count}") };
         match self {
             Self::Load { space, class, count } => format!("ld.{}{}.{}", space.name(), vector(count), class.name()),
+            Self::LoadInvariant(class) => format!("ld.global.{}", class.name()),
             Self::Store { space, class, count } => format!("st.{}{}.{}", space.name(), vector(count), class.name()),
             Self::AtomicAdd => "red.global.add.f32".to_string(),
             Self::LoadParameter(r#type) => format!("ld.param.{}", r#type.register_class().name()),
@@ -170,7 +182,7 @@ impl InstructionFamily for MemoryOperation {
         };
         let mnemonic = self.mnemonic();
         match self {
-            Self::Load { .. } => format!("{mnemonic} {}, {}", vector(outputs), inputs[0]),
+            Self::Load { .. } | Self::LoadInvariant(_) => format!("{mnemonic} {}, {}", vector(outputs), inputs[0]),
             Self::Store { .. } => format!("{mnemonic} {}, {}", inputs[0], vector(&inputs[1..])),
             Self::AtomicAdd => format!("{mnemonic} {}", inputs.join(", ")),
             Self::LoadParameter(_) => format!("{mnemonic} {}, [{}]", outputs[0], inputs[0]),
@@ -211,6 +223,31 @@ impl<'k, S: Space, T: Element> Pointer<'k, S, T> {
 
         let bytes = count * T::TYPE.size_bytes();
         self.memory(&mnemonic, bytes, bytes.next_power_of_two())
+    }
+}
+
+impl<'k, T: Element> Pointer<'k, Global, T> {
+    /// Loads one element with the caller's promise that nothing changes it during the launch.
+    ///
+    /// Threads that load from equal addresses then get equal values, whenever they load. The verifier relies on this,
+    /// so all roles of a block can base a decision on the value, such as the number of iterations of a loop or a call
+    /// of [`KernelBuilder::retire`](crate::kernels::ptx::KernelBuilder::retire). With [`Self::load`], different warps
+    /// can get different values. A typical use is the size of a problem that the host has written to device memory.
+    ///
+    /// The promise covers the time from the start of the launch until its last block has ended. Nothing may write the
+    /// element in this time. That includes all blocks of the launch, copies through tensor maps, other parameters that
+    /// point to the same memory, other kernels and the host. Writes from before the launch must be complete.
+    /// The verifier rejects stores and atomic additions through the same parameter, even to other elements, and finds
+    /// no other write. If the promise does not hold, warps can wait for each other forever.
+    ///
+    /// The verifier compares the threads of one block. Blocks of a cluster that have to agree must load from the same
+    /// address.
+    #[track_caller]
+    pub fn load_invariant(self) -> Value<'k, T> {
+        let operation = MemoryOperation::LoadInvariant(T::TYPE.register_class());
+        let memory = self.vector(operation, 1);
+        let register = self.kernel().record_register(Operation::Memory(operation), vec![memory]);
+        Value::from_operand(self.kernel(), Operand::Register(register))
     }
 }
 
@@ -322,6 +359,27 @@ mod tests {
                 ld.global.v4.b64 {%rd5, %rd6, %rd7, %rd8}, [%rd2];
             "},
         );
+    }
+
+    #[test]
+    fn test_pointer_load_invariant() {
+        // Equal loads become one instruction, and a load without a use disappears.
+        let ptx = instructions(|_, data, sink| {
+            sink.keep((data.offset(1).load_invariant(), data.offset(1).load_invariant()));
+            data.offset(2).load_invariant();
+        });
+        assert_eq!(ptx, "ld.param.b64 %rd2, [test_data];\nld.global.b32 %r1, [%rd2+4];\n");
+
+        // All warps can agree on a decision that depends on the value, unless the address depends on the thread.
+        fn join<'k>(k: KernelBuilder<'k>, value: Value<'k, u32>) {
+            k.when(value.equal(0), || k.block_barrier().join());
+        }
+        instructions(|k, data, _| join(k, data.load_invariant()));
+        let warps = "some warps can be missing because an enclosing condition, an earlier exit or a retirement depends \
+                     on the warp";
+        assert_eq!(trace_error(|k, data, _| join(k, data.load())), ("bar.sync".to_string(), warps.to_string()));
+        let warp = SpecialRegister::WarpIndex;
+        assert_eq!(trace_error(|k, data, _| join(k, data.offset(k.special(warp)).load_invariant())).1, warps);
     }
 
     #[test]

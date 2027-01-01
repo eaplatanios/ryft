@@ -102,12 +102,13 @@ impl Formulas {
         workload: &Workload,
     ) -> std::result::Result<Option<(KernelDefinition, Options)>, Box<dyn Error>> {
         let Self::Definitions { derivation, exponentials } = self else { return Ok(None) };
+        let sequence = workload.single_sequence();
         let definition = match kernel {
-            Kernel::Forward => definitions::forward(workload)?,
-            Kernel::Preprocess => definitions::statistics(workload, derivation)?,
-            Kernel::Backward => definitions::backward(workload, derivation)?,
-            Kernel::PostprocessQuery => definitions::conversion(workload, QUERY_ARRAYS)?,
-            Kernel::PostprocessKeyValue => definitions::conversion(workload, KEY_ARRAYS)?,
+            Kernel::Forward => definitions::forward(&sequence)?,
+            Kernel::Preprocess => definitions::statistics(&sequence, derivation)?,
+            Kernel::Backward => definitions::backward(&sequence, derivation)?,
+            Kernel::PostprocessQuery => definitions::conversion(&sequence, QUERY_ARRAYS)?,
+            Kernel::PostprocessKeyValue => definitions::conversion(&sequence, KEY_ARRAYS)?,
             Kernel::Zero => return Ok(None),
         };
 
@@ -169,22 +170,26 @@ pub(super) struct Options {
 impl Options {
     /// Matches a definition with the schedule, and traces and checks the PTX kernel. This needs no assembler.
     ///
+    /// The definition describes one sequence, and the kernel computes it for each sequence of the workload.
+    /// All sequences have the same schedule. Only the positions of their arrays differ, which the host tests of
+    /// [`Workload`] and of the coordinate functions in [`forward`] and [`backward`] cover.
+    ///
     /// # Errors
     ///
     /// Returns [`KernelCompilationError::Unsupported`] with the first part of the definition that the schedule does not
     /// implement.
     pub(super) fn lower(&self, definition: VerifiedKernel<'_>, target: Target) -> Result<VerifiedProgram> {
-        let workload = &self.workload;
+        let (workload, sequence) = (&self.workload, &self.workload.single_sequence());
         let program: std::result::Result<Program, ptx::Error> = match self.kernel {
             Kernel::Forward => {
-                forward::schedule(workload, &ForwardBindings::new(definition, workload, self.exponentials)?)
+                forward::schedule(workload, &ForwardBindings::new(definition, sequence, self.exponentials)?)
             }
-            Kernel::Preprocess => preprocess::schedule(workload, &StatisticsBindings::new(definition, workload)?),
-            Kernel::Backward => backward::schedule(workload, &BackwardBindings::new(definition, workload)?),
+            Kernel::Preprocess => preprocess::schedule(workload, &StatisticsBindings::new(definition, sequence)?),
+            Kernel::Backward => backward::schedule(workload, &BackwardBindings::new(definition, sequence)?),
             Kernel::PostprocessQuery | Kernel::PostprocessKeyValue => {
                 let is_query = self.kernel == Kernel::PostprocessQuery;
                 let arrays = if is_query { QUERY_ARRAYS } else { KEY_ARRAYS };
-                postprocess::schedule(workload, arrays, &ConversionBindings::new(definition, workload, arrays)?)
+                postprocess::schedule(workload, arrays, &ConversionBindings::new(definition, sequence, arrays)?)
             }
             Kernel::Zero => return Err(mismatch("kernel", "a schedule of Zero for definitions")),
         };
@@ -334,6 +339,28 @@ mod tests {
                     let (definition, options) = formulas.definition(kernel, &workload).unwrap().unwrap();
                     let result = options.lower(definition.verify().unwrap(), Target::Sm100a);
                     assert!(result.is_ok(), "{:?}, {}, {:?}", workload, formulas, result.err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_options_lower_with_lengths() {
+        for (tokens, heads, sequences, pack_factor) in [(256, 2, 1, 4), (512, 1, 3, 2), (768, 2, 2, 1), (1024, 8, 4, 4)]
+        {
+            let workload = Workload::new(tokens, 4 * heads, heads, 128).unwrap().with_lengths(sequences).unwrap();
+            let workload = workload.with_pack_factor(pack_factor).unwrap();
+            for formulas in ["explicit", "derived"].map(|name| name.parse::<Formulas>().unwrap()) {
+                for kernel in Kernel::ALL.into_iter().filter(|kernel| *kernel != Kernel::Zero) {
+                    let (definition, options) = formulas.definition(kernel, &workload).unwrap().unwrap();
+                    let result = options.lower(definition.verify().unwrap(), Target::Sm100a);
+                    assert!(result.is_ok(), "{:?}, {:?}, {}, {:?}", kernel, workload, formulas, result.err());
+
+                    // The definition for a causal mask does not know the length.
+                    let causal = Workload::new(tokens, 4 * heads, heads, 128).unwrap();
+                    let (definition, _) = formulas.definition(kernel, &causal).unwrap().unwrap();
+                    let error = options.lower(definition.verify().unwrap(), Target::Sm100a).err().unwrap();
+                    assert!(error.to_string().contains("the length of the sequence behind the arrays"), "{error}");
                 }
             }
         }
