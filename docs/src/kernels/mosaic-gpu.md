@@ -332,7 +332,8 @@ Ryft checkout with or without a GPU. Each line gives the batch size, the two mat
 block for compute capability `10.0`.
 
 ```sh
-cargo run -p ryft --no-default-features --features mosaic --example kernels_mosaic_batched
+cargo run -p ryft --no-default-features --features mosaic \
+  --example kernels_mosaic_batched
 ```
 
 In the first case, 4,096 batches each multiply a `[256, 256]` matrix by a `[256, 1024]` matrix. Stack the batches along

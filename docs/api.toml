@@ -78,7 +78,7 @@ gated-pages = [
 
 [[packages]]
 name = "ryft-core"
-features = ["hugging-face", "object-store", "s3"]
+features = ["hugging-face", "object-store"]
 pages = true
 gated-pages = ["ryft_core/filesystems/hugging_face/index.html", "ryft_core/filesystems/objects/index.html"]
 

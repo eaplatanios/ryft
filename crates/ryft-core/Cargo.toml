@@ -16,7 +16,7 @@ license.workspace = true
 include.workspace = true
 
 [package.metadata.docs.rs]
-features = ["hugging-face", "object-store", "s3"]
+features = ["hugging-face", "object-store"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [package.metadata.release]
