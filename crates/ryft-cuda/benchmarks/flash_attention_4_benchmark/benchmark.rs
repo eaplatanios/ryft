@@ -351,6 +351,7 @@ fn sample(workload: &Workload, array: Array, bytes: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(test)]
+#[allow(dead_code, unused_imports)]
 mod tests {
     use super::*;
 

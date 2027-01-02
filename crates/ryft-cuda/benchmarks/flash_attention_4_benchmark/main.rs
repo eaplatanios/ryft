@@ -6,19 +6,17 @@
 // Provide those paths from this target's dependencies without a dependency back on the facade.
 extern crate self as ryft;
 
-use ryft_core::*;
-use ryft_cuda as cuda;
-use ryft_kernels as kernels;
-use ryft_macros::kernel;
-
+// Cargo sets `cfg(test)` for both targets. The benchmark omits `#[test]` functions, leaving their
+// helpers and imports unused. Restrict the lint exceptions to the test modules and the imported tour.
 mod benchmark;
 mod compiler;
 mod definitions;
 // Keep the benchmark and the standalone tour on the same causal kernels.
 #[path = "../../../ryft/examples/kernels/flash_attention_4.rs"]
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 mod flash_attention_4;
 #[cfg(test)]
+#[allow(dead_code, unused_imports)]
 mod graph;
 
 use std::error::Error;
@@ -26,8 +24,15 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::{env, fs};
 
-use ryft::cuda::kernels::ptx::attention::{Kernel, Workload};
-use ryft::cuda::kernels::ptx::{Assembler, Device, Target, VerifiedProgram};
+use ryft_core::{
+    Array, ArrayIrType, ArrayIrValue, ArrayType, CapturePlacementContext, ConvertElementType, DataType, NamedAxes,
+    ProgramError, ProjectedValue, StagingContext, Tracer,
+};
+use ryft_cuda as cuda;
+use ryft_cuda::kernels::ptx::attention::{Kernel, Workload};
+use ryft_cuda::kernels::ptx::{Assembler, Device, Target, VerifiedProgram};
+use ryft_kernels as kernels;
+use ryft_macros::kernel;
 
 use benchmark::Protocol;
 use flash_attention_4::{parse_target, write_ptx};
@@ -112,6 +117,7 @@ fn print_resources(kernel: Kernel, workload: &Workload, program: &VerifiedProgra
 }
 
 #[cfg(test)]
+#[allow(dead_code, unused_imports)]
 mod tests {
     use super::*;
 

@@ -8,17 +8,18 @@ try batches with padding on B200.
 ## Inspect the Programs Without a GPU
 
 The benchmark is a Cargo target in `ryft-cuda`. From the root of a Ryft checkout,
-generate PTX for DGX Spark with derived gradients.
+generate PTX for DGX Spark with derived gradients. Cargo runs the benchmark in `crates/ryft-cuda/`.
+Use absolute paths for `PTX` and `CASE` so the benchmark and your shell resolve the same files.
 
 ```sh
-TARGET=sm_121 FORMULAS=derived PTX=ptx-spark \
+TARGET=sm_121 FORMULAS=derived PTX="$PWD/ptx-spark" \
   cargo bench --locked -p ryft-cuda --features ptx,kernels \
     --bench flash_attention_4_benchmark
 ```
 
 For 2,048, 8,192 and 32,768 tokens, the benchmark prints the grid, cluster size, threads per block,
 shared memory and PTX version of each kernel. Open `ptx-spark/attention_backward-2048.ptx` and
-look for `mma.sync`. Repeat with `TARGET=sm_100a PTX=ptx-b200` for B200 and look for `tcgen05`.
+look for `mma.sync`. Repeat with `TARGET=sm_100a PTX="$PWD/ptx-b200"` for B200 and look for `tcgen05`.
 Without `PTX` the program writes no files. Without `TARGET` it uses the first visible GPU, or B200
 if there is no driver.
 
@@ -44,7 +45,7 @@ This mode uses the first visible GPU and the dimensions in the directory name. I
 workloads, so `TARGET` and `PTX` have no effect.
 
 ```sh
-CASE=inputs/m4-c128-h32-8192 CALLS=48 WARM_UP=1 FORMULAS=derived \
+CASE="$PWD/inputs/m4-c128-h32-8192" CALLS=48 WARM_UP=1 FORMULAS=derived \
   cargo bench --locked -p ryft-cuda --features ptx,kernels \
     --bench flash_attention_4_benchmark
 ```
@@ -166,7 +167,7 @@ recorded it. The other commands print the machine code, with the number of the P
 instructions.
 
 ```bash
-TARGET=sm_100a PTX=ptx FORMULAS=derived \
+TARGET=sm_100a PTX="$PWD/ptx" FORMULAS=derived \
   cargo bench --locked -p ryft-cuda --features ptx,kernels \
     --bench flash_attention_4_benchmark
 ptxas -arch=sm_100a -O3 -lineinfo -o forward.cubin ptx/attention_forward-2048.ptx

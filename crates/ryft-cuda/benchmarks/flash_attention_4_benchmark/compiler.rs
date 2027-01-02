@@ -104,6 +104,7 @@ impl FromStr for Formulas {
 }
 
 #[cfg(test)]
+#[allow(dead_code, unused_imports)]
 mod tests {
     use ryft::cuda::kernels::ptx::attention::{Compiler, Kernel, LOWERING_SHA256, Options};
     use ryft::cuda::kernels::ptx::{Assembler, PTX_LANGUAGE_SHA256, Target};

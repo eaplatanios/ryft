@@ -281,6 +281,7 @@ fn padded_backward<const PACK: usize, const DERIVED: usize>(
 }
 
 #[cfg(test)]
+#[allow(dead_code, unused_imports)]
 mod tests {
     use ryft::Array;
     use ryft::cuda::kernels::ptx::Target;
