@@ -34,6 +34,25 @@ const NATIVE_PACKAGES: [&str; 4] = ["ryft-xla-sys", "ryft-xla", "ryft-mlir", "ry
 const SUMMARY_DIAGNOSTICS: [&str; 3] =
     ["error: could not compile", "error: aborting due to", "error: process didn't exit successfully"];
 
+/// Independent parts of a group that CI runs in parallel. Keep projects with identical dependencies on one runner
+/// so they reuse compiled dependencies. The workspace has its own target directory.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Partition {
+    Base,
+    Extended,
+    Workspace,
+}
+
+impl Partition {
+    fn for_dependencies(dependencies: Option<&str>) -> Self {
+        match dependencies {
+            Some("reference" | "xla") => Self::Base,
+            Some(_) => Self::Extended,
+            None => Self::Workspace,
+        }
+    }
+}
+
 /// Where the Ryft packages of a consumer project come from.
 #[derive(Copy, Clone)]
 enum Source<'o> {
@@ -60,7 +79,10 @@ pub(crate) fn check_group(repository: &Repository, options: &Options, group: Gro
     }
 
     let inventory = Inventory::load(repository)?;
-    let checks = select_checks(&inventory, options.cases(), group, options.run_environment_required())?;
+    let mut checks = select_checks(&inventory, options.cases(), group, options.run_environment_required())?;
+    if let Some(partition) = options.partition() {
+        checks.retain(|(case, _)| Partition::for_dependencies(case.dependencies()) == partition);
+    }
     validate_inventory(repository, options, &inventory)?;
     let work = options.work_directory(repository)?;
     let mut measurements = Vec::new();
@@ -71,7 +93,7 @@ pub(crate) fn check_group(repository: &Repository, options: &Options, group: Gro
     counts.print(group);
 
     // Doctests are package checks and not cases, so selecting a case skips them.
-    if options.cases().is_empty() {
+    if options.cases().is_empty() && matches!(options.partition(), None | Some(Partition::Workspace)) {
         for doctest in inventory.doctests().iter().filter(|doctest| doctest.belongs_to(group)) {
             let mut command = Command::new("cargo");
             command.args(["test", "--doc", "--locked", "-p", doctest.package()]).current_dir(repository.root());
@@ -128,12 +150,20 @@ pub(crate) fn check_install(repository: &Repository, options: &Options, group: G
 
     let inventory = Inventory::load(repository)?;
     let publication = Publication::load(repository, true)?;
-    let recipes = select_recipes(&inventory, options.cases(), group, publication.published())?;
+    let mut recipes = select_recipes(&inventory, options.cases(), group, publication.published())?;
+    if let Some(partition) = options.partition() {
+        recipes.retain(|case| Partition::for_dependencies(case.dependencies()) == partition);
+        if recipes.is_empty() {
+            return Err(Error::check("the selected partition has no installable recipes"));
+        }
+    }
+
     let revision = repository.revision()?;
     let registry = match options.registry() {
         Some(registry) => Some(registry.canonicalize().map_err(Error::io(registry))?),
         None => None,
     };
+
     // A staged registry stands in for crates.io before the release tag exists, so it implies a preview.
     let edition = match (&registry, options.release()) {
         (None, None) => Edition::development(repository)?,
@@ -886,6 +916,14 @@ expected-output = \"output.txt\"
         ("docs/examples/output.txt", "Kernel: add_one\r\n"),
         ("README.md", README),
     ];
+
+    #[test]
+    fn test_partition_for_dependencies() {
+        assert_eq!(Partition::for_dependencies(Some("reference")), Partition::Base);
+        assert_eq!(Partition::for_dependencies(Some("xla")), Partition::Base);
+        assert_eq!(Partition::for_dependencies(Some("xla-training")), Partition::Extended);
+        assert_eq!(Partition::for_dependencies(None), Partition::Workspace);
+    }
 
     #[test]
     fn test_case_counts_new() {
