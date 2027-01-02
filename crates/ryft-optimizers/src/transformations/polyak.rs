@@ -133,7 +133,7 @@ impl ScaleByPolyak {
         mut gradients: S,
         value: &P,
     ) -> Result<S, OptimizerError> {
-        let Some((magnitude, squared_norm)) = scaled_global_squared_norm(&gradients)? else {
+        let Some((magnitude, squared_norm)) = scaled_global_squared_norm(&gradients, &[])? else {
             return Ok(gradients);
         };
 

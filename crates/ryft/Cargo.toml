@@ -61,7 +61,6 @@ ryft-xla = { workspace = true, optional = true }
 libloading.workspace = true
 ryft-models.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 tempfile.workspace = true
 
 [features]
@@ -206,11 +205,6 @@ path = "examples/kernels/paged_decode/main.rs"
 [[example]]
 name = "kernels_prompt_tree_attention"
 path = "examples/kernels/prompt_tree_attention/main.rs"
-
-[[example]]
-name = "kernels_ptx_attention"
-path = "examples/kernels/ptx_attention/main.rs"
-required-features = ["ptx"]
 
 [[example]]
 name = "kernels_ptx_matrix_product"

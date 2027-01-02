@@ -330,7 +330,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLbfgs {
         let initial_scale = if self.scale_initial_preconditioner {
             // Apply the cap before dividing so a large gradient cannot overflow its squared norm and a tiny
             // gradient cannot overflow its reciprocal.
-            let (magnitude, norm) = scaled_global_norm(&updates)?.unwrap();
+            let (magnitude, norm) = scaled_global_norm(&updates, &[])?.unwrap();
             let capped = Mul::mul(&norm, &magnitude.minimum(&one)?)?.maximum(&one)?;
             Div::div(&Div::div(&one, &capped)?, &magnitude.maximum(&one)?)?
         } else {

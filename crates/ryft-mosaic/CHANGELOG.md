@@ -19,7 +19,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   compute capabilities 12.0 and 12.1, while an additional warp copies the tiles of the next iterations. The five kernels
   of prompt tree attention fit into the 99 KiB of these targets with two stages and tiles of 32 by 32, 32 by 16, or 16
   by 32. Loops that do not qualify or do not fit keep the previous schedule. If that does not fit either, the largest
-  tile can arrive in two halves along the contraction.
+  tile can arrive in two halves along the contraction, and `schedule_fallback` in the report gives the shared memory
+  that the other schedules lack.
 - `Mma::Wgmma` now accepts portable products with any positive multiple of 64 rows. Each 64 rows take their own sequence
   of WGMMA instructions. This path has only been compiled, not run on a device.
 - A kernel with `Mma::Wgmma` whose only loop projects tiles, updates a running sum or does both can now keep the sum in

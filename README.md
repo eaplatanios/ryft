@@ -268,8 +268,9 @@ rules][xla-accelerators].
   and reports how much padding that saves.
 - The [cuTile example][cutile-example] compares a kernel's host and GPU results.
 - The [PTX matrix product][ptx-product] accumulates a Gram matrix on B200.
-- The [FlashAttention-4 tour][ptx-attention] derives tile gradients for grouped-query attention. Run the miniature
-  on a CPU and compare the PTX for derived and explicit gradients on B200 and DGX Spark.
+- The [FlashAttention-4 tour][flash-attention-4] derives tile gradients for grouped-query attention. Run the miniature
+  on a CPU and compare the PTX for derived and explicit gradients on B200 and DGX Spark. The
+  [`flash_attention_4_benchmark` guide][attention-benchmark] shows how to time both passes on shared inputs.
 - The [batched product][mosaic-batched] and [guided attention][guided-attention] examples show how to schedule matrix
   products and overlap them with data transfers in Mosaic GPU.
 - The [kernel rules example][kernel-rules] uses a projected composite to differentiate a native kernel in an XLA trace.
@@ -320,7 +321,8 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 [optimizers-lib]: https://docs.rs/crate/ryft-optimizers/latest/source/src/lib.rs
 [paged-decode]: https://docs.rs/crate/ryft/latest/source/examples/kernels/paged_decode/main.rs
 [renderer-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-sequences/README.md#renderer-example
-[ptx-attention]: https://docs.rs/crate/ryft/latest/source/examples/kernels/flash_attention_4.rs
+[attention-benchmark]: https://platanios.ai/ryft/kernels/flash-attention-4.html
+[flash-attention-4]: https://docs.rs/crate/ryft/latest/source/examples/kernels/flash_attention_4.rs
 [ptx-product]: https://docs.rs/crate/ryft/latest/source/examples/kernels/ptx_matrix_product.rs
 [ryft-checkpoints]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md

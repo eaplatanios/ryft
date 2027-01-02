@@ -594,7 +594,8 @@ budget, and it never selects smaller tiles than the kernel does. It uses the fir
 1. All tiles arrive whole and the products stay in registers.
 2. The loop keeps the ordinary lowering. `schedule_fallback` in `Compiler::report` then gives the shared memory or the
    registers that the first schedule lacks.
-3. The products stay in registers and the largest tile arrives in two halves along the contraction.
+3. The products stay in registers and the largest tile arrives in two halves along the contraction. Then
+   `schedule_fallback` gives the shared memory that whole tiles and the ordinary lowering lack.
 
 Compilation fails if none of them fits. In that case, request fewer stages or use smaller tiles, because every stage
 holds all tiles of an iteration. The register count is an estimate, so [measure the registers](#measuring-registers) of

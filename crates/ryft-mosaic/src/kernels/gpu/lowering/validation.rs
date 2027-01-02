@@ -737,8 +737,11 @@ impl Plan {
             && error.can_try_another_launch()
             && options.mma() == Some(Mma::Warp)
         {
+            let reason = format!("{}: {error}", describe_launch(ordinary));
             result = attempt(ordinary, None, fallback, true).0;
-            if result.is_ok() {
+            if let Ok(plan) = &mut result {
+                skipped.push(reason);
+                plan.add_rejected_schedules(&skipped[reported..]);
                 return result;
             }
         }
@@ -779,7 +782,7 @@ impl Plan {
     }
 
     /// Adds the reasons for skipping other candidates to [`Self::rejected_schedule`].
-    fn add_rejected_schedules(&mut self, reasons: &[String]) {
+    pub(super) fn add_rejected_schedules(&mut self, reasons: &[String]) {
         for reason in reasons {
             match &mut self.rejected_schedule {
                 Some(rejected) if rejected.contains(reason) => {}

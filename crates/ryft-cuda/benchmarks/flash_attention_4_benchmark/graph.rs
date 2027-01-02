@@ -1,4 +1,4 @@
-//! Tests of the complete pass using the portable definitions of this example.
+//! Tests of the complete pass using the portable definitions of this benchmark.
 
 use std::array::from_fn;
 use std::error::Error;

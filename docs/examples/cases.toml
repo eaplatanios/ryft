@@ -3319,13 +3319,6 @@ group = "host"
 check = "run"
 
 [[cases]]
-id = "example-kernels-ptx-attention"
-owner = "ryft"
-example = "kernels_ptx_attention"
-group = "host"
-check = "run"
-
-[[cases]]
 id = "example-kernels-ptx-matrix-product"
 owner = "ryft"
 example = "kernels_ptx_matrix_product"

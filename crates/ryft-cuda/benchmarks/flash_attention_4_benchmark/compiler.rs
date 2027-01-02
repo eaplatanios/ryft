@@ -50,7 +50,7 @@ pub(super) enum Formulas {
 }
 
 impl Formulas {
-    /// Chooses the example's formulas before handing the three verified definitions to the schedules.
+    /// Chooses the benchmark's formulas before handing the three verified definitions to the schedules.
     ///
     /// # Errors
     ///

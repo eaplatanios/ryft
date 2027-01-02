@@ -1,6 +1,6 @@
 //! Timed replays of the complete pass, on synthetic inputs or on files that another implementation shares.
 //!
-//! A comparison sets these environment variables:
+//! These variables control the comparison.
 //!
 //! | Variable   | Meaning                                                                                   |
 //! | ---------- | ----------------------------------------------------------------------------------------- |
@@ -22,7 +22,7 @@
 //!
 //! # Setup Times
 //!
-//! Each run prints one line that starts with `SETUP`. It has the milliseconds of the steps before the measured replays:
+//! Each run prints a `SETUP` line with the time in milliseconds for each step before the measured replays.
 //!
 //! | Name           | Step                                                                             |
 //! | -------------- | -------------------------------------------------------------------------------- |
@@ -36,13 +36,15 @@
 //!
 //! Both programs must run the same pass on the same GPU and the same input files. Our files contain normal values with
 //! a standard deviation of 128^(-1/4) for the queries and keys, so the one of the scores is about one, and of 1/4 for
-//! the values and output cotangents. Build this program with the command in `main.rs`, but `build` instead of `run`,
-//! and start the binary under Nsight Systems, which records the start and the end of each kernel:
+//! the values and output cotangents. Build from the repository root and start the binary under Nsight Systems
+//! to record the start and end of each kernel. Use `jq` to get the path Cargo chose for this build.
 //!
 //! ```bash
+//! benchmark=$(cargo bench --locked -p ryft-cuda --features ptx,kernels --bench flash_attention_4_benchmark \
+//!     --no-run --message-format=json | jq -r 'select(.executable != null) | .executable')
 //! CASE=inputs/m4-c128-h32-8192 CALLS=48 WARM_UP=1 FORMULAS=derived CUDA_VISIBLE_DEVICES=0 \
 //!     nsys profile --trace=cuda --cuda-graph-trace=node --export=sqlite --output=attention \
-//!     target/release/examples/kernels_ptx_attention
+//!     "$benchmark"
 //! ```
 //!
 //! For FlashAttention-4 4.0.0b45, write a program for PyTorch that calls the following two functions of
@@ -55,16 +57,16 @@
 //! dq, dk, dv = _flash_attn_bwd(q, k, v, o, dy, lse, softmax_scale=1.0, causal=True, deterministic=False)
 //! ```
 //!
-//! **Reading the times:** the table `CUPTI_ACTIVITY_KIND_KERNEL` in `attention.sqlite` has one row for each kernel of
+//! The table `CUPTI_ACTIVITY_KIND_KERNEL` in `attention.sqlite` has one row for each kernel of
 //! each replay, and the two memsets of FlashAttention-4 are in `CUPTI_ACTIVITY_KIND_MEMSET`. Sort the rows of each
 //! `graphNodeId` by `start`. The row with index `n` belongs to replay `n`, and the last 48 replays are the measured
 //! ones. Skip their first eight and take the median of the other 40. The time of the pass goes from the first start to
 //! the last end within one replay.
 //!
-//! **Order of the runs:** start a new process for each measurement, alternate between the programs, and compare
+//! Start a new process for each measurement, alternate between the programs, and compare
 //! neighbors only. Run FlashAttention-4 twice in each round. The difference of these two runs is the noise.
 //!
-//! **Limits of the Comparison:**
+//! ## Limits of the Comparison
 //!
 //! - With 8,192 and 32,768 tokens, a B200 reaches its power limit of 1,000 W and lowers its clock. Without a warm-up
 //!   this happens during the measured replays.
@@ -192,6 +194,17 @@ pub(super) fn run_case(
     protocol: Protocol,
 ) -> Result<(), Box<dyn Error>> {
     let workload = parse_case(device.target()?, case)?;
+    let inputs = read_inputs(case, &workload)?;
+    let (times, outputs) = replay(device, protocol.trace(workload)?, assembler, protocol, &inputs)?;
+    println!("HOST {times:?}");
+    if Kernel::all(&workload).contains(&Kernel::Zero) {
+        println!("ZERO {ZERO_KERNEL} {ZERO_BLOCK_BYTES}");
+    }
+
+    write_outputs(case, &workload, outputs)
+}
+
+fn read_inputs(case: &Path, workload: &Workload) -> Result<Vec<(Array, Vec<u8>)>, Box<dyn Error>> {
     let mut files = INPUTS.to_vec();
     if let Mask::Lengths { .. } = workload.mask() {
         files.push((Array::Length, "lengths"));
@@ -218,16 +231,14 @@ pub(super) fn run_case(
         inputs.push((array, bytes));
     }
 
-    let (times, outputs) = replay(device, protocol.trace(workload)?, assembler, protocol, &inputs)?;
-    println!("HOST {times:?}");
-    if Kernel::all(&workload).contains(&Kernel::Zero) {
-        println!("ZERO {ZERO_KERNEL} {ZERO_BLOCK_BYTES}");
-    }
+    Ok(inputs)
+}
 
+fn write_outputs(case: &Path, workload: &Workload, outputs: Vec<Vec<u8>>) -> Result<(), Box<dyn Error>> {
     for ((array, name), bytes) in OUTPUTS.into_iter().zip(outputs) {
         let digest = Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
         println!("OUTPUT {name} {digest}");
-        fs::write(case.join(format!("native-{name}.bin")), sample(&workload, array, &bytes))?;
+        fs::write(case.join(format!("native-{name}.bin")), sample(workload, array, &bytes))?;
     }
 
     Ok(())
@@ -362,6 +373,51 @@ mod tests {
             assert_eq!(Protocol::new(Some(calls), Some(warm_up), None).unwrap_err().to_string(), expected);
         }
         assert!(Protocol::new(None, Some("-1"), None).is_err());
+    }
+
+    #[test]
+    fn test_read_inputs() {
+        let directory = tempfile::tempdir().unwrap();
+        let case = directory.path();
+        let causal = Workload::for_target(Target::Sm100a, 256, 32, 8, 128).unwrap();
+        let padded = causal.with_lengths(2).unwrap();
+        for workload in [padded, causal] {
+            let mut expected = Vec::new();
+            for (index, (array, name)) in INPUTS.into_iter().enumerate() {
+                let bytes = vec![index as u8; workload.size_bytes(array)];
+                fs::write(case.join(format!("{name}.bin")), &bytes).unwrap();
+                expected.push((array, bytes));
+            }
+            if workload == padded {
+                let path = case.join("lengths.bin");
+                fs::write(&path, [0u32.to_le_bytes(), 257u32.to_le_bytes()].concat()).unwrap();
+                let error = read_inputs(case, &workload).unwrap_err();
+                assert_eq!(error.to_string(), "the length 257 exceeds the 256 tokens of a sequence");
+
+                let lengths = [0u32.to_le_bytes(), 256u32.to_le_bytes()].concat();
+                fs::write(path, &lengths).unwrap();
+                expected.push((Array::Length, lengths));
+            }
+            assert_eq!(read_inputs(case, &workload).unwrap(), expected);
+        }
+
+        let path = case.join("k.bin");
+        fs::write(&path, [0; 2]).unwrap();
+        let error = read_inputs(case, &causal).unwrap_err();
+        assert_eq!(error.to_string(), format!("`{}` has 2 bytes instead of 524288", path.display()));
+    }
+
+    #[test]
+    fn test_write_outputs() {
+        let directory = tempfile::tempdir().unwrap();
+        let workload = Workload::for_target(Target::Sm121, 256, 32, 8, 128).unwrap();
+        let outputs = [32, 32, 8, 8].into_iter().enumerate().map(|(i, heads)| vec![i as u8; 256 * heads * 128 * 2]);
+        write_outputs(directory.path(), &workload, outputs.collect()).unwrap();
+
+        for (i, (name, heads)) in [("o", 8), ("dq", 8), ("dk", 2), ("dv", 2)].into_iter().enumerate() {
+            let bytes = fs::read(directory.path().join(format!("native-{name}.bin"))).unwrap();
+            assert_eq!(bytes, vec![i as u8; 256 * heads * 128 * 2]);
+        }
     }
 
     #[test]

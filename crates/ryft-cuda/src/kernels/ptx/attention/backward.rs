@@ -1,6 +1,8 @@
 //! Kernel that adds the cotangents of the queries, keys and values to the accumulators.
 //!
-//! It started from FlashAttention-4. The `kernels_ptx_attention` example describes how to change it.
+//! This schedule adapts FlashAttention-4. See the [guide to changing the kernel][changes].
+//!
+//! [changes]: https://platanios.ai/ryft/kernels/flash-attention-4.html#changing-the-kernel
 //!
 //! # Work of a Cluster
 //!

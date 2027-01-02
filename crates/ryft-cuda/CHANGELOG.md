@@ -19,6 +19,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the quantizer declares `bf16` as their precision.
 - Added `kernels::ptx::attention` with the `ptx` and `kernels` features. Lower verified forward, row statistics and
   backward definitions for B200 or DGX Spark, inspect the resulting PTX and replay the assembled pass in a CUDA graph.
+- The `flash_attention_4_benchmark` Cargo benchmark runs handwritten, explicit and derived formulas against the same
+  inputs. It uses the same causal definitions as the `kernels_flash_attention_4` tour.
 - Added `kernels::ptx::Device` for PTX callers that need a CUDA context, stream and device memory.
 
 ### Changed

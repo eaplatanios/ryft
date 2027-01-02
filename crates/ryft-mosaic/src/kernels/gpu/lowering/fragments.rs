@@ -1170,7 +1170,11 @@ impl Plan {
             SharedMemory::new(buffers, maximum)
         };
         let mut shared_memory = place(&pipeline);
-        if halves && matches!(shared_memory, Err(Error::SharedMemory { .. })) && pipeline.split_copies(body) {
+        if halves
+            && let Err(error @ Error::SharedMemory { .. }) = &shared_memory
+            && pipeline.split_copies(body)
+        {
+            self.add_rejected_schedules(&[format!("Fragments with whole tiles: {error}")]);
             shared_memory = place(&pipeline);
         }
         let shared_memory = match shared_memory {
@@ -2180,7 +2184,7 @@ mod tests {
     use ryft_xla::{KernelCompilerBinding, Session};
 
     use crate::kernels::gpu::lowering::tests::{
-        Site, assert_serializes, attention_definitions, evaluate, integer_constant, producer, thread_sites,
+        Site, assert_serializes, attention_definitions, evaluate, integer_constant, producer, run_thread,
     };
     use crate::kernels::gpu::operations::GpuOperation;
     use crate::kernels::gpu::tests::{is_named, named_operations, operations};
@@ -3143,9 +3147,9 @@ mod tests {
         Compiler.module(mlir_context, &kernel, &target, &options, &KernelSchedule::default()).unwrap()
     }
 
-    /// Tile of one iteration, or `None` for an array that the kernel loads before the loop, and the position of an
-    /// element there. The position in such an array starts at its address.
-    type SharedElement = (Option<(AtomId, usize)>, usize);
+    /// Slot of the global buffer and byte offset there from which a copy in the loop read an element, or `None` and a
+    /// position after the shared address for an array that the kernel loads before the loop.
+    type SharedElement = (Option<usize>, usize);
 
     /// Runs the copies, the barriers and the products of `module` on the host for a loop with `count` iterations.
     ///
@@ -3155,7 +3159,8 @@ mod tests {
     /// address, if a barrier ends in the middle of a phase or if a product reads a tile before its copy is complete.
     ///
     /// Returns the elements that the products of each computation thread read, in order and for both inputs. They must
-    /// be the same in all runs.
+    /// be the same in all runs. The source of each tile comes from the emitted copy. Whole tiles must be the rows of
+    /// their buffers that the iteration selects.
     fn replay_products(
         definition: &KernelDefinition<GpuOperation>,
         pipeline: &FragmentPipeline,
@@ -3179,11 +3184,11 @@ mod tests {
             /// Addresses of the tile.
             addresses: Range<usize>,
 
-            /// Value and iteration.
-            source: (AtomId, usize),
+            /// Slot of the global buffer and byte offset there.
+            source: [usize; 2],
 
-            /// Position of the first element within the complete tile.
-            offset: usize,
+            /// Size of an element in bytes.
+            element_bytes: usize,
 
             /// Barrier of the copy while it is in flight.
             pending: Option<usize>,
@@ -3223,10 +3228,11 @@ mod tests {
         let mut threads = (0..copier).step_by(32).flat_map(|leader| [leader, leader + 13]).collect::<Vec<_>>();
         threads.push(copier);
         let slots = (0..64).collect::<Vec<_>>();
-        let sites = threads
+        let runs = threads
             .iter()
-            .map(|&thread| thread_sites(body, &sequence, 0, thread, barriers, &slots, Some((limit, count))));
-        let sites = sites.collect::<Vec<_>>();
+            .map(|&thread| run_thread(body, &sequence, 0, thread, barriers, &slots, Some((limit, count))));
+        let (sites, mut sources): (Vec<_>, Vec<_>) = runs.map(|thread| (thread.sites, thread.sources)).unzip();
+        let sources = sources.pop().unwrap();
 
         // Copies of each iteration in the order of their issue.
         let program = definition.body();
@@ -3239,7 +3245,7 @@ mod tests {
             let mut state = HashMap::<usize, Barrier>::new();
             let mut tiles = Vec::<Tile>::new();
             let mut flights = VecDeque::new();
-            let mut issued = 0;
+            let (mut issued, mut copied) = (0, 0);
             let mut positions = vec![0; threads.len()];
             let mut products = vec![Vec::new(); threads.len() - 1];
             let mut order = (0..threads.len()).collect::<Vec<_>>();
@@ -3275,12 +3281,19 @@ mod tests {
                                     tiles.retain(|tile| {
                                         tile.addresses.end <= addresses.start || addresses.end <= tile.addresses.start
                                     });
-                                    let atom = load.output().atom();
-                                    let elements = array_type(region, atom).element_count().unwrap().unwrap();
+                                    let source = sources[copied].unwrap();
+                                    copied += 1;
+                                    if rings.len() == 1 {
+                                        // Every buffer has one tile per row. A table selects the values of
+                                        // `weighted_sums` in slot 2, and loaded entries evaluate to zero.
+                                        let row = if source[0] == 2 { 0 } else { iteration };
+                                        assert_eq!(source[1], row * load.bytes(), "the copy reads another tile");
+                                    }
+                                    let data_type = array_type(region, load.output().atom()).data_type();
                                     tiles.push(Tile {
                                         addresses,
-                                        source: (atom, iteration),
-                                        offset: if ring == 2 { elements / 2 } else { 0 },
+                                        source,
+                                        element_bytes: data_type.bit_width() / 8,
                                         pending: Some(*barrier),
                                     });
                                     transferred += load.bytes();
@@ -3300,7 +3313,7 @@ mod tests {
                                 {
                                     Some(tile) => {
                                         assert_eq!((tile.addresses.start, tile.pending), (address, None));
-                                        (Some(tile.source), tile.offset + index)
+                                        (Some(tile.source[0]), tile.source[1] + index * tile.element_bytes)
                                     }
                                     None => (None, address + index),
                                 };
@@ -3543,6 +3556,21 @@ mod tests {
             assert_eq!(plan.shared_memory.bytes, bytes, "{limit}");
             assert_eq!(plan.entry.fragments().map(|pipeline| pipeline.split.is_some()), split, "{limit}");
         }
+
+        // The report explains why the schedules before the halves do not fit.
+        let target = Target::new(12, 0).unwrap().with_maximum_shared_memory_bytes(28_672).unwrap();
+        let options = Options::default().with_mma(Mma::Warp);
+        let report = Compiler.report(&definition.verify().unwrap(), &target, &options, &KernelSchedule::default());
+        let Some(KernelSetting::Ignored(fallback)) = report.settings().get("schedule_fallback") else { panic!() };
+        let reasons = [
+            ("Fragments with whole tiles", 32_872),
+            ("one block of 32 threads", 32_272),
+            ("one block of 96 threads", 32_272),
+        ];
+        let reasons = reasons.map(|(schedule, bytes)| {
+            format!("{schedule}: Mosaic GPU requires {bytes} shared memory bytes, exceeding the limit 28672")
+        });
+        assert_eq!(fallback, &reasons.join("; "));
 
         // If nothing fits, the error has the requirement of the halves, which is the smallest one.
         assert_eq!(minimum_bytes(&definition), 28_672);

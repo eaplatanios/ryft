@@ -1,6 +1,8 @@
 //! Kernel that computes the output and the logarithm of the normalizer of each query row.
 //!
-//! It started from FlashAttention-4. The `kernels_ptx_attention` example describes how to change it.
+//! This schedule adapts FlashAttention-4. See the [guide to changing the kernel][changes].
+//!
+//! [changes]: https://platanios.ai/ryft/kernels/flash-attention-4.html#changing-the-kernel
 //!
 //! # Work of a Block
 //!
@@ -108,8 +110,10 @@
 //! # From Rust to the Machine Code
 //!
 //! Every recorded instruction becomes one or a few lines of PTX, and `ptxas` turns these into machine instructions.
-//! The table follows the product of queries and keys, from the call to the warps that wait for it. The
-//! `kernels_ptx_attention` example shows the commands that print both.
+//! The table follows the product of queries and keys, from the call to the warps that wait for it.
+//! The [benchmark guide][instructions] shows the commands that print both.
+//!
+//! [instructions]: https://platanios.ai/ryft/kernels/flash-attention-4.html#reading-the-ptx-and-the-machine-code
 //!
 //! | Rust                                                    | PTX                                              | Machine Code            |
 //! | ------------------------------------------------------- | ------------------------------------------------ | ----------------------- |

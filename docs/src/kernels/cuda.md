@@ -340,7 +340,7 @@ after synchronization. To investigate register pressure, compare the request in 
 
 ### Comparing Two Schedules for Attention
 
-The [single-file FlashAttention-4 tour][ptx-attention] starts with four query rows on the CPU. Follow query 4
+The [single-file FlashAttention-4 tour][flash-attention-4] starts with four query rows on the CPU. Follow query 4
 as it visits key 4 and then keys 0 through 3. The program checks the output, log normalizers and three gradients
 against an independent `f64` calculation. Each relative error must be below 0.02.
 
@@ -357,7 +357,8 @@ TARGET=sm_121 PTX=ptx-spark \
 Repeat with `TARGET=sm_100a PTX=ptx-b200` and compare the forward passes. The DGX Spark (`sm_121`) uses `RegisterMatrix`
 to keep products in the registers of a warp. Look for `mma.sync` there and `tcgen05` on B200, which uses tensor
 memory. On a matching GPU with `ptxas`, the tour warms up the graph for the shortest sequence and reports the host
-time of one synchronized replay. For the file-based benchmark, use `--example kernels_ptx_attention` with `CASE`.
+time of one synchronized replay. To compare the three formula choices on shared input files, run
+[`flash_attention_4_benchmark`](flash-attention-4.md#measure-a-pass-on-shared-inputs) from a checkout.
 
 Automatic differentiation supplies the gradient of one tile and the pullback of the final division.
 [`Elementwise`](../api/ryft_cuda/kernels/ptx/struct.Elementwise.html) extracts elementwise formulas from
@@ -389,4 +390,4 @@ cargo run --locked -p ryft --features cutile,cuda-13 --example kernels_cutile
 [ptx-square]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#ptx-kernels
 [ptx-gram]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/ptx_matrix_product.rs
 [ptx-device]: ../api/ryft_cuda/kernels/ptx/struct.Device.html
-[ptx-attention]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/flash_attention_4.rs
+[flash-attention-4]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/flash_attention_4.rs

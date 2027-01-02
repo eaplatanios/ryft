@@ -967,13 +967,21 @@ allocations for you. The example introduces roles, transaction barriers and tens
 how to [inspect and tune][ptx-tuning] a kernel and lists the [limits][ptx-limits] of the module and what it does not
 check.
 
-The [FlashAttention-4 tour][ptx-attention] supplies three verified portable kernels to
+The [FlashAttention-4 tour][flash-attention-4] supplies three verified portable kernels to
 [`ptx::attention`][ptx-schedules]. `Workload::lower` checks the definitions against the selected schedule. Inspect
 `LoweredPass::programs` before calling `assemble` to build those same programs. `Kernels::run` runs one pass.
 For repeated measurements, use `Kernels::prepare` and capture the graph once. Execution requires trusted assembler
 output and exclusive use of the stream. The tour derives the gradients by default. Add `-- --compare` to compare
 the emitted PTX with explicit gradients on either target. The `ptx` feature of `ryft` includes this support.
 With `ryft-cuda` alone, also enable `kernels`.
+
+From a Ryft checkout, inspect the handwritten PTX control with the following command. Set `FORMULAS=derived`
+to use the tour's pullbacks. The [benchmark guide][attention-benchmark] covers shared inputs, padding on B200,
+the two GPU schedules and how to measure a graph replay.
+
+```sh
+cargo bench --locked -p ryft-cuda --features ptx,kernels --bench flash_attention_4_benchmark
+```
 
 The schedules adapt FlashAttention-4 4.0.0b45. See the
 [BSD 3-Clause license](src/kernels/ptx/attention/LICENSE-FLASH-ATTENTION-4)
@@ -1073,7 +1081,8 @@ RYFT_TEST_EXECUTION_PLATFORM=cuda-13 RYFT_PJRT_RUN_CUTILE_KERNELS=1 \
 [lib]: https://docs.rs/crate/ryft-cuda/latest/source/src/lib.rs
 [mxfp8]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/mxfp8.rs
 [mxfp8-source]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/mxfp8.cu
-[ptx-attention]: https://docs.rs/crate/ryft/latest/source/examples/kernels/flash_attention_4.rs
+[attention-benchmark]: https://platanios.ai/ryft/kernels/flash-attention-4.html
+[flash-attention-4]: https://docs.rs/crate/ryft/latest/source/examples/kernels/flash_attention_4.rs
 [ptx-device]: https://docs.rs/ryft-cuda/latest/ryft_cuda/kernels/ptx/struct.Device.html
 [ptx-schedules]: https://docs.rs/ryft-cuda/latest/ryft_cuda/kernels/ptx/attention/index.html
 [ptx-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/ptx_matrix_product.rs

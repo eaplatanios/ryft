@@ -6451,7 +6451,7 @@ mod tests {
 
     /// Follows one thread through an emitted module. Addresses are relative to the shared allocation of the block and
     /// to the first tensor memory column.
-    struct Thread<'o, 'c, 't> {
+    pub(super) struct Thread<'o, 'c, 't> {
         /// Block rank within the cluster.
         rank: usize,
 
@@ -6471,7 +6471,11 @@ mod tests {
         pending: Vec<Tcgen05WaitKind>,
 
         /// Synchronization events in program order.
-        sites: Vec<Site>,
+        pub(super) sites: Vec<Site>,
+
+        /// Source of each [`Site::Copy`], as the slot of the global buffer and the byte offset there. It is [`None`]
+        /// for a copy with a descriptor.
+        pub(super) sources: Vec<Option<[usize; 2]>>,
     }
 
     impl<'o, 'c, 't> Thread<'o, 'c, 't> {
@@ -6498,6 +6502,11 @@ mod tests {
                 | "llvm.ptrtoint"
                 | "memref.extract_aligned_pointer_as_index" => input(0)?,
                 "memref.view" => input(0).unwrap_or(0) + input(1)?,
+                "builtin.unrealized_conversion_cast" => {
+                    // The slot of a global buffer takes the place of the block in an address.
+                    let slot = operation.integer_attribute("mosaic_gpu.from_kernel_arg_idx").ok()?.signless_value();
+                    (slot as usize + 1) << Self::MAPPED
+                }
                 "nvvm.mapa" => input(0)? + ((input(1)? + 1) << Self::MAPPED),
                 "llvm.call_intrinsic"
                     if operation.string_attribute("intrin").unwrap().string().as_str()
@@ -6651,6 +6660,7 @@ mod tests {
                 "nvvm.cp.async.bulk.shared.cluster.global" => {
                     let [_, destination] = self.locate(operand(0));
                     self.sites.push(Site::Copy { barrier: self.barrier(operand(2)), destination });
+                    self.sources.push(Some(self.locate(operand(1))));
                 }
                 "nvvm.cp.async.bulk.tensor.shared.cluster.global" => {
                     let [_, destination] = self.locate(operand(0));
@@ -6660,6 +6670,7 @@ mod tests {
                     assert_eq!(slot.len(), 1);
                     let barrier = self.barrier(operand(slot.start));
                     self.sites.push(Site::Copy { barrier, destination });
+                    self.sources.push(None);
                 }
                 "nvvm.cp.async.bulk.shared.cluster.shared.cta" => {
                     self.sites.push(Site::Exchange {
@@ -6772,6 +6783,19 @@ mod tests {
         slots: &'o [u8],
         limit: Option<(ValueRef<'o, 'c, 't>, usize)>,
     ) -> Vec<Site> {
+        run_thread(body, operations, rank, index, barriers, slots, limit).sites
+    }
+
+    /// Follows one thread like [`thread_sites`] and also returns the sources of its copies.
+    pub(super) fn run_thread<'o, 'c, 't>(
+        body: BlockRef<'o, 'c, 't>,
+        operations: &[OperationRef<'o, 'c, 't>],
+        rank: usize,
+        index: usize,
+        barriers: usize,
+        slots: &'o [u8],
+        limit: Option<(ValueRef<'o, 'c, 't>, usize)>,
+    ) -> Thread<'o, 'c, 't> {
         let mut values = vec![(body.argument(0).unwrap().as_ref(), rank), (body.argument(3).unwrap().as_ref(), index)];
         // The block IDs above are ranks within the first cluster. Bind its program coordinate as well so a predicate
         // combining an issuer election and a masked tile can be evaluated.
@@ -6779,12 +6803,13 @@ mod tests {
             values.push((cluster.as_ref(), 0));
         }
         values.extend(limit);
-        let mut thread = Thread { rank, index, barriers, slots, values, pending: Vec::new(), sites: Vec::new() };
+        let (pending, sites, sources) = (Vec::new(), Vec::new(), Vec::new());
+        let mut thread = Thread { rank, index, barriers, slots, values, pending, sites, sources };
         for &operation in operations {
             thread.run(operation);
         }
 
-        thread.sites
+        thread
     }
 
     /// Evaluates one integer expression with the supplied values for block arguments and loaded data.
@@ -6792,8 +6817,8 @@ mod tests {
         value: ValueRef<'o, 'c, 't>,
         values: Vec<(ValueRef<'o, 'c, 't>, usize)>,
     ) -> usize {
-        let thread =
-            Thread { rank: 0, index: 0, barriers: 0, slots: &[], values, pending: Vec::new(), sites: Vec::new() };
+        let (pending, sites, sources) = (Vec::new(), Vec::new(), Vec::new());
+        let thread = Thread { rank: 0, index: 0, barriers: 0, slots: &[], values, pending, sites, sources };
         thread.evaluate(value).unwrap()
     }
 
@@ -11419,7 +11444,8 @@ mod tests {
                     assert_eq!(applied("product_pipeline").as_deref(), Some(instruction), "{name}");
                     assert_eq!(applied("shared_bytes"), Some(bytes.to_string()), "{name}");
                     assert_eq!(applied("thread_roles").as_ref(), Some(roles), "{name}");
-                    assert_eq!(settings.get("schedule_fallback"), None, "{name}");
+                    let halves = applied("product_order").is_some_and(|order| order.contains("halves"));
+                    assert_eq!(settings.contains_key("schedule_fallback"), halves, "{name}");
 
                     // `tree_attention` has a projection and an update. The others have one product each.
                     let values = |prefix: &str| {

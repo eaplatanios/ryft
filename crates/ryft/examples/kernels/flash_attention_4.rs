@@ -45,7 +45,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         _ => return Err("usage: kernels_flash_attention_4 [--compare]".into()),
     };
     if env::var_os("CASE").is_some() {
-        return Err("for file inputs use `--example kernels_ptx_attention` with `CASE`".into());
+        return Err("for file inputs set `CASE` and run `cargo bench -p ryft-cuda --features ptx,kernels \
+             --bench flash_attention_4_benchmark`"
+            .into());
     }
     check_gradients(Derivation::Derived)?;
     if compare {
