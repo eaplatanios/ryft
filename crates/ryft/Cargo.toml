@@ -162,6 +162,11 @@ path = "examples/kernels/cutile.rs"
 required-features = ["cutile"]
 
 [[example]]
+name = "kernels_flash_attention_4"
+path = "examples/kernels/flash_attention_4.rs"
+required-features = ["ptx"]
+
+[[example]]
 name = "kernels_grouped"
 path = "examples/kernels/grouped.rs"
 required-features = ["models", "mosaic"]

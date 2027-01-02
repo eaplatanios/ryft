@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Added `kernels_flash_attention_4`, a single-file tour of causal attention. It checks the output, log normalizers and
+  three gradients against an `f64` reference and can compare the PTX of derived and explicit gradients on both GPUs.
+
 ### Changed
 
 - The PTX attention example now supplies its portable definitions to `cuda::kernels::ptx::attention`. It shares

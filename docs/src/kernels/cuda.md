@@ -340,22 +340,27 @@ after synchronization. To investigate register pressure, compare the request in 
 
 ### Comparing Two Schedules for Attention
 
-The [grouped-query attention example][ptx-attention] computes attention and its pullback. Run it from the checkout with
-the same driver and assembler requirements as above for GPU execution. On a host without a GPU, the following command
-still writes annotated PTX for three sequence lengths to `ptx-spark/`.
+The [single-file FlashAttention-4 tour][ptx-attention] starts with four query rows on the CPU. Follow query 4
+as it visits key 4 and then keys 0 through 3. The program checks the output, log normalizers and three gradients
+against an independent `f64` calculation. Each relative error must be below 0.02.
+
+Use `--compare` to check whether the explicit and derived gradients produce identical PTX for the row statistics
+and backward kernels. The following command also writes the derived PTX with Rust source locations for all three
+sequence lengths to `ptx-spark/`. These checks work without CUDA.
 
 ```sh
-TARGET=sm_121 PTX=ptx-spark FORMULAS=derived \
+TARGET=sm_121 PTX=ptx-spark \
   cargo run --locked --release -p ryft --no-default-features --features ptx \
-  --example kernels_ptx_attention
+  --example kernels_flash_attention_4 -- --compare
 ```
 
 Repeat with `TARGET=sm_100a PTX=ptx-b200` and compare the forward passes. The DGX Spark (`sm_121`) uses `RegisterMatrix`
-to keep products in the registers of a warp. Only the B200 target supports `MatrixProduct` with tensor memory. Look for
-the `tcgen05` instructions there. On a matching GPU the example also replays a CUDA graph for the shortest sequence.
+to keep products in the registers of a warp. Look for `mma.sync` there and `tcgen05` on B200, which uses tensor
+memory. On a matching GPU with `ptxas`, the tour warms up the graph for the shortest sequence and reports the host
+time of one synchronized replay. For the file-based benchmark, use `--example kernels_ptx_attention` with `CASE`.
 
-With `FORMULAS=derived`, automatic differentiation supplies the gradient of one tile and the pullback of the final
-division. [`Elementwise`](../api/ryft_cuda/kernels/ptx/struct.Elementwise.html) extracts elementwise formulas from
+Automatic differentiation supplies the gradient of one tile and the pullback of the final division.
+[`Elementwise`](../api/ryft_cuda/kernels/ptx/struct.Elementwise.html) extracts elementwise formulas from
 verified portable definitions. The example hands its forward, row statistics and backward definitions to
 [`attention::Workload::lower`](../api/ryft_cuda/kernels/ptx/attention/struct.Workload.html#method.lower).
 Both schedules can use the same formulas while choosing their own warps, copies and barriers. A mismatch reports
@@ -384,4 +389,4 @@ cargo run --locked -p ryft --features cutile,cuda-13 --example kernels_cutile
 [ptx-square]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#ptx-kernels
 [ptx-gram]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/ptx_matrix_product.rs
 [ptx-device]: ../api/ryft_cuda/kernels/ptx/struct.Device.html
-[ptx-attention]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/ptx_attention/main.rs
+[ptx-attention]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/flash_attention_4.rs

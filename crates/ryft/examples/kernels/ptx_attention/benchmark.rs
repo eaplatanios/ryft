@@ -91,6 +91,7 @@ use ryft::cuda::{CudaKernelLauncher, CudaVersion};
 use sha2::{Digest, Sha256};
 
 use super::compiler::Formulas;
+pub(super) use super::flash_attention_4::synthetic;
 
 /// Names of the input files.
 const INPUTS: [(Array, &str); 4] =
@@ -336,21 +337,6 @@ fn sample(workload: &Workload, array: Array, bytes: &[u8]) -> Vec<u8> {
     tokens
         .flat_map(|token| [&token[..group_bytes], &token[token.len() - group_bytes..]].concat())
         .collect()
-}
-
-/// Returns reproducible `BF16` values with magnitudes between 2⁻⁷ and 2.
-pub(super) fn synthetic(count: usize, seed: u32) -> Vec<u8> {
-    let mut state = 0x9e37_79b9 ^ (seed + 1);
-    let values = (0..count).flat_map(|_| {
-        // This is the 32-bit xorshift generator of Marsaglia.
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        let (sign, exponent, fraction) = (state >> 31, 120 + (state >> 8) % 8, state & 0x7f);
-        ((sign << 15 | exponent << 7 | fraction) as u16).to_le_bytes()
-    });
-
-    values.collect()
 }
 
 #[cfg(test)]

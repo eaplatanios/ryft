@@ -1,5 +1,6 @@
-//! Compute grouped-query attention and its pullback on B200 and DGX Spark with kernels written at the level of PTX
-//! instructions.
+//! Benchmark grouped-query attention and its pullback on B200 and DGX Spark. For a guided introduction, run
+//! `--example kernels_flash_attention_4`. This benchmark reuses its causal definitions and adds padding, a
+//! handwritten PTX control and a protocol for exchanging inputs and results with other implementations.
 //!
 //! # Terms
 //!
@@ -53,7 +54,7 @@
 //! # The Kernels
 //!
 //! The schedules in [`ryft::cuda::kernels::ptx::attention`] adapt FlashAttention-4 4.0.0b45.
-//! See `LICENSE-FLASH-ATTENTION-4` and `DIFFERENCES-FLASH-ATTENTION-4.md` for attribution and changes.
+//! See `LICENSE-FLASH-ATTENTION-4` here and `DIFFERENCES-FLASH-ATTENTION-4.md` alongside the schedules in `ryft-cuda`.
 //!
 //! [`ryft::cuda::kernels::ptx`] records a kernel instruction by instruction while a Rust function runs. The program is
 //! then checked, converted to PTX and assembled by `ptxas`. In the large kernels, the warps of a block have different
@@ -61,7 +62,7 @@
 //! this then overlaps, so the tensor cores rarely wait. Most of the code makes sure that no role uses data too early.
 //!
 //! The main line of this guide is attention with a causal mask on B200, in which each token attends to itself and to
-//! earlier tokens. Start with `definitions.rs` in this example. `tile_gradients` derives the backward formulas.
+//! earlier tokens. Start in `../flash_attention_4.rs`. `tile_gradients` derives the backward formulas there.
 //! Then follow [`compiler::Formulas::lower`] into [`Workload::lower`]. The example keeps the reference in `graph.rs`
 //! and the file and timing protocol in `benchmark.rs`.
 //!
@@ -233,8 +234,8 @@
 //! These are the places to change for another formula, mask, tile or pipeline on B200, and the checks that find
 //! mistakes.
 //!
-//! **A formula.** This example divides the scores by the square root of 128, i.e. it multiplies them by
-//! `c = 0.088388346`. These lines of `definitions` change, where `c` stands for the number:
+//! **A formula.** To divide the scores by the square root of 128, set `c = 0.088388346` in these expressions.
+//! Change `padded_attention` in `definitions.rs` and the other functions in `../flash_attention_4.rs`.
 //!
 //! | Function                                | New Code                                                               |
 //! | --------------------------------------- | ---------------------------------------------------------------------- |
@@ -253,8 +254,8 @@
 //! The references in the tests are separate. Divide the scores there, and multiply the cotangents of the scores:
 //!
 //! - `graph`: `attention`
-//! - `definitions`: `reference` and `test_definitions_registers_values`. The logarithm in `small_attention` changes
-//!   like the one in `grouped_attention`.
+//! - Change `reference` in `flash_attention_4` and `test_definitions_registers_values` in `definitions`. The
+//!   logarithm in `small_attention` changes like the one in `grouped_attention`.
 //! - `forward` and `backward`: `check_program`. On a GPU, `test_program_on_device` of `forward` then needs larger
 //!   queries, because no row would change its shift otherwise. `check_exact_program` of `backward` has to round the
 //!   cotangents of the scores, which are no longer exact.
@@ -332,19 +333,23 @@
 mod benchmark;
 mod compiler;
 mod definitions;
+// Keep the benchmark and the standalone tour on the same causal kernels.
+#[path = "../flash_attention_4.rs"]
+#[allow(dead_code)]
+mod flash_attention_4;
 #[cfg(test)]
 mod graph;
 
-use std::env;
 use std::error::Error;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::{env, fs};
 
 use ryft::cuda::kernels::ptx::attention::{Kernel, Workload};
 use ryft::cuda::kernels::ptx::{Assembler, Device, Target, VerifiedProgram};
 
 use benchmark::Protocol;
+use flash_attention_4::{parse_target, write_ptx};
 
 fn main() -> ExitCode {
     match run() {
@@ -384,7 +389,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         for (kernel, program) in pass.programs() {
             print_resources(kernel, &workload, program);
             if let Some(folder) = &folder {
-                write_ptx(folder, &workload, program)?;
+                fs::create_dir_all(folder)?;
+                write_ptx(folder, program.signature().name(), tokens, &program.emit(None)?)?;
             }
         }
         Ok((pass, duration))
@@ -409,17 +415,6 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
 }
 
-/// Returns the target with the given name in PTX.
-///
-/// # Errors
-///
-/// Returns an error if the example has no kernels for the target.
-fn parse_target(name: &str) -> Result<Target, String> {
-    let targets = [Target::Sm100a, Target::Sm121];
-    let error = || format!("`TARGET` must be `sm_100a` or `sm_121`, got `{name}`");
-    targets.into_iter().find(|target| target.name() == name).ok_or_else(error)
-}
-
 /// Prints what the launch of a checked kernel provides.
 fn print_resources(kernel: Kernel, workload: &Workload, program: &VerifiedProgram) {
     let (resources, [columns, rows, _]) = (program.resources(), kernel.grid(workload));
@@ -433,23 +428,6 @@ fn print_resources(kernel: Kernel, workload: &Workload, program: &VerifiedProgra
         resources.shared_bytes(),
         program.ptx_version(),
     );
-}
-
-/// Writes the PTX of a kernel to `<name>-<tokens>.ptx`. The comment behind a line names the Rust call that recorded it.
-///
-/// # Errors
-///
-/// Returns an error if the kernel has no PTX form or if the file cannot be written.
-fn write_ptx(folder: &Path, workload: &Workload, program: &VerifiedProgram) -> Result<(), Box<dyn Error>> {
-    let ptx = program.emit(None)?;
-    let lines = ptx.text().lines().zip(1..).map(|(text, line)| match ptx.origin(line) {
-        Some(origin) => format!("{} // {}\n", text, origin.location()),
-        None => format!("{text}\n"),
-    });
-
-    let name = format!("{}-{}.ptx", program.signature().name(), workload.tokens());
-    fs::create_dir_all(folder)?;
-    Ok(fs::write(folder.join(name), lines.collect::<String>())?)
 }
 
 #[cfg(test)]

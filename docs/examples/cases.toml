@@ -3270,6 +3270,13 @@ environment = """\
   `RYFT_CUTILE_TILEIRAS`"""
 
 [[cases]]
+id = "example-kernels-flash-attention-4"
+owner = "ryft"
+example = "kernels_flash_attention_4"
+group = "host"
+check = "run"
+
+[[cases]]
 id = "example-kernels-grouped"
 owner = "ryft"
 example = "kernels_grouped"

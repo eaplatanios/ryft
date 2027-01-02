@@ -38,7 +38,7 @@
 //!
 //! This prints the PTX of a complete pass for DGX Spark. [`Workload::lower`] returns the same type for three portable
 //! kernels, whose parameters have the types of [`Workload::forward_inputs`], [`Workload::statistics_inputs`] and
-//! [`Workload::backward_inputs`]. The `kernels_ptx_attention` example of Ryft defines them.
+//! [`Workload::backward_inputs`]. The `kernels_flash_attention_4` tour defines them.
 //!
 //! ```
 //! # use ryft_cuda::kernels::ptx::Target;
