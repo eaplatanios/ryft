@@ -98,26 +98,21 @@
 //! With one feature more, the rate drops to 1.22 PFLOP/s because the last round is mostly idle. Small products spend
 //! most of their time on the launch and the first loads (e.g., 0.05 PFLOP/s for 1,024 samples and features).
 
-#[path = "ptx_device.rs"]
-mod device;
-
 use std::array::from_fn;
 use std::error::Error;
 use std::iter::repeat;
 use std::time::Instant;
 
 use ryft::cuda::kernels::ptx::{
-    Assembler, Axis, BF16, Carried, Cursor, Error as KernelError, Global, KernelBuilder, KernelSignature, MatrixOrder,
-    MatrixProduct, NamedBarrier, Pipeline, Pointer, Program, Shared, SharedMatrix, SharedMatrixLayout, SpecialRegister,
-    Target, TensorColumns, TensorCoreGroup, TensorFence, TensorMemory, TensorTiles, TransactionBarriers, Value,
-    VerifiedProgram, WarpLayout,
+    Assembler, Axis, BF16, Carried, Cursor, Device, Error as KernelError, Global, KernelBuilder, KernelSignature,
+    MatrixOrder, MatrixProduct, NamedBarrier, Pipeline, Pointer, Program, Shared, SharedMatrix, SharedMatrixLayout,
+    SpecialRegister, Target, TensorColumns, TensorCoreGroup, TensorFence, TensorMemory, TensorTiles,
+    TransactionBarriers, Value, VerifiedProgram, WarpLayout,
 };
 use ryft::cuda::{
     CudaDevicePointer, CudaKernelLaunch, CudaKernelLauncher, CudaScalarType, CudaTensorMapL2Promotion,
     CudaTensorMapLayout, CudaTensorMapSwizzle, CudaVersion,
 };
-
-use device::{Device, NoDevice};
 
 /// Processors of a B200, each of which holds one block.
 const PROCESSORS: u32 = 148;
@@ -700,11 +695,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!("The kernel did not run because it needs a B200");
             return Ok(());
         }
-        Err(error) if error.is::<NoDevice>() => {
+        Err(error) if error.is_unavailable() => {
             println!("The kernel did not run because {error}");
             return Ok(());
         }
-        Err(error) => return Err(error),
+        Err(error) => return Err(error.into()),
     };
 
     let shape = Shape::new(1000, 777)?;

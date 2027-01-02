@@ -24,12 +24,17 @@
 
 use std::array::from_fn;
 
-use ryft::cuda::kernels::ptx::{
-    Axis, BF16, Coordinate, Error, KernelSignature, Pair, Program, Rounding, SpecialRegister, Value, WarpLayout,
+use crate::kernels::ptx::attention::workload::{
+    Array, Arrays, CHANNELS, ProductMemory, TILE_ROWS, TILE_VALUES, Workload,
 };
-use ryft::cuda::{CudaKernelArgument, CudaTensorMapSwizzle};
-
-use super::workload::{Array, Arrays, CHANNELS, ProductMemory, TILE_ROWS, TILE_VALUES, Workload};
+use crate::kernels::ptx::errors::Error;
+use crate::kernels::ptx::instructions::registers::{Axis, SpecialRegister};
+use crate::kernels::ptx::programs::Program;
+use crate::kernels::ptx::roles::WarpLayout;
+use crate::kernels::ptx::signatures::KernelSignature;
+use crate::kernels::ptx::types::{BF16, Pair, Rounding};
+use crate::kernels::ptx::values::{Coordinate, Value};
+use crate::{CudaKernelArgument, CudaTensorMapSwizzle};
 
 /// Number of threads that share one row while they write the array. Each of them holds eight consecutive values.
 const ROW_THREADS: u32 = 16;
@@ -77,7 +82,7 @@ pub(super) trait ConversionFormulas {
     fn cotangent<'k>(&self, sum: Value<'k, f32>) -> Value<'k, f32>;
 }
 
-/// Formula for scores without a scale, which `main` explains. A sum is then already the cotangent.
+/// With a score scale of one, the accumulated sum is already the cotangent.
 struct FlashAttention;
 
 impl ConversionFormulas for FlashAttention {
@@ -101,8 +106,8 @@ pub(super) enum TileOrder {
     Pair,
 
     /// On DGX Spark, the product instruction `mma.sync` leaves its result in the registers of a warp. The warps add
-    /// these registers as they are, to 64 rows at a time. Every thread holds two
-    /// neighboring columns of the rows `r` and `r + 8`, and each of these four values goes to its own 256 values.
+    /// these registers as they are, to 64 rows at a time. Every thread holds two neighboring columns of the rows `r`
+    /// and `r + 8`, and each of these four values goes to its own 256 values.
     Fragment,
 }
 
@@ -240,10 +245,9 @@ pub(super) fn schedule(
 
 #[cfg(test)]
 mod tests {
-    use ryft::cuda::kernels::ptx::Target;
-
-    use crate::graph::Kernel;
-    use crate::tests::{float_bytes, launch};
+    use crate::kernels::ptx::attention::graph::Kernel;
+    use crate::kernels::ptx::attention::tests::{float_bytes, launch};
+    use crate::kernels::ptx::targets::Target;
 
     use super::*;
 
@@ -255,6 +259,7 @@ mod tests {
             TileOrder::Pair => (2, 16, 2, 64),
             TileOrder::Fragment => return fragment_positions(),
         };
+
         let mut positions = Vec::new();
         for half in 0..halves {
             for group in 0..groups {
@@ -267,6 +272,7 @@ mod tests {
                 }
             }
         }
+
         positions
     }
 
@@ -280,6 +286,7 @@ mod tests {
             let column = digit(128, 2) * 64 + digit(1024, 8) * 8 + digit(1, 4) * 2 + digit(256, 2);
             positions.push((row, column));
         }
+
         positions
     }
 
@@ -300,6 +307,7 @@ mod tests {
             // Clearing one bit of the exponent excludes infinities and values that are not numbers.
             f32::from_bits(if bits >> 23 & 0xff == 0xff { bits & !(1 << 23) } else { bits })
         });
+
         values.collect()
     }
 
@@ -321,7 +329,7 @@ mod tests {
         let (positions, heads) = (positions(order), workload.shape(cotangent)[1]);
         let tiles = workload.shape(accumulator)[1] / TILE_VALUES;
         let mut expected = vec![0; result.len() / 2];
-        for (index, tile_values) in values.chunks_exact(TILE_VALUES as usize).enumerate() {
+        for (index, tile_values) in values.as_chunks::<{ TILE_VALUES as usize }>().0.iter().enumerate() {
             let (row_head, tile) = (index as u32 / tiles, index as u32 % tiles);
             for ((row, column), value) in positions.iter().zip(tile_values) {
                 let row = tile * TILE_ROWS + row;
@@ -329,6 +337,7 @@ mod tests {
                 expected[((token * heads + head) * CHANNELS + column) as usize] = round(*value);
             }
         }
+
         let expected = expected.into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
         assert!(result == expected, "`{cotangent:?}` differs for {workload:?}");
     }
@@ -341,6 +350,7 @@ mod tests {
                 let offset: u32 = order.row_offset(row);
                 offset + order.column_offset(column)
             });
+
             assert!(offsets.eq(0..TILE_VALUES), "{order:?}");
         }
     }
@@ -359,12 +369,11 @@ mod tests {
     #[test]
     #[ignore = "requires a B200 GPU and `ptxas`"]
     fn test_query_program_on_device() {
-        let arrays = [Array::QueryAccumulator, Array::QueryCotangent];
         for tokens in [256, 768, 2048, 8192, 32768] {
             for pack_factor in [1, 2] {
                 let workload = Workload::new(tokens, 32, 8, 128).unwrap().with_pack_factor(pack_factor).unwrap();
                 let kernel = Kernel::PostprocessQuery;
-                check_program(workload, kernel, query_arguments, arrays, TileOrder::Pair, pack_factor);
+                check_program(workload, kernel, query_arguments, QUERY_ARRAYS, TileOrder::Pair, pack_factor);
             }
         }
     }
@@ -385,8 +394,8 @@ mod tests {
         for (tokens, key_value_heads) in [(256, 1), (768, 2), (2048, 8), (8192, 8), (32768, 8)] {
             let workload = Workload::new(tokens, 4 * key_value_heads, key_value_heads, 128).unwrap();
             let kernel = Kernel::PostprocessKeyValue;
-            let arrays = [Array::KeyAccumulator, Array::KeyCotangent];
-            check_program(workload, kernel, key_arguments, arrays, TileOrder::Block, 1);
+            check_program(workload, kernel, key_arguments, KEY_ARRAYS, TileOrder::Block, 1);
+
             let arrays = [Array::ValueAccumulator, Array::ValueCotangent];
             check_program(workload, kernel, value_arguments, arrays, TileOrder::Block, 1);
         }

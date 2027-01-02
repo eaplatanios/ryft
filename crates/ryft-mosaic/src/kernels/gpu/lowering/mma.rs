@@ -62,7 +62,7 @@
 //!
 //!   | Matrix          | Memory Rows | Memory Columns | Bytes per Row of a Group                          |
 //!   | --------------- | ----------- | -------------- | ------------------------------------------------- |
-//!   | Left, `[64, K]` | Output rows | Contraction    | Largest of 128, 64 and 32 that divides `2 * K`    |
+//!   | Left, `[M, K]`  | Output rows | Contraction    | Largest of 128, 64 and 32 that divides `2 * K`    |
 //!   | Right, `[K, N]` | Contraction | Output columns | Largest of 128, 64 and 32 that divides `2 * N`    |
 //!
 //! The pattern of a 128-byte swizzle repeats every 1,024 bytes, so these buffers are aligned to 1,024 bytes instead of
@@ -106,8 +106,10 @@
 //! rows 7 and 15    28  28  29  29  30  30  31  31
 //! ```
 //!
-//! A warp product computes one such tile at a time. A WGMMA product computes 64 rows at once. Each of the four warps
-//! owns 16 consecutive rows across all `N` columns, so each thread holds `N / 2` accumulator registers.
+//! A warp product computes one such tile at a time. A WGMMA instruction computes 64 rows at once. Each of the four
+//! warps owns 16 consecutive rows across all `N` columns, so each thread holds `N / 2` accumulator registers. A product
+//! with a larger multiple of 64 rows repeats the instructions for every 64 rows, one after another, with the same
+//! registers.
 //!
 //! [`Mma::Warp`]: crate::kernels::gpu::Mma::Warp
 //! [`Mma::Wgmma`]: crate::kernels::gpu::Mma::Wgmma
@@ -121,9 +123,11 @@ use ryft_core::{
     Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayReferenceTransform, ArraySliceAxis, ArrayType, AtomId,
     DataType, DotOperation, InstructionId, Operation as CoreOperation, RegionRef, ScaledDotOperation, ValueId,
 };
-use ryft_kernels::{KernelOperation, VerifiedKernel};
-use ryft_mlir::dialects::{arith, llvm, memref, nvvm, scf};
-use ryft_mlir::{Attribute, Block, DetachedBlock, Operation as MlirOperation, Type, Value};
+use ryft_kernels::{KernelExtension, KernelOperation, VerifiedKernel};
+use ryft_mlir::dialects::builtin::VectorTypeDimension;
+use ryft_mlir::dialects::vector::{BitCastArguments, BroadcastArguments};
+use ryft_mlir::dialects::{arith, llvm, memref, nvvm, scf, vector};
+use ryft_mlir::{Attribute, AttributeRef, Block, DetachedBlock, Operation as MlirOperation, Type, TypeRef, Value};
 
 use crate::kernels::gpu::lowering::memory::TmaLoad;
 use crate::kernels::gpu::lowering::module::element_type;
@@ -142,7 +146,19 @@ use crate::kernels::gpu::{Error, Launch, Options, wgmma_issue_width};
 pub(super) const MAX_DESCRIPTOR_STRIDE: usize = (1 << 14) - 1;
 
 /// Each `mma.sync.m16n8k16` fragment spans this many rows. Only a partial fragment predicates row accesses.
-const WARP_ROWS: usize = 16;
+pub(super) const WARP_ROWS: usize = 16;
+
+/// Number of output rows of every WGMMA instruction. A larger product repeats the instructions for each 64 rows.
+const WGMMA_ROWS: usize = 64;
+
+/// 32-bit registers that one thread can address.
+const THREAD_REGISTERS: usize = 255;
+
+/// 32-bit registers of a streaming multiprocessor, which all threads of a block share.
+const BLOCK_REGISTERS: usize = 65_536;
+
+/// Number of threads to which `ptxas` rounds up the size of a block before it divides [`BLOCK_REGISTERS`].
+const REGISTER_THREADS: usize = 128;
 
 pub(super) fn partial_warp(output: &ArrayType) -> bool {
     matches!(output.static_dimensions().as_deref(), Some([rows, _]) if (1..WARP_ROWS).contains(rows))
@@ -167,8 +183,8 @@ pub(super) fn matrix_axes(operation: &DotOperation) -> Option<[usize; 2]> {
 ///
 /// The block must consist of whole warps, `K` must be a positive multiple of 16 and `N` a positive multiple of 8.
 /// A short matrix can fill a single 16-row fragment. Larger matrices require complete fragments. Both inputs must be
-/// `BF16` matrices with default precision and explicit `F32` accumulation. Threads read either contracting axis
-/// directly into registers, so transposed inputs need no shared packing buffers.
+/// `F16` or both `BF16` matrices with default precision and explicit `F32` accumulation. Threads read either
+/// contracting axis directly into registers, so transposed inputs need no shared packing buffers.
 pub(super) fn validate_warp(
     launch: Launch,
     operation: &DotOperation,
@@ -183,18 +199,67 @@ pub(super) fn validate_warp(
     {
         return Err(Error::Unsupported {
             operation: operation.name(),
-            reason: "`mma.sync` requires whole warps and a `BF16` matrix product with explicit `F32` accumulation \
-                     and positive M, N and K. M must be at most 16 or divisible by 16, N divisible by 8 and K \
-                     divisible by 16"
+            reason: "`mma.sync` requires whole warps and a product of two `F16` or two `BF16` matrices with explicit \
+                     `F32` accumulation and positive M, N and K. M must be at most 16 or divisible by 16, N \
+                     divisible by 8 and K divisible by 16"
                 .to_owned(),
         });
     }
     Ok(())
 }
 
+/// Returns the largest number of registers that `ptxas` gives each thread of a block with `threads` threads.
+///
+/// The allocation is a multiple of eight. For example, `ptxas` 13.0 spills beyond 168 registers with 288 threads, which
+/// is the share of a block with 384 threads.
+pub(super) fn register_limit(threads: usize) -> usize {
+    let share = BLOCK_REGISTERS / threads.next_multiple_of(REGISTER_THREADS);
+    (share / 8 * 8).min(THREAD_REGISTERS)
+}
+
+/// Returns the largest number of 32-bit registers that the results in the body of a product loop need at once.
+///
+/// A result counts from the instruction that computes it through the last one that reads it. If that last one is a
+/// store or another instruction whose output needs no registers, the result counts until the end of the body, because
+/// the thread can write it after all other operations. A result that only the body returns, e.g., the next value of a
+/// scalar in the loop state, counts only at the instruction that computes it. The caller adds the loop state, which is
+/// live in the whole body, and the registers that no result accounts for.
+///
+/// # Parameters
+///
+///   - `body`: Body of the loop.
+///   - `registers`: Returns the registers that a thread needs for the output of the instruction with the given index,
+///     followed by the additional ones that it needs only while it computes that output. Returns `None` if a thread
+///     does not keep the output in registers.
+pub(super) fn peak_registers<Extension: KernelExtension>(
+    body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    registers: impl Fn(usize, AtomId) -> Option<[usize; 2]>,
+) -> usize {
+    let mut last = vec![0; body.atoms().len()];
+    for (index, instruction) in body.instructions().iter().enumerate() {
+        for input in instruction.inputs() {
+            last[input.index()] = index;
+        }
+    }
+
+    let mut live = 0;
+    let mut peak = 0;
+    let mut ending = vec![0; body.instructions().len()];
+    for (index, instruction) in body.instructions().iter().enumerate() {
+        let Some(&output) = instruction.outputs().first() else { continue };
+        let Some([size, temporary]) = registers(index, output) else { continue };
+        live += size;
+        ending[last[output.index()].max(index)] += size;
+        peak = peak.max(live + temporary);
+        live -= ending[index];
+    }
+
+    peak
+}
+
 impl<'c, 't> Lowering<'c, 't> {
-    /// Loads two 16-bit elements and packs them into one 32-bit register, either a `BF16` input of `mma.sync` or an
-    /// `F16` accumulator of WGMMA.
+    /// Loads two 16-bit elements and packs them into one 32-bit register, either an input of `mma.sync` or an `F16`
+    /// accumulator of WGMMA.
     ///
     /// The element at flat index `first` occupies the low half of the register and the element at `first + stride`
     /// the high half. An input packs adjacent elements along the contracting axis, whose stride is either one or
@@ -207,20 +272,102 @@ impl<'c, 't> Lowering<'c, 't> {
         stride: KernelValue<'c, 't>,
     ) -> Result<KernelValue<'c, 't>, Error> {
         let second = append(block, arith::addi(first, stride, self.location)?)?;
-        let mut load = |index| {
-            let value = self.load(block, buffer, index)?;
-            let bits =
-                append(block, arith::bitcast(value, self.mlir_context.signless_integer_type(16), self.location)?)?;
-            append(block, arith::extui(bits, self.mlir_context.signless_integer_type(32), self.location)?)
-        };
-        let low = load(first)?;
-        let high = load(second)?;
+        let low = self.load(block, buffer, first)?;
+        let low = self.extend_half(block, low)?;
+        let high = self.load(block, buffer, second)?;
+        let high = self.extend_half(block, high)?;
+        self.join_halves(block, low, high)
+    }
+
+    /// Returns the bits of a 16-bit floating-point value in the lower half of a 32-bit integer.
+    fn extend_half(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        value: KernelValue<'c, 't>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let bits = append(block, arith::bitcast(value, self.mlir_context.signless_integer_type(16), self.location)?)?;
+        append(block, arith::extui(bits, self.mlir_context.signless_integer_type(32), self.location)?)
+    }
+
+    /// Joins two results of [`Self::extend_half`] in one register.
+    fn join_halves(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        low: KernelValue<'c, 't>,
+        high: KernelValue<'c, 't>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
         let shift = self.integer(block, 32, 16)?;
         let high = append(block, arith::shli(high, shift, self.location)?)?;
         append(block, arith::ori(low, high, self.location)?)
     }
 
-    /// Emits a `BF16` matrix product that accumulates in `F32` registers, one 16-by-8 output tile per warp at a time.
+    /// Joins two 16-bit values of `data_type` that follow each other along the contraction in one input register of
+    /// [`Self::warp_product`].
+    pub(super) fn warp_input(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        data_type: DataType,
+        [low, high]: [KernelValue<'c, 't>; 2],
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let low = self.extend_half(block, low)?;
+        let high = self.extend_half(block, high)?;
+        let bits = self.join_halves(block, low, high)?;
+        self.warp_operand(block, data_type, bits)
+    }
+
+    /// Gives a packed pair the type that the intrinsic expects.
+    fn warp_operand(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        data_type: DataType,
+        bits: KernelValue<'c, 't>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        if data_type != DataType::F16 {
+            return Ok(bits);
+        }
+
+        // The intrinsic takes `BF16` pairs as integers but requires vectors for `F16`.
+        let (context, location) = (self.mlir_context, self.location);
+        let word = context.signless_integer_type(32);
+        let words = context.vector_type(word, &[VectorTypeDimension::Fixed(1)], location)?.as_ref();
+        let arguments = BroadcastArguments { source: bits, result_type: words };
+        let source = append(block, vector::broadcast(arguments, location)?)?;
+        let pair = context.vector_type(context.float16_type(), &[VectorTypeDimension::Fixed(2)], location)?;
+        let arguments = BitCastArguments { source, result_type: pair.as_ref() };
+        append(block, vector::bit_cast(arguments, location)?)
+    }
+
+    /// Issues one `mma.sync.m16n8k16` and returns the four updated sums of the calling thread.
+    ///
+    /// All 32 threads of a warp must run the emitted code. The `registers` hold four pairs of the left-hand side input,
+    /// two pairs of the right-hand side input and four `F32` sums, in the order of the
+    /// [module documentation](self).
+    pub(super) fn warp_product(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        data_type: DataType,
+        registers: &[KernelValue<'c, 't>],
+    ) -> Result<[KernelValue<'c, 't>; 4], Error> {
+        let (context, location) = (self.mlir_context, self.location);
+        let float = context.float32_type();
+
+        // Serialization loses the attributes of `nvvm.mma.sync`, so call the intrinsic directly. LLVM names it after
+        // the inputs for `BF16` and after the accumulator and the result for `F16`.
+        let intrinsic = match data_type {
+            DataType::F16 => "llvm.nvvm.mma.m16n8k16.row.col.f32.f32",
+            _ => "llvm.nvvm.mma.m16n8k16.row.col.bf16",
+        };
+        let r#type = context.llvm_literal_struct_type(&[float; 4], false)?;
+        let result = self.intrinsic(block, intrinsic, registers, r#type.as_ref())?;
+        let mut sum = |index| {
+            let position = context.dense_i64_array_attribute(&[index])?;
+            append(block, llvm::extract_value(result, float.as_ref(), position.as_ref(), location)?)
+        };
+        Ok([sum(0)?, sum(1)?, sum(2)?, sum(3)?])
+    }
+
+    /// Emits an `F16` or `BF16` matrix product that accumulates in `F32` registers, one 16-by-8 output tile per warp at
+    /// a time.
     ///
     /// The tiles are dealt to the warps in turn. For each tile, a warp loops over the contraction 16 elements at a time
     /// and adds each partial product to four `F32` registers per thread. The [module documentation](self) shows which
@@ -344,7 +491,8 @@ impl<'c, 't> Lowering<'c, 't> {
                 } else {
                     (lowering.row_major_index(&mut reduction, index, upper, offset)?, one)
                 };
-                lowering.pack_pair(&mut reduction, input, start, step)
+                let bits = lowering.pack_pair(&mut reduction, input, start, step)?;
+                lowering.warp_operand(&mut reduction, input.r#type.data_type(), bits)
             };
 
             for offset in [k, high] {
@@ -361,29 +509,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 registers.push(reduction.argument(index)?.as_ref());
             }
 
-            let result = append(
-                &mut reduction,
-                llvm::call_intrinsic(
-                    &registers,
-                    &[],
-                    Some(context.llvm_literal_struct_type(&[float; 4], false)?.as_ref()),
-                    context.string_attribute("llvm.nvvm.mma.m16n8k16.row.col.bf16").as_ref(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    location,
-                )?,
-            )?;
-            let mut sums = Vec::with_capacity(4);
-            for index in 0..4 {
-                let position = context.dense_i64_array_attribute(&[index])?;
-                sums.push(append(
-                    &mut reduction,
-                    llvm::extract_value(result, float.as_ref(), position.as_ref(), location)?,
-                )?);
-            }
+            let sums = lowering.warp_product(&mut reduction, lhs.r#type.data_type(), &registers)?;
             reduction.append_operation(scf::r#yield(&sums, location)?)?;
             let result = body.append_operation(scf::r#for(
                 lower,
@@ -458,10 +584,10 @@ pub(super) fn requirements(
 }
 
 /// Checks the shapes of an explicit or portable WGMMA product and returns the types of its two flat shared packing
-/// buffers, with `64 * K` elements for the left-hand side input and `K * N` for the right-hand side input.
+/// buffers, with `M * K` elements for the left-hand side input and `K * N` for the right-hand side input.
 ///
-/// The product requires `M = 64` and `N` divisible by 8 in `[8, 256]`. One issue contracts 32 bytes, so `K` must be
-/// divisible by 16 in `[16, 16368]` for 16-bit elements and by 32 in `[32, 32736]` for 8-bit elements, where
+/// The product requires `M` divisible by 64 and `N` divisible by 8 in `[8, 256]`. One issue contracts 32 bytes, so `K`
+/// must be divisible by 16 in `[16, 16368]` for 16-bit elements and by 32 in `[32, 32736]` for 8-bit elements, where
 /// [`MAX_DESCRIPTOR_STRIDE`] sets the last bound. Both input types must have the same element width. The caller must
 /// provide one complete 128-thread warpgroup and align both allocations to 256 bytes.
 pub(super) fn wgmma_buffers(operation: &'static str, inputs: &[ArrayType]) -> Result<[ArrayType; 2], Error> {
@@ -470,7 +596,8 @@ pub(super) fn wgmma_buffers(operation: &'static str, inputs: &[ArrayType]) -> Re
     let width = wgmma_issue_width(inputs[0].data_type());
     if left.len() != 2
         || right.len() != 2
-        || left[0] != 64
+        || left[0] == 0
+        || !left[0].is_multiple_of(WGMMA_ROWS)
         || right[0] != left[1]
         || left[1] == 0
         || left[1] % width != 0
@@ -481,7 +608,8 @@ pub(super) fn wgmma_buffers(operation: &'static str, inputs: &[ArrayType]) -> Re
         return Err(Error::Unsupported {
             operation,
             reason: format!(
-                "`wgmma` requires `M = 64`, `N` divisible by 8 in [8, 256], and positive `K` divisible by {width}",
+                "`wgmma` requires positive `M` divisible by 64, `N` divisible by 8 in [8, 256], and positive `K` \
+                 divisible by {width}",
             ),
         });
     }
@@ -502,7 +630,7 @@ pub(super) fn wgmma_buffers(operation: &'static str, inputs: &[ArrayType]) -> Re
     }
 
     Ok([
-        ArrayType::new_static(inputs[0].data_type(), [64 * left[1]]),
+        ArrayType::new_static(inputs[0].data_type(), [left[0] * left[1]]),
         ArrayType::new_static(inputs[1].data_type(), [left[1] * right[1]]),
     ])
 }
@@ -668,7 +796,14 @@ impl Plan {
 
             let explicit = matches!(instruction.operation(), KernelOperation::Extension(_));
             let issues = wgmma_issues(&array_type(region, instruction.inputs()[left]));
-            let registers = wgmma_register_count(&array_type(region, output));
+            let array = array_type(region, output);
+            let registers = wgmma_register_count(&array);
+
+            // A taller product already repeats its instructions with the same registers.
+            if array.dimension(0).value() != Some(WGMMA_ROWS) {
+                previous = None;
+                continue;
+            }
 
             // Both operations must have the same ordering with respect to outstanding copy groups. The
             // second cannot use the first result, including as an initial value for its own accumulation.
@@ -730,7 +865,9 @@ struct Wgmma<'a, 'c, 't> {
 }
 
 impl<'c, 't> Lowering<'c, 't> {
-    /// Emits a complete WGMMA product with `M = 64`. The type of `output` selects the type of the accumulator.
+    /// Emits a complete WGMMA product. The type of `output` selects the type of the accumulator. A product with a
+    /// larger multiple of 64 rows becomes one sequence of instructions for every 64 rows. All of them read the same
+    /// packed inputs, and each one finishes and stores its registers before the next one starts.
     ///
     /// The function packs or [transfers](self#direct-transfers) the inputs into the shared buffers sized by
     /// [`wgmma_buffers`], issues one instruction per 32 bytes of the contraction, waits for all groups and stores the
@@ -859,41 +996,47 @@ impl<'c, 't> Lowering<'c, 't> {
             self.barrier(block)?;
         }
 
-        let mut accumulators = Vec::with_capacity(products.len());
-        for product in products {
-            self.current_instruction = Some(product.instruction);
-            accumulators.push(self.wgmma_accumulator(block, product)?);
-        }
+        // Only a product that is not part of a pair can have more than 64 rows.
+        let rows = products[0].output.r#type.dimension(0).value().unwrap();
+        for first_row in (0..rows).step_by(WGMMA_ROWS) {
+            let mut accumulators = Vec::with_capacity(products.len());
+            for product in products {
+                self.current_instruction = Some(product.instruction);
+                accumulators.push(self.wgmma_accumulator(block, product, first_row)?);
+            }
 
-        block.append_operation(nvvm::wgmma_fence_aligned(&[], &[], &[], false, self.location)?)?;
+            block.append_operation(nvvm::wgmma_fence_aligned(&[], &[], &[], false, self.location)?)?;
 
-        for product in products {
-            self.current_instruction = Some(product.instruction);
-            self.record_uniform_synchronization(SynchronizationEvent::WgmmaFence {
-                accumulator: product.output.owner,
-            })?;
-        }
+            for product in products {
+                self.current_instruction = Some(product.instruction);
+                self.record_uniform_synchronization(SynchronizationEvent::WgmmaFence {
+                    accumulator: product.output.owner,
+                })?;
+            }
 
-        let mut start = 0;
-        for (product, accumulator) in products.iter().zip(&mut accumulators) {
-            self.current_instruction = Some(product.instruction);
-            *accumulator = self.wgmma_issue(block, plan, product, *accumulator, start, groups)?;
-            start += wgmma_issues(&product.inputs[0].r#type);
-        }
+            let mut start = 0;
+            for (product, accumulator) in products.iter().zip(&mut accumulators) {
+                self.current_instruction = Some(product.instruction);
+                *accumulator = self.wgmma_issue(block, plan, product, first_row, *accumulator, start, groups)?;
+                start += wgmma_issues(&product.inputs[0].r#type);
+            }
 
-        for (product, accumulator) in products.iter().zip(accumulators) {
-            self.current_instruction = Some(product.instruction);
-            self.wgmma_store(block, product.output, accumulator)?;
+            for (product, accumulator) in products.iter().zip(accumulators) {
+                self.current_instruction = Some(product.instruction);
+                self.wgmma_store(block, product.output, first_row, accumulator)?;
+            }
         }
 
         self.barrier(block)
     }
 
-    /// Initializes the accumulator tuple of one thread from the input matrix or zeros.
+    /// Initializes the accumulator tuple of one thread from the input matrix or zeros. The registers cover the 64
+    /// output rows that start at `first_row`.
     fn wgmma_accumulator(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         product: &Wgmma<'_, 'c, 't>,
+        first_row: usize,
     ) -> Result<KernelValue<'c, 't>, Error> {
         let Wgmma { initial, output, .. } = *product;
         let columns = output.r#type.dimension(1).value().unwrap();
@@ -907,7 +1050,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let accumulator_type = self.mlir_context.llvm_literal_struct_type(&vec![register_type; registers], false)?;
         let mut values = Vec::with_capacity(registers);
         if let Some(initial) = initial {
-            self.wgmma_registers(block, columns, |block, position, index| {
+            self.wgmma_registers(block, first_row, columns, |block, position, index| {
                 if !packed {
                     values.push(self.load(block, initial, index)?);
                 } else if position % 2 == 0 {
@@ -926,21 +1069,68 @@ impl<'c, 't> Lowering<'c, 't> {
             values.resize(registers, zero);
         }
 
-        // The NVVM fence takes no register operands. Tie each initial value to its own output register before
-        // the fence, even when all are zero. Otherwise, LLVM can materialize the second accumulator between
-        // products, forcing the assembler to drain the first product before the second can issue.
-        let outputs = "=r,".repeat(registers);
-        let inputs = (0..registers).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
-        self.inline_assembly(block, "", &(outputs + &inputs), &values, accumulator_type.as_ref())
+        self.tie_registers(block, &values, accumulator_type.as_ref())
     }
 
-    /// Issues the native instructions of one contraction in order. `start` counts the groups issued by a
-    /// preceding independent product, if any. Only the final issue of the sequence drains the group queue.
+    /// Returns a WGMMA accumulator of type `result` whose registers hold `values` before the next fence.
+    ///
+    /// The NVVM fence takes no register operands. Tie each initial value to its own output register before the fence,
+    /// even when all are zero. Otherwise, LLVM can materialize the second accumulator between products, forcing the
+    /// assembler to drain the first product before the second can issue.
+    pub(super) fn tie_registers(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        values: &[KernelValue<'c, 't>],
+        result: TypeRef<'c, 't>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let outputs = "=r,".repeat(values.len());
+        let inputs = (0..values.len()).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        self.inline_assembly(block, "", &(outputs + &inputs), values, result)
+    }
+
+    /// Returns the attributes of an instruction that adds the product of 64 rows and `width` contracted elements to
+    /// `columns` columns.
+    ///
+    /// # Parameters
+    ///
+    ///   - `columns`: Number of output columns.
+    ///   - `width`: Number of contracted elements, which occupy 32 bytes per row.
+    ///   - `types`: Element types of the left-hand side input, the right-hand side input and the sum.
+    ///   - `contiguous_columns`: Whether consecutive elements of a right-hand side row belong to consecutive output
+    ///     columns. The instruction then transposes that input.
+    pub(super) fn wgmma_attributes(
+        &self,
+        columns: usize,
+        width: usize,
+        types: [nvvm::WgmmaType; 3],
+        contiguous_columns: bool,
+    ) -> Result<[(&'static str, AttributeRef<'c, 't>); 9], Error> {
+        let [left, right, sum] = types;
+        let layout = if contiguous_columns { nvvm::MmaLayout::Row } else { nvvm::MmaLayout::Col };
+        let shape = nvvm::MmaShape { m: 64, n: columns as i32, k: width as i32 };
+        Ok([
+            ("shape", self.mlir_context.nvvm_mma_shape_attribute(shape)?.as_ref()),
+            ("typeA", self.mlir_context.nvvm_wgmma_type_attribute(left)?.as_ref()),
+            ("typeB", self.mlir_context.nvvm_wgmma_type_attribute(right)?.as_ref()),
+            ("typeD", self.mlir_context.nvvm_wgmma_type_attribute(sum)?.as_ref()),
+            ("scaleD", self.mlir_context.nvvm_wgmma_scale_out_attribute(nvvm::WgmmaScaleOut::One)?.as_ref()),
+            ("scaleA", self.mlir_context.nvvm_wgmma_scale_in_attribute(nvvm::WgmmaScaleIn::One)?.as_ref()),
+            ("scaleB", self.mlir_context.nvvm_wgmma_scale_in_attribute(nvvm::WgmmaScaleIn::One)?.as_ref()),
+            ("layoutA", self.mlir_context.nvvm_mma_layout_attribute(nvvm::MmaLayout::Row)?.as_ref()),
+            ("layoutB", self.mlir_context.nvvm_mma_layout_attribute(layout)?.as_ref()),
+        ])
+    }
+
+    /// Issues the native instructions of one contraction in order for the 64 output rows that start at `first_row`.
+    /// `start` counts the groups issued by a preceding independent product, if any. Only the final issue of the
+    /// sequence drains the group queue.
+    #[allow(clippy::too_many_arguments)]
     fn wgmma_issue(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         plan: &Plan,
         product: &Wgmma<'_, 'c, 't>,
+        first_row: usize,
         mut accumulator: KernelValue<'c, 't>,
         start: usize,
         groups: usize,
@@ -959,7 +1149,8 @@ impl<'c, 't> Lowering<'c, 't> {
                 let [rows, columns] = copies[side].shape();
                 TileLayout::swizzled_matrix(owner, rows, columns, side == 1, data_type)
             } else {
-                TileLayout::packed_matrix(owner, [64, columns][side], issues * width, data_type)
+                let rows = output.r#type.dimension(side).value().unwrap();
+                TileLayout::packed_matrix(owner, rows, issues * width, data_type)
             }
         });
         let descriptors = [
@@ -982,29 +1173,17 @@ impl<'c, 't> Lowering<'c, 't> {
             _ => unreachable!(),
         };
 
-        // The instruction transposes a right-hand side input whose rows hold consecutive output columns.
-        let right_layout = if layouts[1].contiguous_columns() { nvvm::MmaLayout::Row } else { nvvm::MmaLayout::Col };
-
-        let attributes = [
-            (
-                "shape",
-                self.mlir_context
-                    .nvvm_mma_shape_attribute(nvvm::MmaShape { m: 64, n: columns as i32, k: width as i32 })?
-                    .as_ref(),
-            ),
-            ("typeA", self.mlir_context.nvvm_wgmma_type_attribute(left_type)?.as_ref()),
-            ("typeB", self.mlir_context.nvvm_wgmma_type_attribute(right_type)?.as_ref()),
-            ("typeD", self.mlir_context.nvvm_wgmma_type_attribute(accumulation_type)?.as_ref()),
-            ("scaleD", self.mlir_context.nvvm_wgmma_scale_out_attribute(nvvm::WgmmaScaleOut::One)?.as_ref()),
-            ("scaleA", self.mlir_context.nvvm_wgmma_scale_in_attribute(nvvm::WgmmaScaleIn::One)?.as_ref()),
-            ("scaleB", self.mlir_context.nvvm_wgmma_scale_in_attribute(nvvm::WgmmaScaleIn::One)?.as_ref()),
-            ("layoutA", self.mlir_context.nvvm_mma_layout_attribute(nvvm::MmaLayout::Row)?.as_ref()),
-            ("layoutB", self.mlir_context.nvvm_mma_layout_attribute(right_layout)?.as_ref()),
-        ];
+        let attributes = self.wgmma_attributes(
+            columns,
+            width,
+            [left_type, right_type, accumulation_type],
+            layouts[1].contiguous_columns(),
+        )?;
 
         for issue in 0..issues {
             // Each issue starts at the next 32 bytes of the contraction. Packed inputs are the same distance apart.
-            let offsets = layouts.map(|layout| layout.offset(issue, 32 / width));
+            let mut offsets = layouts.map(|layout| layout.offset(issue, 32 / width));
+            offsets[0] += layouts[0].row_offset(first_row);
             let offset = self.integer(block, 64, offsets[0] as u64)?;
             let left = append(block, arith::addi(descriptors[0], offset, self.location)?)?;
             let offset = if offsets[1] == offsets[0] { offset } else { self.integer(block, 64, offsets[1] as u64)? };
@@ -1025,7 +1204,9 @@ impl<'c, 't> Lowering<'c, 't> {
                 accumulator: output.owner,
                 left: (
                     inputs[0].owner,
-                    ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 64, 1), reduction] },
+                    ArrayReferenceTransform::Slice {
+                        axes: vec![ArraySliceAxis::new(first_row, WGMMA_ROWS, 1), reduction],
+                    },
                 ),
                 right: (
                     inputs[1].owner,
@@ -1054,11 +1235,13 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(accumulator)
     }
 
-    /// Writes the completed accumulator registers of one product to its output buffer.
+    /// Writes the completed accumulator registers of one product to the 64 rows of its output buffer that start at
+    /// `first_row`.
     fn wgmma_store(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         output: &Buffer<'c, 't>,
+        first_row: usize,
         accumulator: KernelValue<'c, 't>,
     ) -> Result<(), Error> {
         let columns = output.r#type.dimension(1).value().unwrap();
@@ -1066,7 +1249,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let element = element_type(self.mlir_context, data_type)?;
         let packed = data_type == DataType::F16;
         let register_type = if packed { self.mlir_context.signless_integer_type(32).as_ref() } else { element };
-        self.wgmma_registers(block, columns, |block, position, index| {
+        self.wgmma_registers(block, first_row, columns, |block, position, index| {
             let register = if packed { position / 2 } else { position };
             let mut value = append(
                 block,
@@ -1091,10 +1274,12 @@ impl<'c, 't> Lowering<'c, 't> {
 
     /// Visits each accumulator element of the calling thread with its position and its flat index in the row-major
     /// matrix. The thread reads its initial values and writes its results in the same order. An element of 32 bits
-    /// fills the register at its position. Two consecutive `F16` elements share a register.
+    /// fills the register at its position. Two consecutive `F16` elements share a register. The registers belong to the
+    /// 64 rows that start at `first_row`.
     fn wgmma_registers(
         &self,
         block: &mut DetachedBlock<'c, 't>,
+        first_row: usize,
         columns: usize,
         mut visit: impl FnMut(&mut DetachedBlock<'c, 't>, usize, KernelValue<'c, 't>) -> Result<(), Error>,
     ) -> Result<(), Error> {
@@ -1113,7 +1298,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let column_base = append(block, arith::muli(lane_column, two, self.location)?)?;
         let width = self.index(block, columns)?;
         for register in 0..columns / 2 {
-            let row_offset = self.index(block, (register / 2 % 2) * 8)?;
+            let row_offset = self.index(block, first_row + (register / 2 % 2) * 8)?;
             let column_offset = self.index(block, (register / 4) * 8 + register % 2)?;
             let row = append(block, arith::addi(row_base, row_offset, self.location)?)?;
             let column = append(block, arith::addi(column_base, column_offset, self.location)?)?;
@@ -1396,7 +1581,7 @@ mod tests {
     use ryft_mlir::{BlockArgumentRef, Context, IntegerAttributeRef, Module, Operation, Region, Value, ValueRef};
 
     #[cfg(feature = "xla")]
-    use ryft_core::{Array, ConvertElementType, Typed};
+    use ryft_core::{Array, ConvertElementType, DotDimensionNumbers, Typed};
 
     use crate::kernels::gpu::authoring::{ExplicitKernel, trace_event};
     use crate::kernels::gpu::lowering::module::TmaWindow;
@@ -1436,6 +1621,26 @@ mod tests {
             references[2].write(&result[0])
         })
         .unwrap()
+    }
+
+    /// Multiplies matrices whose left-hand side input can have any multiple of 64 rows.
+    #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
+    fn product(
+        #[input(data_type = BF16, rank = 2)] left: &Array,
+        #[input(data_type = BF16, rank = 2)] right: &Array,
+        #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
+    ) {
+        output.store(left.load().dot::<f32>(right.load()));
+    }
+
+    /// Multiplies by a matrix whose rows contract.
+    #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
+    fn transposed_product(
+        #[input(data_type = BF16, rank = 2)] left: &Array,
+        #[input(data_type = BF16, rank = 2)] right: &Array,
+        #[output(data_type = F32, shape = [left.shape()[0], right.shape()[0]])] output: &mut Array,
+    ) {
+        output.store(left.load().dot::<f32>(right.load().transpose([1, 0])));
     }
 
     /// Two adjacent products sharing the left matrix. The accumulating case shares both matrices and
@@ -1650,54 +1855,124 @@ mod tests {
     #[test]
     fn test_validate_warp() {
         let dot = DotOperation::matmul().with_accumulation_type(DataType::F32);
-        for (threads, rows, columns, contraction) in
-            [(48, 16, 8, 16), (32, 0, 8, 16), (32, 17, 8, 16), (32, 16, 4, 16), (32, 16, 8, 8)]
-        {
+        for (threads, rows, columns, contraction, data_types) in [
+            (48, 16, 8, 16, [DataType::BF16; 2]),
+            (32, 0, 8, 16, [DataType::BF16; 2]),
+            (32, 17, 8, 16, [DataType::F16; 2]),
+            (32, 16, 4, 16, [DataType::BF16; 2]),
+            (32, 16, 8, 8, [DataType::F16; 2]),
+            (32, 16, 8, 16, [DataType::F32; 2]),
+            (32, 16, 8, 16, [DataType::F8E4M3FN; 2]),
+        ] {
             let launch = Launch::new(threads).unwrap();
             let inputs = [
-                ArrayType::new_static(DataType::BF16, [rows, contraction]),
-                ArrayType::new_static(DataType::BF16, [contraction, columns]),
+                ArrayType::new_static(data_types[0], [rows, contraction]),
+                ArrayType::new_static(data_types[1], [contraction, columns]),
             ];
             let output = ArrayType::new_static(DataType::F32, [rows, columns]);
             assert!(matches!(
                 validate_warp(launch, &dot, &inputs, &output),
                 Err(Error::Unsupported { operation: "dot", reason })
-                    if reason == "`mma.sync` requires whole warps and a `BF16` matrix product with explicit `F32` \
-                                  accumulation and positive M, N and K. M must be at most 16 or divisible by 16, N \
-                                  divisible by 8 and K divisible by 16",
+                    if reason == "`mma.sync` requires whole warps and a product of two `F16` or two `BF16` matrices \
+                                  with explicit `F32` accumulation and positive M, N and K. M must be at most 16 or \
+                                  divisible by 16, N divisible by 8 and K divisible by 16",
             ));
         }
+    }
+
+    #[test]
+    fn test_register_limit() {
+        // `ptxas` divides the registers of a block among a multiple of 128 threads.
+        for (threads, expected) in [(32, 255), (128, 255), (160, 255), (256, 255), (257, 168), (288, 168), (384, 168)] {
+            assert_eq!(register_limit(threads), expected);
+        }
+        assert_eq!((register_limit(385), register_limit(512), register_limit(544)), (128, 128, 96));
+    }
+
+    #[test]
+    fn test_peak_registers() {
+        // Two loads and their product, whose store precedes a third load.
+        let parameter = |shape, data_type, access| {
+            KernelParameter::whole_array(ArrayType::new_static(data_type, shape), access).unwrap()
+        };
+        let parameters = vec![
+            parameter([64, 64], DataType::BF16, KernelParameterAccess::ReadOnly),
+            parameter([64, 64], DataType::BF16, KernelParameterAccess::ReadOnly),
+            parameter([64, 64], DataType::F32, KernelParameterAccess::WriteOnly),
+        ];
+        let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+        let definition: KernelDefinition<GpuOperation> = KernelDefinition::trace(call, |(references, _)| {
+            let dot = DotOperation::matmul().with_accumulation_type(DataType::F32);
+            let operation = KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(dot)));
+            let inputs = [references[0].read()?, references[1].read()?];
+            let product = references[0].context().bind(operation, vec![], &inputs)?;
+            references[2].write(&product[0])?;
+            references[0].read()?;
+            Ok(())
+        })
+        .unwrap();
+
+        let body = definition.body().entry_region_ref();
+        assert_eq!(body.instructions().len(), 5);
+        let peak = |sizes: [Option<[usize; 2]>; 5]| peak_registers(body, |index, _| sizes[index]);
+
+        // Both inputs are live until the product, which also needs temporary registers.
+        assert_eq!(peak([Some([10, 0]), Some([20, 0]), Some([5, 3]), None, None]), 38);
+        assert_eq!(peak([Some([10, 0]), None, Some([5, 3]), None, None]), 18);
+
+        // The store does not end the product, but the product ends its inputs.
+        assert_eq!(peak([Some([10, 0]), Some([20, 0]), Some([5, 3]), None, Some([40, 0])]), 45);
+
+        // Inputs of an instruction whose output needs no registers also stay live.
+        assert_eq!(peak([Some([10, 0]), Some([20, 0]), None, None, Some([40, 0])]), 70);
+        assert_eq!(peak([None; 5]), 0);
     }
 
     #[test]
     fn test_lowering_warp_matmul() {
         let dot = DotOperation::matmul().with_accumulation_type(DataType::F32);
         let operation = KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(dot)));
-        let definition = definition(operation, [DataType::BF16; 2], 32, 24);
-        let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0).unwrap();
-        let options = Options::default().with_launch(Launch::new(160).unwrap()).with_mma(Mma::Warp);
-        let context = Context::new();
-        let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
-        let [mma] = named_operations(&module, "llvm.call_intrinsic");
-        assert_eq!(
-            mma.string_attribute("intrin").unwrap().string().as_str(),
-            Ok("llvm.nvvm.mma.m16n8k16.row.col.bf16")
-        );
-        assert_eq!(mma.operand_count(), 10);
-        assert_eq!(mma.result_type(0).unwrap().to_string(), "!llvm.struct<(f32, f32, f32, f32)>");
+        for (data_type, intrinsic, input) in [
+            (DataType::BF16, "llvm.nvvm.mma.m16n8k16.row.col.bf16", "i32"),
+            (DataType::F16, "llvm.nvvm.mma.m16n8k16.row.col.f32.f32", "vector<2xf16>"),
+        ] {
+            let definition = definition(operation.clone(), [data_type; 2], 32, 24);
+            let kernel = definition.verify().unwrap();
+            let options = Options::default().with_launch(Launch::new(160).unwrap()).with_mma(Mma::Warp);
+            for (major, minor) in [(10, 0), (12, 0), (12, 1)] {
+                let target = Target::new(major, minor).unwrap();
+                let context = Context::new();
+                let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
+                let [mma] = named_operations(&module, "llvm.call_intrinsic");
+                assert_eq!(mma.string_attribute("intrin").unwrap().string().as_str(), Ok(intrinsic));
+                assert_eq!(mma.operand_count(), 10);
+                for index in 0..6 {
+                    assert_eq!(mma.operand_value(index).unwrap().r#type().unwrap().to_string(), input);
+                }
+                assert_eq!(mma.result_type(0).unwrap().to_string(), "!llvm.struct<(f32, f32, f32, f32)>");
 
-        // Warp one visits fragments 1, 6 and 11. Lane 11 writes the last column pair of rows 2 and 10.
-        let mut stores = Vec::new();
-        for operation in operations(&module) {
-            if operation.name().as_str() == Ok("memref.store")
-                && producer(operation.operand_value(0).unwrap()).name().as_str() == Ok("scf.for")
-            {
-                stores.push(index_at(operation.operand_value(2).unwrap(), 11, 43));
+                // Warp one visits fragments 1, 6 and 11. Lane 11 writes the last column pair of rows 2 and 10.
+                let stores = operations(&module)
+                    .into_iter()
+                    .filter(|operation| {
+                        operation.name().as_str() == Ok("memref.store")
+                            && producer(operation.operand_value(0).unwrap()).name().as_str() == Ok("scf.for")
+                    })
+                    .map(|operation| operation.operand_value(2).unwrap())
+                    .collect::<Vec<_>>();
+                let indices = stores.iter().map(|&index| index_at(index, 11, 43)).collect::<Vec<_>>();
+                assert_eq!(indices, [50 * 24 + 22, 50 * 24 + 23, 58 * 24 + 22, 58 * 24 + 23]);
+
+                // The five warps divide the twelve fragments, so each element has exactly one owner.
+                let mut elements = (0..12)
+                    .flat_map(|tile| (0..32).map(move |lane| (tile, 32 * (tile % 5) + lane)))
+                    .flat_map(|(tile, thread)| stores.iter().map(move |&index| index_at(index, tile, thread)))
+                    .collect::<Vec<_>>();
+                elements.sort_unstable();
+                assert_eq!(elements, (0..64 * 24).collect::<Vec<_>>());
+                assert_serializes(&module);
             }
         }
-        assert_eq!(stores, [50 * 24 + 22, 50 * 24 + 23, 58 * 24 + 22, 58 * 24 + 23]);
-        assert_serializes(&module);
     }
 
     #[test]
@@ -1888,7 +2163,7 @@ mod tests {
 
     #[test]
     fn test_lowering_warp_matmul_initial_accumulator() {
-        let definition = warp_mma_definition();
+        let definition = warp_mma_definition([DataType::BF16; 2]);
         let kernel = definition.verify().unwrap();
         let target = Target::new(10, 0).unwrap();
         let context = Context::new();
@@ -1924,6 +2199,77 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a GPU with compute capability 9.0 or newer and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_lowering_warp_matmul_gpu() {
+        // All partial sums are exact in `F32`, except for the accumulator that the last products cancel.
+        let array = |data_type: DataType, [rows, columns]: [usize; 2], period: usize| {
+            let value = |index| ((index + index / 23 + index / 13) % period) as f32 - 3.0;
+            let values = Array::matrix(rows, columns, (0..rows * columns).map(value).collect()).unwrap();
+            values.convert_element_type(data_type).unwrap()
+        };
+
+        let session = gpu_session();
+        let options = Options::default().with_mma(Mma::Warp);
+        for data_type in [DataType::F16, DataType::BF16] {
+            for ([rows, contraction, columns], [left_axis, right_axis], threads) in [
+                ([16, 16, 8], [1, 0], Some(32)),
+                ([64, 48, 24], [1, 0], Some(32)),
+                ([64, 48, 24], [1, 0], Some(160)),
+                ([32, 64, 40], [0, 0], None),
+                ([32, 64, 40], [1, 1], None),
+                ([48, 32, 16], [0, 1], None),
+                ([11, 32, 24], [0, 1], None),
+            ] {
+                let mut left = [rows, contraction];
+                left.rotate_left(1 - left_axis);
+                let mut right = [contraction, columns];
+                right.rotate_left(right_axis);
+                let dimensions = DotDimensionNumbers::new(vec![left_axis], vec![right_axis], vec![], vec![]);
+                let dot = DotOperation::new(dimensions).with_accumulation_type(DataType::F32);
+                let inputs =
+                    [array(data_type, left, 9), array(data_type, right, 7), array(DataType::F32, [rows, columns], 11)];
+
+                // The addition consumes the product without storing it first.
+                let parameters = [
+                    KernelParameterAccess::ReadOnly,
+                    KernelParameterAccess::ReadOnly,
+                    KernelParameterAccess::ReadWrite,
+                ]
+                .into_iter()
+                .zip(&inputs)
+                .map(|(access, input)| KernelParameter::whole_array(input.r#type().into_owned(), access).unwrap())
+                .collect();
+                let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+                let definition = KernelDefinition::trace(call, |(references, _)| {
+                    let inputs = [references[0].read()?, references[1].read()?];
+                    let operation = ArrayIrOperation::Array(ArrayOperation::Dot(dot.clone()));
+                    let product = references[0].context().bind(operation, vec![], &inputs)?;
+                    references[2].write(&(references[2].read()? + product[0].clone()))
+                })
+                .unwrap();
+                let options = match threads {
+                    Some(threads) => options.clone().with_launch(Launch::new(threads).unwrap()),
+                    None => options.clone(),
+                };
+                let binding = gpu_binding(&session, options, KernelSchedule::default());
+                check_gpu_kernel(&session, &definition, binding, &inputs, 0.0);
+            }
+
+            // The first step cancels the accumulator exactly. Adding the accumulator to the completed product would
+            // round away the contribution of the second step.
+            let accumulator = Array::matrix(32, 16, vec![1_048_576.0f32; 32 * 16]).unwrap();
+            let left = Array::matrix(32, 32, vec![256.0f32; 32 * 32]).unwrap().convert_element_type(data_type).unwrap();
+            let mut right = vec![1.0f32 / 65_536.0; 32 * 16];
+            right[..16 * 16].fill(-256.0);
+            let right = Array::matrix(32, 16, right).unwrap().convert_element_type(data_type).unwrap();
+            let definition = warp_mma_definition([data_type; 2]);
+            let binding = gpu_binding(&session, Options::default(), KernelSchedule::default());
+            check_gpu_kernel(&session, &definition, binding, &[accumulator, left, right], 0.0);
+        }
+    }
+
     #[test]
     fn test_requirements() {
         let operation = DotOperation::matmul().with_accumulation_type(DataType::F32);
@@ -1954,7 +2300,9 @@ mod tests {
                 if reason == "`wgmma` output type differs from canonical `dot` inference",
         ));
 
-        for (rows, contraction, columns) in [(32, 16, 8), (64, 8, 8), (64, 16, 7), (64, 16, 264), (64, 0, 8)] {
+        for (rows, contraction, columns) in
+            [(0, 16, 8), (32, 16, 8), (96, 16, 8), (64, 8, 8), (64, 16, 7), (64, 16, 264), (64, 0, 8)]
+        {
             let inputs = [
                 ArrayType::new_static(DataType::F16, [rows, contraction]),
                 ArrayType::new_static(DataType::F16, [contraction, columns]),
@@ -1962,8 +2310,8 @@ mod tests {
             assert!(matches!(
                 requirements(&operation, &inputs, &ArrayType::new_static(DataType::F32, [rows, columns])),
                 Err(Error::Unsupported { operation: "dot", reason })
-                    if reason == "`wgmma` requires `M = 64`, `N` divisible by 8 in [8, 256], and positive `K` \
-                                  divisible by 16",
+                    if reason == "`wgmma` requires positive `M` divisible by 64, `N` divisible by 8 in [8, 256], and \
+                                  positive `K` divisible by 16",
             ));
         }
 
@@ -2083,6 +2431,63 @@ mod tests {
                 }
             }
             assert_eq!(issued, expected);
+            assert_serializes(&module);
+        }
+    }
+
+    #[test]
+    fn test_lowering_wgmma_rows() {
+        let target = Target::new(9, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Wgmma);
+
+        // The packed rows hold 64 bytes in two swizzled atoms. A direct transfer stores complete rows of one group.
+        for (rows, transposed, tma, row_bytes) in
+            [(64, false, false, 64), (128, false, false, 64), (192, true, false, 64), (128, false, true, 64)]
+        {
+            let (left, right) = (ArrayType::new_static(DataType::BF16, [rows, 32]), [32, 24]);
+            let right = ArrayType::new_static(DataType::BF16, if transposed { [24, 32] } else { right });
+            let definition = if transposed {
+                transposed_product::definition(&left, &right).unwrap()
+            } else {
+                product::definition(&left, &right).unwrap()
+            };
+            let context = Context::new();
+            let options = options.clone().with_tma(tma);
+            let kernel = definition.verify().unwrap();
+            let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
+
+            // Every 64 rows repeat both issues. Only the start of the left-hand side input changes.
+            let descriptors = wgmma_descriptors(&module);
+            let offsets = descriptors.chunks(2).map(|inputs| [inputs[0].1, inputs[1].1]).collect::<Vec<_>>();
+            let steps = [offsets[0], offsets[1]];
+            let expected =
+                (0..rows / 64).flat_map(|part| steps.map(|[left, right]| [left + part * 64 * row_bytes / 16, right]));
+            assert_eq!(offsets, expected.collect::<Vec<_>>());
+            assert!(descriptors.chunks(2).all(|inputs| inputs[0].0 == descriptors[0].0));
+
+            // Each sequence starts from new registers and completes before the next one.
+            let sequence = operations(&module)
+                .iter()
+                .filter_map(|operation| match operation.name().as_str().unwrap() {
+                    "nvvm.wgmma.fence.aligned" => Some("fence"),
+                    "nvvm.wgmma.mma_async" => Some("issue"),
+                    "nvvm.wgmma.commit.group.sync.aligned" => Some("commit"),
+                    "nvvm.wgmma.wait.group.sync.aligned" => Some("wait"),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(sequence, ["fence", "issue", "commit", "wait", "issue", "commit", "wait"].repeat(rows / 64));
+
+            // The 128 threads write every element of the result exactly once.
+            let mut elements = vec![0; rows * 24];
+            for store in operations(&module).iter().filter(|operation| is_named(operation, "memref.store")) {
+                if producer(store.operand_value(0).unwrap()).name().as_str() == Ok("llvm.extractvalue") {
+                    for thread in 0..128 {
+                        elements[index_at(store.operand_value(2).unwrap(), 0, thread)] += 1;
+                    }
+                }
+            }
+            assert!(elements.iter().all(|&count| count == 1));
             assert_serializes(&module);
         }
     }
@@ -2650,7 +3055,7 @@ mod tests {
         assert!(matches!(
             result.map_err(Error::into_cause),
             Err(Error::Unsupported { operation: "mosaic_gpu.wgmma", reason })
-                if reason.contains("M = 64"),
+                if reason.contains("positive `M` divisible by 64"),
         ));
 
         let target = Target::new(10, 0).unwrap();
@@ -2780,7 +3185,10 @@ mod tests {
             (
                 16,
                 16,
-                Some("`wgmma` requires `M = 64`, `N` divisible by 8 in [8, 256], and positive `K` divisible by 32"),
+                Some(
+                    "`wgmma` requires positive `M` divisible by 64, `N` divisible by 8 in [8, 256], and positive `K` \
+                     divisible by 32",
+                ),
             ),
         ] {
             let operation = KernelOperation::Extension(GpuOperation::Wgmma { accumulate: false });
@@ -3015,6 +3423,8 @@ mod tests {
         }
     }
 
+    // TODO(eaplatanios): Run this test on a device with compute capability 9.0. Products with more than 64 rows have
+    //  only been compiled so far.
     #[cfg(feature = "xla")]
     #[test]
     #[ignore = "requires a GPU with compute capability 9.0 and PJRT_PLUGIN_CUDA_13_LIB"]
@@ -3046,6 +3456,19 @@ mod tests {
             let schedule = KernelSchedule::default().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
             let binding = gpu_binding(&session, options.clone(), schedule);
             check_gpu_kernel(&session, &definition, binding, &inputs, 0.0);
+        }
+
+        // Two sequences of 64 rows reproduce one exact product for either orientation of the right-hand side input.
+        for transposed in [false, true] {
+            let left = ArrayType::new_static(DataType::BF16, [128, 32]);
+            let right = ArrayType::new_static(DataType::BF16, if transposed { [24, 32] } else { [32, 24] });
+            let definition = if transposed {
+                transposed_product::definition(&left, &right).unwrap()
+            } else {
+                product::definition(&left, &right).unwrap()
+            };
+            let binding = gpu_binding(&session, options.clone(), KernelSchedule::default());
+            check_gpu_kernel(&session, &definition, binding, &[array(&left, 9), array(&right, 7)], 0.0);
         }
 
         // These scales round some `BF16` elements before the product.

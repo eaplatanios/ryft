@@ -90,7 +90,7 @@ use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
 use ryft_mlir::dialects::builtin::VectorTypeDimension;
 use ryft_mlir::dialects::nvvm::{SharedSpace, Tcgen05FenceKind, Tcgen05WaitKind};
 use ryft_mlir::dialects::vector::BitCastArguments;
-use ryft_mlir::dialects::{arith, llvm, nvvm, scf, vector};
+use ryft_mlir::dialects::{arith, gpu, llvm, nvvm, scf, vector};
 use ryft_mlir::{Attribute, Block, DetachedBlock, Operation, Type, TypeRef, UnknownLocationRef, Value};
 
 use crate::kernels::gpu::lowering::arrays::{
@@ -180,7 +180,8 @@ pub(super) struct Rows {
     differences: Vec<(AtomId, [AtomId; 2])>,
 
     /// Estimated number of scalar operations per thread and iteration, after unrolling the reductions and repeating the
-    /// predicate at each selection.
+    /// predicate at each selection. Masked rows count at least twice, once for each path of [`Lowering::fragment_rows`]
+    /// and [`Lowering::publish_split_product_rows`].
     work: usize,
 }
 
@@ -196,7 +197,8 @@ impl Rows {
     ///   - `body`: Body region of the loop.
     ///   - `columns`: Number of columns of every projection and of `left`.
     ///   - `products`: Projections in the order of their tensor memory columns. The rows must read each of them.
-    ///     Each projection has 128 rows, or 256 for paired row groups and wide split products.
+    ///     Each projection has 128 rows, or 256 for paired row groups and wide split products. With sums in registers
+    ///     it can also have 64 rows.
     ///   - `left`: Left-hand side input of the update before any block quantization, if the loop has an update.
     ///   - `factor`: Value that rescales the running sum, if any. Each thread needs one element of it.
     ///   - `carries`: Positions of the loop state that hold one scalar per row and change across iterations.
@@ -218,6 +220,7 @@ impl Rows {
         let height = match products.as_slice() {
             [first] if left.is_some() && matches!(dimensions(*first)?.as_slice(), [256, 64 | 128]) => 256,
             [first, _] if left.is_none() && dimensions(*first)? == [256, 128] => 256,
+            _ if products.first().copied().or(left).and_then(dimensions).is_some_and(|shape| shape[0] == 64) => 64,
             _ => 128,
         };
         if products.iter().any(|&product| dimensions(product).as_deref() != Some(&[height, columns])) {
@@ -273,7 +276,7 @@ impl Rows {
 
         // The 256-row schedule stages only column vectors shared by all rows. A 128-element vector cannot
         // supply one scalar per logical row in this schedule.
-        let candidates = if height == 128 { staged_rows(body, available, columns) } else { Vec::new() };
+        let candidates = if height <= 128 { staged_rows(body, available, height, columns) } else { Vec::new() };
         let mut selected = Vec::new();
 
         let mut updates = Vec::with_capacity(carries.len());
@@ -487,9 +490,10 @@ impl Rows {
         work = work.checked_add(comparisons.checked_mul(2 + 4 * columns)?)?;
 
         // Each selection can evaluate the predicate again in its own fallback block. Charging all of the work once per
-        // selection bounds that cost.
+        // selection bounds that cost. Charge it at least twice, because a masked row can also have a complete path of
+        // its own for warps without a masked column.
         if let Some(predicate) = predicate {
-            work = work.checked_mul(selections[predicate.index()])?;
+            work = work.checked_mul(selections[predicate.index()].max(2))?;
         }
 
         Some(Self {
@@ -693,6 +697,39 @@ impl Rows {
         }
 
         found
+    }
+
+    /// Returns the number of logical rows.
+    pub(super) fn height(&self) -> usize {
+        self.height
+    }
+
+    /// Returns whether four threads can share each row in the pairs of columns that a WGMMA product assigns to them.
+    /// Every reduction then has to combine 32-bit elements of the four threads, which a warp can exchange directly.
+    pub(super) fn supports_fragments<Extension: KernelExtension>(
+        &self,
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    ) -> bool {
+        self.widths.iter().all(|&width| width <= 1 || width.is_multiple_of(8))
+            && body.instructions().iter().all(|instruction| {
+                let KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Reduce(_))) =
+                    instruction.operation()
+                else {
+                    return true;
+                };
+                let output = instruction.outputs()[0];
+                self.widths[output.index()] == 0
+                    || matches!(
+                        body.atoms()[output.index()].r#type().as_array_type().unwrap().data_type(),
+                        DataType::F32 | DataType::I32 | DataType::U32
+                    )
+            })
+    }
+
+    /// Returns the number of elements of each body atom that a thread computes for one row if four threads share it.
+    /// Refer to [`Lowering::compute_fragment`]. Zero skips the atom and one selects a scalar, which every thread has.
+    pub(super) fn fragment_widths(&self) -> Vec<usize> {
+        self.widths.iter().map(|&width| if width > 1 { width / 4 } else { width }).collect()
     }
 
     /// Whether the rows rescale the sum before each update.
@@ -906,29 +943,55 @@ impl Rows {
     }
 }
 
+/// Determines how [`Lowering::evaluate_rows`] emits each selection on the planned predicate.
+#[derive(Copy, Clone)]
+enum Selections<'c, 't> {
+    /// The predicate runs at every column, like any other instruction.
+    Evaluated,
+
+    /// The value is the result of [`Lowering::all_columns`], and each selection has its own branch on it.
+    Guarded(KernelValue<'c, 't>),
+
+    /// The code only runs if the predicate is true at every column, so each selection takes its true input.
+    Proven,
+}
+
+impl<'c, 't> From<Option<KernelValue<'c, 't>>> for Selections<'c, 't> {
+    fn from(all: Option<KernelValue<'c, 't>>) -> Self {
+        all.map_or(Self::Evaluated, Self::Guarded)
+    }
+}
+
+/// Step of [`Lowering::fragment_rows`] that its caller completes.
+pub(super) enum RowStep<'a, 'c, 't> {
+    /// Publishes the factor for the running sum.
+    Factor(KernelValue<'c, 't>),
+
+    /// Publishes consecutive elements of the update input.
+    Fragment {
+        /// Column of the first element.
+        first: usize,
+
+        /// Elements of the row of the current thread.
+        elements: &'a [KernelValue<'c, 't>],
+    },
+
+    /// Waits for a handoff that the rows have already published, so that the delayed row sums cannot run before the
+    /// publications. This step is absent if no sum is delayed.
+    Published,
+}
+
 impl<'c, 't> Lowering<'c, 't> {
-    /// Evaluates dependencies of the factor and all upstream reductions first. A separate warp group can rescale the
-    /// sum as soon as the factor is available. Publish each fragment of the update input independently. An ordered
-    /// reduction still reads the rejoined row in the original order. Reassociation carries the same four partial pairs
-    /// across a multiple-of-32 fragment boundary. A seed occupies lane zero of the first pair. Its original addition
-    /// must not run a second time.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn fragment_rows<Extension: KernelExtension>(
+    /// Emits a proof that the planned predicate is true in every column of the rows of the current warp, for
+    /// [`Self::fragment_rows`]. Returns `None` if there is no predicate to prove or if it depends on a projection or a
+    /// reduction, which the rows compute later.
+    pub(super) fn prove_fragment_rows<Extension: KernelExtension>(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
         rows: &Rows,
         inputs: &[(AtomId, KernelValue<'c, 't>)],
-        prefix: usize,
-        seed: Option<SumSeed>,
-        mut publish: impl FnMut(
-            &mut DetachedBlock<'c, 't>,
-            Option<KernelValue<'c, 't>>,
-            usize,
-            &[KernelValue<'c, 't>],
-        ) -> Result<(), Error>,
-    ) -> Result<Vec<KernelValue<'c, 't>>, Error> {
-        let start = RowStart { paired_column: Some(0), row: self.thread, column: None };
+    ) -> Result<Option<KernelValue<'c, 't>>, Error> {
         let local_mask = rows.predicate.is_some_and(|mask| {
             let used = rows.required_widths(body, [mask], None);
             rows.products.iter().all(|id| used[id.index()] == 0)
@@ -940,8 +1003,34 @@ impl<'c, 't> Lowering<'c, 't> {
                 })
         });
 
-        let all = if local_mask { self.all_columns(block, body, rows, inputs, start.row)? } else { None };
-        let predicate = rows.predicate.filter(|_| all.is_some());
+        if local_mask { self.all_columns(block, body, rows, inputs, self.thread) } else { Ok(None) }
+    }
+
+    /// Evaluates dependencies of the factor and all upstream reductions first. A separate warp group can rescale the
+    /// sum as soon as the factor is available. Publish each fragment of the update input independently. An ordered
+    /// reduction reads the rejoined row in the original order. Reassociation carries the same four partial pairs across
+    /// a multiple-of-32 fragment boundary. A seed occupies lane zero of the first pair. Its original addition must not
+    /// run a second time.
+    ///
+    /// If `proven` is true, the code may only run if [`Self::prove_fragment_rows`] returned true. Rows that evaluate no
+    /// mask have no branches. Their downstream reductions follow [`RowStep::Published`], because the assembler would
+    /// otherwise move the additions ahead of the publications, along with the arithmetic of the last fragment that they
+    /// read, and delay the matrix products. Rows that evaluate a mask add each fragment before its publication.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fragment_rows<Extension: KernelExtension>(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        rows: &Rows,
+        inputs: &[(AtomId, KernelValue<'c, 't>)],
+        prefix: usize,
+        seed: Option<SumSeed>,
+        proven: bool,
+        mut publish: impl FnMut(&mut DetachedBlock<'c, 't>, RowStep<'_, 'c, 't>) -> Result<(), Error>,
+    ) -> Result<Vec<KernelValue<'c, 't>>, Error> {
+        let start = RowStart { paired_column: Some(0), row: self.thread, column: None, interleaved: false };
+        let predicate = rows.predicate.filter(|_| proven);
+        let selections = if proven { Selections::Proven } else { Selections::Evaluated };
         let direct = predicate.map(|id| rows.direct_widths(body, id));
         let widths = direct.as_deref().unwrap_or(&rows.widths);
         let mut values = vec![Vec::new(); widths.len()];
@@ -958,10 +1047,10 @@ impl<'c, 't> Lowering<'c, 't> {
             .chain(rows.factor)
             .chain(seed.map(|sum| sum.seed));
         let initial = rows.required_widths(body, roots, predicate);
-        self.evaluate_rows(block, body, rows, inputs, &initial, &mut values, start, all)?;
-        let factor = rows.factor.map(|id| values[id.index()][0]);
-
-        publish(block, factor, 0, &[])?;
+        self.evaluate_rows(block, body, rows, inputs, &initial, &mut values, start, selections)?;
+        if let Some(id) = rows.factor {
+            publish(block, RowStep::Factor(values[id.index()][0]))?;
+        }
 
         // Accumulate a downstream `F32` sum only if its entire input is available in the row expression.
         // Reductions contributing to the projection stay untouched.
@@ -1001,6 +1090,9 @@ impl<'c, 't> Lowering<'c, 't> {
             });
         }
 
+        // The two paths of a masked row must not end in the same additions. LLVM would move them behind the join, where
+        // each element of the row needs a register move. Only the path without a mask delays them.
+        let late = proven || rows.predicate.is_none();
         let mut joined = values.clone();
         for (first, end) in [(0, prefix), (prefix, columns)] {
             let count = end - first;
@@ -1018,33 +1110,30 @@ impl<'c, 't> Lowering<'c, 't> {
                 *width = (*width).min(count);
             }
 
-            let origin =
-                RowStart { paired_column: Some(first), row: self.thread, column: Some(self.index(block, first)?) };
+            let column = Some(self.index(block, first)?);
+            let origin = RowStart { paired_column: Some(first), row: self.thread, column, interleaved: false };
 
-            self.evaluate_rows(block, body, rows, inputs, &needed, &mut local, origin, all)?;
+            self.evaluate_rows(block, body, rows, inputs, &needed, &mut local, origin, selections)?;
 
-            for (input, _, sums) in &mut reductions {
-                let row = &local[input.index()];
-                if row.len() != count {
-                    return Err(Error::Invalid { message: "partial sum requires the full fragment".into() });
-                }
-
-                for (i, pair) in row.as_chunks::<2>().0.iter().enumerate() {
-                    let vector = self.register_vector(block, pair, DataType::F32)?;
-                    let sum = &mut sums[i % 4];
-                    *sum = Some(match *sum {
-                        None => vector,
-                        Some(value) => append(block, arith::addf(value, vector, self.location)?)?,
-                    });
+            if !late {
+                for (input, _, sums) in &mut reductions {
+                    self.accumulate_row_pairs(block, &local[input.index()], count, sums)?;
                 }
             }
 
-            publish(block, None, first, &local[left.index()])?;
+            publish(block, RowStep::Fragment { first, elements: &local[left.index()] })?;
 
             for ((result, part), &width) in joined.iter_mut().zip(local).zip(&needed) {
                 if width == count || width == 1 && first == 0 {
                     result.extend(part);
                 }
+            }
+        }
+
+        if late && !reductions.is_empty() {
+            publish(block, RowStep::Published)?;
+            for (input, _, sums) in &mut reductions {
+                self.accumulate_row_pairs(block, &joined[input.index()], columns, sums)?;
             }
         }
 
@@ -1077,8 +1166,33 @@ impl<'c, 't> Lowering<'c, 't> {
             }
         }
 
-        self.evaluate_rows(block, body, rows, inputs, &remaining, &mut joined, start, all)?;
+        self.evaluate_rows(block, body, rows, inputs, &remaining, &mut joined, start, selections)?;
         Ok(rows.updates.iter().map(|id| joined[id.index()][0]).collect())
+    }
+
+    /// Adds consecutive pairs of `row` to four partial sums in turn. The number of elements must be `columns`, which is
+    /// a multiple of eight, so that consecutive calls continue with the first sum.
+    fn accumulate_row_pairs(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        row: &[KernelValue<'c, 't>],
+        columns: usize,
+        sums: &mut [Option<KernelValue<'c, 't>>; 4],
+    ) -> Result<(), Error> {
+        if row.len() != columns {
+            return Err(Error::Invalid { message: "a partial sum requires every element of its columns".into() });
+        }
+
+        for (i, pair) in row.as_chunks::<2>().0.iter().enumerate() {
+            let vector = self.register_vector(block, pair, DataType::F32)?;
+            let sum = &mut sums[i % 4];
+            *sum = Some(match *sum {
+                None => vector,
+                Some(value) => append(block, arith::addf(value, vector, self.location)?)?,
+            });
+        }
+
+        Ok(())
     }
 
     /// Computes the current thread's complete row for one iteration and returns the results in registers.
@@ -1107,7 +1221,7 @@ impl<'c, 't> Lowering<'c, 't> {
         mut inputs: Vec<(AtomId, KernelValue<'c, 't>)>,
         project: impl FnOnce(&mut DetachedBlock<'c, 't>) -> Result<Option<KernelValue<'c, 't>>, Error>,
     ) -> Result<RowValues<'c, 't>, Error> {
-        let start = RowStart { paired_column: None, row, column: None };
+        let start = RowStart { paired_column: None, row, column: None, interleaved: false };
         let all = self.all_columns(block, body, rows, &inputs, start.row)?;
         let mut values = vec![Vec::new(); rows.widths.len()];
         let direct = rows.predicate.zip(all).map(|(predicate, _)| rows.direct_widths(body, predicate));
@@ -1122,7 +1236,7 @@ impl<'c, 't> Lowering<'c, 't> {
             self.load_row_inputs(block, body, rows, &inputs[offset..], widths, &mut values, start)?;
         }
 
-        self.evaluate_rows(block, body, rows, &inputs, widths, &mut values, start, all)?;
+        self.evaluate_rows(block, body, rows, &inputs, widths, &mut values, start, all.into())?;
 
         let data_type = |id: AtomId| body.atoms()[id.index()].r#type().as_array_type().unwrap().data_type();
         let mut pack = |id: AtomId| {
@@ -1135,6 +1249,50 @@ impl<'c, 't> Lowering<'c, 't> {
         let updates = rows.updates.iter().map(|id| values[id.index()][0]).collect();
 
         Ok(RowValues { left, factor, updates, stores })
+    }
+
+    /// Computes the columns of one row that the calling thread owns in the registers of a WGMMA product.
+    ///
+    /// Every thread of the warp must call this function, because reductions exchange values between the four threads
+    /// that share a row.
+    ///
+    /// # Parameters
+    ///
+    ///   - `block`: Block that receives the instructions.
+    ///   - `body`: Loop body from which `rows` was planned.
+    ///   - `rows`: Plan that satisfies [`Rows::supports_fragments`] and has at most one projection.
+    ///   - `row`: Logical row.
+    ///   - `column`: First column that the thread owns, which is twice its position among the four threads.
+    ///   - `inputs`: Value of each source atom except the projection, as in [`Self::compute_rows`].
+    ///   - `projection`: Owned columns of the projection. Empty if the rows do not read one.
+    pub(super) fn compute_fragment<Extension: KernelExtension>(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        rows: &Rows,
+        row: KernelValue<'c, 't>,
+        column: KernelValue<'c, 't>,
+        inputs: &[(AtomId, KernelValue<'c, 't>)],
+        projection: &[KernelValue<'c, 't>],
+    ) -> Result<RowFragment<'c, 't>, Error> {
+        debug_assert!(rows.supports_fragments(body) && rows.products.len() <= 1);
+        let start = RowStart { paired_column: None, row, column: Some(column), interleaved: true };
+        let widths = rows.fragment_widths();
+        let mut values = vec![Vec::new(); widths.len()];
+        if let Some(id) = rows.products.first() {
+            values[id.index()] = projection.to_vec();
+        }
+
+        // The threads of a warp own different columns, so the predicate is evaluated for each of them without a vote.
+        self.load_row_inputs(block, body, rows, inputs, &widths, &mut values, start)?;
+        self.evaluate_rows(block, body, rows, inputs, &widths, &mut values, start, Selections::Evaluated)?;
+
+        Ok(RowFragment {
+            left: rows.left.map(|id| values[id.index()].clone()).unwrap_or_default(),
+            factor: rows.factor.map(|id| values[id.index()][0]),
+            updates: rows.updates.iter().map(|id| values[id.index()][0]).collect(),
+            stores: rows.stores.iter().map(|id| values[id.index()].clone()).collect(),
+        })
     }
 
     /// Computes the two transformed tiles of the whole-product schedule and writes three tiles to shared memory.
@@ -1188,11 +1346,12 @@ impl<'c, 't> Lowering<'c, 't> {
         let location = self.location;
 
         for first in (0..128).step_by(STRIP) {
-            let start = RowStart { paired_column: None, row: self.thread, column: Some(self.index(block, first)?) };
+            let column = Some(self.index(block, first)?);
+            let start = RowStart { paired_column: None, row: self.thread, column, interleaved: false };
             let mut values = vec![Vec::new(); widths.len()];
             self.load_row_inputs(block, body, rows, inputs, &widths, &mut values, start)?;
             self.load_projections(block, rows, lane, |i| i * 128, first, &widths, &mut values)?;
-            self.evaluate_rows(block, body, rows, inputs, &widths, &mut values, start, None)?;
+            self.evaluate_rows(block, body, rows, inputs, &widths, &mut values, start, Selections::Evaluated)?;
 
             // The swizzle preserves each aligned 16-byte sector, so eight consecutive `BF16` columns need one store. In
             // the transposed tile adjacent threads instead write neighboring elements of the same row, so each element
@@ -1326,7 +1485,8 @@ impl<'c, 't> Lowering<'c, 't> {
 
         // Prove the predicate for the complete rows once per warp. On partial tiles, where the proof fails, each
         // fallback evaluates only the columns that the thread owns.
-        let mut all = self.all_columns(block, body, rows, inputs, logical)?;
+        let proof = self.all_columns(block, body, rows, inputs, logical)?;
+        let mut all = proof;
         if rows.masks_projection() && all.is_none() {
             // Bounds are only a shortcut. An unbounded index expression always takes the path that checks every owned
             // column before fetching the shift.
@@ -1355,14 +1515,15 @@ impl<'c, 't> Lowering<'c, 't> {
                 let step = self.index(block, first)?;
                 append(block, arith::addi(column, step, location)?)?
             };
-            Ok(RowStart { paired_column: None, row: logical, column: Some(column) })
+            Ok(RowStart { paired_column: None, row: logical, column: Some(column), interleaved: false })
         };
 
         let evaluate = |block: &mut DetachedBlock<'c, 't>,
                         widths: &[usize],
                         values: &mut [Vec<KernelValue<'c, 't>>],
                         first: usize,
-                        loaded: bool| {
+                        loaded: bool,
+                        selections: Selections<'c, 't>| {
             let origin = origin(block, first)?;
             self.load_row_inputs(block, body, rows, inputs, widths, values, origin)?;
 
@@ -1370,12 +1531,12 @@ impl<'c, 't> Lowering<'c, 't> {
                 self.load_projections(block, rows, source, |i| projections[i], first, widths, values)?;
             }
 
-            self.evaluate_rows(block, body, rows, inputs, widths, values, origin, all)
+            self.evaluate_rows(block, body, rows, inputs, widths, values, origin, selections)
         };
 
         if let Some(scales) = scales {
             let values = &mut strips[0];
-            evaluate(block, &widths, values, 0, false)?;
+            evaluate(block, &widths, values, 0, false, all.into())?;
             let rows = [&values[rows.stores[0].index()][..], &values[rows.stores[1].index()][..]];
             return self.publish_scaled_rows(block, group, logical, column, rows, [first, second, exchange], scales);
         }
@@ -1470,169 +1631,212 @@ impl<'c, 't> Lowering<'c, 't> {
                 self.when(block, first_lane, |block| self.signal_leader(block, barriers, signal))
             };
 
-            // The reduction can replace the upper source columns as soon as every reader has both stages in registers.
-            // No thread may pack over another group's unread columns.
-            for (stage, values) in strips.iter_mut().enumerate() {
-                self.load_projections(block, rows, source, |i| projections[i], stage * stage_columns, initial, values)?;
-            }
-
-            if barriers.release_by_warp() {
-                // All lanes of a warp have the same visit number. The first visit has no preceding reduction.
-                self.when(block, previous, |block| signal_warp(block, READERS_DONE))?;
-            } else {
-                join_readers(block)?;
-                let issue = append(block, arith::andi(previous, leader, location)?)?;
-                self.when(block, issue, |block| self.signal_leader(block, barriers, READERS_DONE))?;
-            }
-
-            if rows.masks_projection() {
-                // Keep both fragments in registers across a single optional branch. Only the fallback evaluates
-                // individual comparisons. No shift has been loaded yet.
-                let projection = rows.products[0].index();
-                let all = all.unwrap();
-                let mut direct = self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
-                let original = strips.iter().flat_map(|values| values[projection].iter().copied()).collect::<Vec<_>>();
-                direct.append_operation(scf::r#yield(&original, location)?)?;
-
-                let mut fallback = self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
-                let mut needed = rows.required_widths(body, [rows.predicate.unwrap()], None);
-                for width in &mut needed {
-                    *width = (*width).min(fragment);
-                }
-
-                let hidden = self.literal(&mut fallback, DataType::F32, u64::from(f32::NEG_INFINITY.to_bits()))?;
-                let mut result = Vec::with_capacity(original.len());
-                for (stage, values) in strips.iter().enumerate() {
-                    let first = origin(&mut fallback, stage * stage_columns)?;
-                    let mut local = vec![Vec::new(); needed.len()];
-                    self.load_row_inputs(&mut fallback, body, rows, inputs, &needed, &mut local, first)?;
-                    self.evaluate_rows(&mut fallback, body, rows, inputs, &needed, &mut local, first, None)?;
-                    let mask = &local[rows.predicate.unwrap().index()];
-                    for (&condition, &value) in mask.iter().zip(&values[projection]) {
-                        result.push(append(&mut fallback, arith::select(condition, value, hidden, location)?)?);
-                    }
-                }
-
-                fallback.append_operation(scf::r#yield(&result, location)?)?;
-
-                let types = vec![hidden.r#type()?; original.len()];
-                let branch = block.append_operation(scf::r#if(
-                    all,
-                    &types,
-                    direct.try_into()?,
-                    Some(fallback.try_into()?),
-                    location,
-                )?)?;
-
-                for (i, value) in strips.iter_mut().flat_map(|values| &mut values[projection]).enumerate() {
-                    *value = branch.result(i)?.as_ref();
-                }
-            }
-
-            // Both fragments are resident. With a shared join, evaluate them together so the second fragment's
-            // arithmetic can overlap the first one's before the reader barrier and the destructive stores.
-            let shared_join = fragment_join == FragmentJoin::Shared;
-            if shared_join {
+            // The entire visit, with each load, publication and store.
+            let publish = |block: &mut DetachedBlock<'c, 't>,
+                           strips: &mut [Vec<Vec<KernelValue<'c, 't>>>],
+                           selections: Selections<'c, 't>|
+             -> Result<(), Error> {
+                // The reduction can replace the upper source columns as soon as every reader has both stages in
+                // registers. No thread may pack over another group's unread columns.
                 for (stage, values) in strips.iter_mut().enumerate() {
-                    evaluate(block, initial, values, stage * stage_columns, true)?;
+                    self.load_projections(
+                        block,
+                        rows,
+                        source,
+                        |i| projections[i],
+                        stage * stage_columns,
+                        initial,
+                        values,
+                    )?;
                 }
-            }
 
-            for (stage, values) in strips.iter_mut().enumerate() {
-                if !shared_join {
-                    evaluate(block, initial, values, stage * stage_columns, true)?;
-                }
-
-                if barriers.release_by_warp() && stage == 0 {
+                if barriers.release_by_warp() {
+                    // All lanes of a warp have the same visit number. The first visit has no preceding reduction.
+                    self.when(block, previous, |block| signal_warp(block, READERS_DONE))?;
+                } else {
                     join_readers(block)?;
+                    let issue = append(block, arith::andi(previous, leader, location)?)?;
+                    self.when(block, issue, |block| self.signal_leader(block, barriers, READERS_DONE))?;
                 }
 
-                store_packed(block, 0, stage, &values[rows.stores[1].index()])?;
-            }
+                if rows.masks_projection() && !matches!(selections, Selections::Proven) {
+                    // Keep both fragments in registers across a single optional branch. Only the fallback evaluates
+                    // individual comparisons. No shift has been loaded yet.
+                    let projection = rows.products[0].index();
+                    let all = all.unwrap();
+                    let mut direct = self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
+                    let original =
+                        strips.iter().flat_map(|values| values[projection].iter().copied()).collect::<Vec<_>>();
+                    direct.append_operation(scf::r#yield(&original, location)?)?;
 
-            self.tmem_complete(block, Tcgen05WaitKind::Store)?;
-
-            // A shared join orders both the first publication and every read that either late store can replace.
-            // The issuer must be able to finish the second projection without this publication.
-            if shared_join {
-                self.acquire_split_product(block, barriers, Completion::Projected(1), phase)?;
-                self.load_projections(block, rows, source, |i| projections[i], 0, &widths, &mut strips[0])?;
-            }
-
-            join_readers(block)?;
-
-            self.when(block, leader, |block| {
-                if let Some(signal) = barriers.early_release() {
-                    self.integer_intrinsic(block, "llvm.nvvm.mbarrier.arrive.shared", &[signal], 64)?;
-                }
-                self.signal_leader(block, barriers, Completion::Transformed)
-            })?;
-
-            if !shared_join {
-                self.acquire_split_product(block, barriers, Completion::Projected(1), phase)?;
-            }
-
-            if let Some(completion) = barriers.late_rows() {
-                self.wait_cluster_barrier(block, completion, phase)?;
-            }
-
-            // A stage is one quadrant of the reduction input. Both groups write adjacent fragments of the same row.
-            // XOR the group offset into the existing 128-byte swizzle.
-            let bytes = self.integer(block, 32, (fragment * 2) as u64)?;
-            let part = append(block, arith::muli(warp_group, bytes, location)?)?;
-            let keep = append(block, arith::xori(target, part, location)?)?;
-            let keep = append(block, arith::addi(exchange, keep, location)?)?;
-            let send = append(block, arith::xori(offset, part, location)?)?;
-            let send = append(block, arith::addi(first, send, location)?)?;
-            let first_rank = append(block, arith::cmpi(rank, zero, IntegerComparisonPredicate::Equal, location)?)?;
-            let second_rank = append(block, arith::cmpi(rank, one, IntegerComparisonPredicate::Equal, location)?)?;
-            for (stage, values) in strips.iter_mut().enumerate() {
-                let first = stage * stage_columns;
-                if fragment_join == FragmentJoin::AfterEvaluation {
-                    evaluate(block, &widths, values, first, false)?;
-                } else if !shared_join || stage != 0 {
-                    self.load_projections(block, rows, source, |i| projections[i], first, &widths, values)?;
-                }
-
-                if !shared_join {
-                    if stage != 0 {
-                        self.tmem_complete(block, Tcgen05WaitKind::Store)?;
+                    let mut fallback = self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
+                    let mut needed = rows.required_widths(body, [rows.predicate.unwrap()], None);
+                    for width in &mut needed {
+                        *width = (*width).min(fragment);
                     }
-                    join_readers(block)?;
+
+                    let hidden = self.literal(&mut fallback, DataType::F32, u64::from(f32::NEG_INFINITY.to_bits()))?;
+                    let mut result = Vec::with_capacity(original.len());
+                    for (stage, values) in strips.iter().enumerate() {
+                        let first = origin(&mut fallback, stage * stage_columns)?;
+                        let mut local = vec![Vec::new(); needed.len()];
+                        self.load_row_inputs(&mut fallback, body, rows, inputs, &needed, &mut local, first)?;
+                        self.evaluate_rows(
+                            &mut fallback,
+                            body,
+                            rows,
+                            inputs,
+                            &needed,
+                            &mut local,
+                            first,
+                            Selections::Evaluated,
+                        )?;
+                        let mask = &local[rows.predicate.unwrap().index()];
+                        for (&condition, &value) in mask.iter().zip(&values[projection]) {
+                            result.push(append(&mut fallback, arith::select(condition, value, hidden, location)?)?);
+                        }
+                    }
+
+                    fallback.append_operation(scf::r#yield(&result, location)?)?;
+
+                    let types = vec![hidden.r#type()?; original.len()];
+                    let branch = block.append_operation(scf::r#if(
+                        all,
+                        &types,
+                        direct.try_into()?,
+                        Some(fallback.try_into()?),
+                        location,
+                    )?)?;
+
+                    for (i, value) in strips.iter_mut().flat_map(|values| &mut values[projection]).enumerate() {
+                        *value = branch.result(i)?.as_ref();
+                    }
                 }
 
-                if fragment_join != FragmentJoin::AfterEvaluation {
-                    evaluate(block, &widths, values, first, true)?;
+                // Both fragments are resident. With a shared join, evaluate them together so the second fragment's
+                // arithmetic can overlap the first one's before the reader barrier and the destructive stores.
+                let shared_join = fragment_join == FragmentJoin::Shared;
+                if shared_join {
+                    for (stage, values) in strips.iter_mut().enumerate() {
+                        evaluate(block, initial, values, stage * stage_columns, true, selections)?;
+                    }
                 }
 
-                if stage == 0 {
-                    self.when(block, previous, |block| {
-                        self.acquire_split_product(block, barriers, Completion::Reduced, alternate)
-                    })?;
+                for (stage, values) in strips.iter_mut().enumerate() {
+                    if !shared_join {
+                        evaluate(block, initial, values, stage * stage_columns, true, selections)?;
+                    }
+
+                    if barriers.release_by_warp() && stage == 0 {
+                        join_readers(block)?;
+                    }
+
+                    store_packed(block, 0, stage, &values[rows.stores[1].index()])?;
                 }
 
-                let update = &values[rows.stores[0].index()];
-                store_packed(block, 1, stage, update)?;
-                let keep_here = if stage == 0 { first_rank } else { second_rank };
-                self.when(block, keep_here, |block| store_shared(block, keep, update))?;
-            }
+                self.tmem_complete(block, Tcgen05WaitKind::Store)?;
 
-            // The local matrix product consumes only tensor memory. One lane per warp publishes its stores without
-            // waiting for the outgoing shared buffer.
-            self.tmem_complete(block, Tcgen05WaitKind::Store)?;
-            signal_warp(block, Completion::Partial(1))?;
+                // A shared join orders both the first publication and every read that either late store can replace.
+                // The issuer must be able to finish the second projection without this publication.
+                if shared_join {
+                    self.acquire_split_product(block, barriers, Completion::Projected(1), phase)?;
+                    self.load_projections(block, rows, source, |i| projections[i], 0, &widths, &mut strips[0])?;
+                }
 
-            // The second block's previous send is acquired through the reduction. Its peer needs a separate
-            // acknowledgment from the relay before writing the same bytes.
-            let wait = append(block, arith::andi(previous, first_rank, location)?)?;
-            self.when(block, wait, |block| {
-                self.wait_cluster_barrier(block, barriers.completion(SOURCE_RELEASED), alternate)
-            })?;
+                join_readers(block)?;
 
-            let [left, right] = strips.as_slice() else { unreachable!() };
-            let update = rows.stores[0].index();
-            self.when(block, first_rank, |block| store_shared(block, send, &right[update]))?;
-            return self.when(block, second_rank, |block| store_shared(block, send, &left[update]));
+                self.when(block, leader, |block| {
+                    if let Some(signal) = barriers.early_release() {
+                        self.integer_intrinsic(block, "llvm.nvvm.mbarrier.arrive.shared", &[signal], 64)?;
+                    }
+                    self.signal_leader(block, barriers, Completion::Transformed)
+                })?;
+
+                if !shared_join {
+                    self.acquire_split_product(block, barriers, Completion::Projected(1), phase)?;
+                }
+
+                if let Some(completion) = barriers.late_rows() {
+                    self.wait_cluster_barrier(block, completion, phase)?;
+                }
+
+                // A stage is one quadrant of the reduction input. Both groups write adjacent fragments of the same row.
+                // XOR the group offset into the existing 128-byte swizzle.
+                let bytes = self.integer(block, 32, (fragment * 2) as u64)?;
+                let part = append(block, arith::muli(warp_group, bytes, location)?)?;
+                let keep = append(block, arith::xori(target, part, location)?)?;
+                let keep = append(block, arith::addi(exchange, keep, location)?)?;
+                let send = append(block, arith::xori(offset, part, location)?)?;
+                let send = append(block, arith::addi(first, send, location)?)?;
+                let first_rank = append(block, arith::cmpi(rank, zero, IntegerComparisonPredicate::Equal, location)?)?;
+                let second_rank = append(block, arith::cmpi(rank, one, IntegerComparisonPredicate::Equal, location)?)?;
+                for (stage, values) in strips.iter_mut().enumerate() {
+                    let first = stage * stage_columns;
+                    if fragment_join == FragmentJoin::AfterEvaluation {
+                        evaluate(block, &widths, values, first, false, selections)?;
+                    } else if !shared_join || stage != 0 {
+                        self.load_projections(block, rows, source, |i| projections[i], first, &widths, values)?;
+                    }
+
+                    if !shared_join {
+                        if stage != 0 {
+                            self.tmem_complete(block, Tcgen05WaitKind::Store)?;
+                        }
+                        join_readers(block)?;
+                    }
+
+                    if fragment_join != FragmentJoin::AfterEvaluation {
+                        evaluate(block, &widths, values, first, true, selections)?;
+                    }
+
+                    if stage == 0 {
+                        self.when(block, previous, |block| {
+                            self.acquire_split_product(block, barriers, Completion::Reduced, alternate)
+                        })?;
+                    }
+
+                    let update = &values[rows.stores[0].index()];
+                    store_packed(block, 1, stage, update)?;
+                    let keep_here = if stage == 0 { first_rank } else { second_rank };
+                    self.when(block, keep_here, |block| store_shared(block, keep, update))?;
+                }
+
+                // The local matrix product consumes only tensor memory. One lane per warp publishes its stores without
+                // waiting for the outgoing shared buffer.
+                self.tmem_complete(block, Tcgen05WaitKind::Store)?;
+                signal_warp(block, Completion::Partial(1))?;
+
+                // The second block's previous send is acquired through the reduction. Its peer needs a separate
+                // acknowledgment from the relay before writing the same bytes.
+                let wait = append(block, arith::andi(previous, first_rank, location)?)?;
+                self.when(block, wait, |block| {
+                    self.wait_cluster_barrier(block, barriers.completion(SOURCE_RELEASED), alternate)
+                })?;
+
+                let [left, right] = &*strips else { unreachable!() };
+                let update = rows.stores[0].index();
+                self.when(block, first_rank, |block| store_shared(block, send, &right[update]))?;
+                self.when(block, second_rank, |block| store_shared(block, send, &left[update]))
+            };
+
+            let Some(proof) = proof else { return publish(block, &mut strips, all.into()) };
+
+            // Give the complete visit its own path when no column is masked, so that it contains no branch between the
+            // two projections. The branch directly follows the vote, because the assembler otherwise treats the joins
+            // of the two paths as possibly divergent. Both paths have the same handoffs. In the other path the proof is
+            // known to be false, which removes the guards of its selections.
+            let mut direct = self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
+            publish(&mut direct, &mut strips.clone(), Selections::Proven)?;
+
+            // LLVM would otherwise merge the last shared stores of both paths and repack each of their elements.
+            self.inline_assembly(&mut direct, "", "=r,~{memory}", &[], word.as_ref())?;
+            direct.append_operation(scf::r#yield(&[], location)?)?;
+            let mut fallback = self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
+            publish(&mut fallback, &mut strips, Selections::Guarded(proof))?;
+            fallback.append_operation(scf::r#yield(&[], location)?)?;
+            let (direct, fallback) = (direct.try_into()?, fallback.try_into()?);
+            block.append_operation(scf::r#if(proof, &[], direct, Some(fallback), location)?)?;
+            return Ok(());
         }
 
         let mut publish = |block: &mut DetachedBlock<'c, 't>, widths: &[usize]| -> Result<(), Error> {
@@ -1663,7 +1867,7 @@ impl<'c, 't> Lowering<'c, 't> {
             }
 
             for (i, values) in strips.iter_mut().enumerate() {
-                evaluate(block, widths, values, i * strip, release)?;
+                evaluate(block, widths, values, i * strip, release, all.into())?;
             }
 
             if wide {
@@ -1931,7 +2135,8 @@ impl<'c, 't> Lowering<'c, 't> {
         self.shared_pointer_at(block, address)
     }
 
-    /// Loads the elements that row `thread` owns of a staged tile at the shared byte address `address`.
+    /// Loads the elements that a thread owns of a staged tile. `address` is the shared byte address of its first column
+    /// in the first row, and `start` selects the row and the distance between columns.
     ///
     /// Consecutive elements share wide loads. The columns of a transposed tile need one load each, and the threads of a
     /// warp then read neighboring elements.
@@ -1941,9 +2146,10 @@ impl<'c, 't> Lowering<'c, 't> {
         address: KernelValue<'c, 't>,
         row: StagedRow,
         data_type: DataType,
-        thread: KernelValue<'c, 't>,
+        start: RowStart<'c, 't>,
     ) -> Result<Vec<KernelValue<'c, 't>>, Error> {
         let location = self.location;
+        let RowStart { row: thread, interleaved, .. } = start;
         let bytes = data_type.bit_width() / 8;
         let element = element_type(self.mlir_context, data_type)?;
         let period = self.index(block, row.period)?;
@@ -1957,7 +2163,18 @@ impl<'c, 't> Lowering<'c, 't> {
         let base = append(block, arith::addi(address, start, location)?)?;
 
         let mut values = Vec::with_capacity(row.width);
-        if row.width > 1 && row.column_stride == 1 {
+        if row.width > 1 && interleaved && row.column_stride == 1 {
+            let alignment = [row.row_stride, row.group, 2].into_iter().filter(|&stride| stride != 0);
+            let alignment = Some((alignment.map(|stride| 1 << stride.trailing_zeros()).min().unwrap() * bytes) as i64);
+            let dimensions = [VectorTypeDimension::Fixed(2)];
+            let vector = self.mlir_context.vector_type(element, &dimensions, location)?;
+            for pair in 0..row.width / 2 {
+                let address = self.add_offset(block, base, pair * 8 * bytes)?;
+                let pointer = self.shared_pointer_at(block, address)?;
+                let elements = append(block, llvm::load(pointer, vector, alignment, false, location)?)?;
+                self.unpack_row_pair(block, elements, element, &mut values)?;
+            }
+        } else if row.width > 1 && row.column_stride == 1 {
             let alignment = [row.row_stride * bytes, row.group * bytes, 16]
                 .into_iter()
                 .filter(|&size| size != 0)
@@ -1974,6 +2191,7 @@ impl<'c, 't> Lowering<'c, 't> {
             }
         } else {
             for column in 0..row.width {
+                let column = if interleaved { column / 2 * 8 + column % 2 } else { column };
                 let address = self.add_offset(block, base, column * row.column_stride * bytes)?;
                 let pointer = self.shared_pointer_at(block, address)?;
                 values.push(append(block, llvm::load(pointer, element, Some(bytes as i64), false, location)?)?);
@@ -2032,7 +2250,8 @@ impl<'c, 't> Lowering<'c, 't> {
         for &(id, row) in &rows.staged {
             if row.width == 1 && data_type(id) == Some(DataType::U32) {
                 let &(_, address) = inputs.iter().find(|(atom, _)| *atom == row.load).unwrap();
-                let value = self.staged_row(block, address, row, DataType::U32, thread)?[0];
+                let start = RowStart { paired_column: None, row: thread, column: None, interleaved: false };
+                let value = self.staged_row(block, address, row, DataType::U32, start)?[0];
                 bounds[id.index()] = Some((value, value));
             }
         }
@@ -2244,6 +2463,14 @@ impl<'c, 't> Lowering<'c, 't> {
             }
 
             let data_type = array(id).data_type();
+            if start.interleaved {
+                // All threads read the same row, each at its own columns.
+                let row = StagedRow { load: id, period: rows.height, group: 0, row_stride: 0, column_stride: 1, width };
+                let base = address(block, input, data_type.bit_width() / 8)?;
+                values[id.index()] = self.staged_row(block, base, row, data_type, start)?;
+                continue;
+            }
+
             let element = element_type(self.mlir_context, data_type)?;
             let (row, offset) = if let Some(index) = rows.products.iter().position(|&product| product == id) {
                 (input, index * width)
@@ -2271,7 +2498,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 let data_type = array(id).data_type();
                 let stride = row.column_stride * (data_type.bit_width() / 8);
                 let base = if width == 1 { base } else { address(block, base, stride)? };
-                values[id.index()] = self.staged_row(block, base, StagedRow { width, ..row }, data_type, start.row)?;
+                values[id.index()] = self.staged_row(block, base, StagedRow { width, ..row }, data_type, start)?;
             }
         }
 
@@ -2283,9 +2510,9 @@ impl<'c, 't> Lowering<'c, 't> {
     /// The caller must have loaded the sources with [`Lowering::load_row_inputs`] or [`Lowering::load_projections`].
     /// On return, each entry of `values` with a non-zero width holds that number of elements.
     ///
-    /// If `all` is present, it is the result of [`Lowering::all_columns`] and each selection on the planned predicate
-    /// becomes an `scf.if`. The direct path yields the true input. The fallback block reuses the values that the
-    /// enclosing block already computed and evaluates just the predicate, its missing producers and the selection.
+    /// With [`Selections::Guarded`], each selection on the planned predicate becomes an `scf.if`. The direct path
+    /// yields the true input. The fallback block reuses the values that the enclosing block already computed and
+    /// evaluates just the predicate, its missing producers and the selection.
     /// It receives no further guard. All other instructions run once in the enclosing block on both paths, so their
     /// evaluation order and rounding do not depend on which path runs.
     #[allow(clippy::too_many_arguments)]
@@ -2298,7 +2525,7 @@ impl<'c, 't> Lowering<'c, 't> {
         widths: &[usize],
         values: &mut [Vec<KernelValue<'c, 't>>],
         start: RowStart<'c, 't>,
-        all: Option<KernelValue<'c, 't>>,
+        selections: Selections<'c, 't>,
     ) -> Result<(), Error> {
         let array = |id: AtomId| body.atoms()[id.index()].r#type().as_array_type().unwrap().clone();
 
@@ -2376,6 +2603,7 @@ impl<'c, 't> Lowering<'c, 't> {
                             if width > 1 && axis == dimensions.len() - 1 {
                                 let mut row = Vec::with_capacity(width);
                                 for column in 0..width {
+                                    let column = if start.interleaved { column / 2 * 8 + column % 2 } else { column };
                                     let mut coordinate = self.index(block, column)?;
                                     if let Some(first) = start.column {
                                         coordinate = append(block, arith::addi(first, coordinate, location)?)?;
@@ -2392,8 +2620,13 @@ impl<'c, 't> Lowering<'c, 't> {
                             broadcast(input(1), width)
                         }
                         ArrayOperation::Select(_)
+                            if Some(inputs[0]) == rows.predicate && matches!(selections, Selections::Proven) =>
+                        {
+                            broadcast(input(1), width)
+                        }
+                        ArrayOperation::Select(_)
                             if Some(inputs[0]) == rows.predicate
-                                && let Some(all) = all =>
+                                && let Selections::Guarded(all) = selections =>
                         {
                             // Keep the predicate local to the fallback, even though another selection may evaluate it
                             // again. Retaining a wide row of Booleans across other operations would keep those
@@ -2414,7 +2647,16 @@ impl<'c, 't> Lowering<'c, 't> {
                             let mut local = values.to_vec();
 
                             self.load_row_inputs(&mut fallback, body, rows, captures, &needed, &mut local, start)?;
-                            self.evaluate_rows(&mut fallback, body, rows, captures, &needed, &mut local, start, None)?;
+                            self.evaluate_rows(
+                                &mut fallback,
+                                body,
+                                rows,
+                                captures,
+                                &needed,
+                                &mut local,
+                                start,
+                                Selections::Evaluated,
+                            )?;
 
                             fallback.append_operation(scf::r#yield(&local[output.index()], location)?)?;
 
@@ -2435,6 +2677,9 @@ impl<'c, 't> Lowering<'c, 't> {
                         | ArrayOperation::Transpose(_)
                         | ArrayOperation::Broadcast(_)
                         | ArrayOperation::BroadcastLike(_) => broadcast(input(0), width),
+                        ArrayOperation::Reduce(reduction) if start.interleaved => {
+                            vec![self.reduce_fragment(block, reduction.kind(), data_type, input(0), reassociate)?]
+                        }
                         ArrayOperation::Reduce(reduction)
                             if reassociate
                                 && data_type == DataType::F32
@@ -2821,6 +3066,92 @@ impl<'c, 't> Lowering<'c, 't> {
         self.combine(block, kind, DataType::F32, None, identity, partial)
     }
 
+    /// Reduces a row whose columns are [interleaved](RowStart::interleaved) between four consecutive threads, which all
+    /// receive the result.
+    ///
+    /// Thread `k` of the four owns the columns `2 * k` and `2 * k + 1` of every group of eight.
+    ///
+    /// ```text
+    /// independent   two partial results per thread ─▶ exchange at distance 1 ─▶ distance 2 ─▶ add the two results
+    /// ordered       thread 0 folds columns 0..2 ─▶ thread 1 folds 2..4 ─▶ … ─▶ thread 0 folds 8..10 ─▶ …
+    /// ```
+    ///
+    /// The first form adds the same partial sums as [`Self::reassociate_row`] with eight accumulators, so the rounding
+    /// is identical. It also serves the reductions whose result never depends on the order, i.e., extrema and integer
+    /// sums. The second form preserves the order of [`Self::reduce_row`] at the cost of one exchange per pair of
+    /// columns.
+    fn reduce_fragment(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        kind: ReductionKind,
+        data_type: DataType,
+        fragment: &[KernelValue<'c, 't>],
+        reassociate: bool,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let location = self.location;
+        let pairs = fragment.as_chunks::<2>().0;
+        let identity = self.literal(block, data_type, reduction_identity(kind, data_type))?;
+        let extremum =
+            matches!(kind, ReductionKind::Max | ReductionKind::Min | ReductionKind::Any | ReductionKind::All);
+        let (shift, result) = if extremum
+            || data_type != DataType::F32
+            || reassociate && kind == ReductionKind::Sum && self.row_reduction == RowReduction::Eight
+        {
+            let [mut low, mut high] = pairs[0];
+            for &[first, second] in &pairs[1..] {
+                low = self.combine(block, kind, data_type, None, low, first)?;
+                high = self.combine(block, kind, data_type, None, high, second)?;
+            }
+
+            // An extremum needs only one exchanged value. A sum has to keep the two partial sums apart until the end.
+            if extremum {
+                low = self.combine(block, kind, data_type, None, low, high)?;
+                for bit in [1, 2] {
+                    let peer = self.shuffle(block, low, bit)?;
+                    low = self.combine(block, kind, data_type, None, low, peer)?;
+                }
+            } else {
+                for bit in [1, 2] {
+                    for partial in [&mut low, &mut high] {
+                        let peer = self.shuffle(block, *partial, bit)?;
+                        *partial = self.combine(block, kind, data_type, None, *partial, peer)?;
+                    }
+                }
+                low = self.combine(block, kind, data_type, None, low, high)?;
+            }
+
+            (None, self.combine(block, kind, data_type, None, identity, low)?)
+        } else {
+            let shift = if kind == ReductionKind::LogSumExp {
+                let maximum = self.reduce_fragment(block, ReductionKind::Max, data_type, fragment, false)?;
+                Some(self.reduction_shift(block, data_type, maximum)?)
+            } else {
+                None
+            };
+
+            let word = self.mlir_context.signless_integer_type(32);
+            let thread = append(block, arith::index_castui(self.thread, word, location)?)?;
+            let mask = self.integer(block, 32, 28)?;
+            let first = append(block, arith::andi(thread, mask, location)?)?;
+            let warp = self.integer(block, 32, 32)?;
+            let owners = (0..4).map(|owner| self.add_offset(block, first, owner)).collect::<Result<Vec<_>, _>>()?;
+
+            let mut result = identity;
+            for pair in pairs {
+                for &owner in &owners {
+                    for &value in pair {
+                        result = self.combine(block, kind, data_type, shift, result, value)?;
+                    }
+                    result = append(block, gpu::shuffle(result, owner, warp, gpu::ShuffleMode::Index, location)?)?;
+                }
+            }
+
+            (shift, result)
+        };
+
+        self.reduction_result(block, kind, data_type, 4 * fragment.len(), shift, result)
+    }
+
     /// Reduces the elements of one row to a scalar.
     ///
     /// The function uses exactly the scalar carry order of the ordinary lowering, including its initial identity. It
@@ -2847,6 +3178,22 @@ impl<'c, 't> Lowering<'c, 't> {
 
         self.reduction_result(block, kind, data_type, row.len(), shift, result)
     }
+}
+
+/// Columns of one row that a thread computes next to three other threads, which own the remaining columns. Each list
+/// holds the elements in the order of [`RowStart::interleaved`]. All four threads hold the same scalars.
+pub(super) struct RowFragment<'c, 't> {
+    /// Owned columns of the left-hand side input to the accumulating product. Empty if the loop has no update.
+    pub(super) left: Vec<KernelValue<'c, 't>>,
+
+    /// Scalar that multiplies the row of the running sum before the update, if the loop rescales the sum.
+    pub(super) factor: Option<KernelValue<'c, 't>>,
+
+    /// Row scalars for the next iteration in carry order.
+    pub(super) updates: Vec<KernelValue<'c, 't>>,
+
+    /// Owned columns of each stored array in store order. An array with one element per row has a single value.
+    pub(super) stores: Vec<Vec<KernelValue<'c, 't>>>,
 }
 
 /// Register values of one thread at the end of the row operations of an iteration.
@@ -2902,6 +3249,10 @@ struct RowStart<'c, 't> {
 
     /// First column. Absent if the thread evaluates a whole row, which starts at column zero.
     column: Option<KernelValue<'c, 't>>,
+
+    /// Whether the thread owns two adjacent columns out of every eight, as in the registers of a WGMMA product. Element
+    /// `i` is then `i / 2 * 8 + i % 2` columns after the first one. Otherwise the columns are consecutive.
+    interleaved: bool,
 }
 
 /// Position of one thread's row in a staged tile. All distances are in elements.
@@ -2913,10 +3264,11 @@ struct StagedRow {
     /// Tile load that supplies the elements.
     load: AtomId,
 
-    /// Number of consecutive threads with evenly spaced rows. This is 128 if a single matrix covers all threads.
+    /// Number of consecutive threads with evenly spaced rows. This is the number of rows if a single matrix covers
+    /// them.
     period: usize,
 
-    /// Distance between the rows of threads that are `period` apart. Zero if `period` is 128.
+    /// Distance between the rows of threads that are `period` apart. Zero if `period` is the number of rows.
     group: usize,
 
     /// Distance between the rows of neighboring threads within a period. Zero if they share a row.
@@ -2930,17 +3282,18 @@ struct StagedRow {
 }
 
 impl StagedRow {
-    /// Recognizes the source positions of a matrix with one row for each of the 128 threads.
+    /// Recognizes the source positions of a matrix with `rows` rows, which have one thread each. Threads that share a
+    /// row use the same position.
     ///
     /// `sources` holds the position in the tile of each matrix element in row-major order. Returns `None` if the
     /// positions do not follow the regular pattern of this type. Also returns `None` if every thread reads the same
     /// row, which a single access pattern for the whole warp already serves.
-    fn new(load: AtomId, width: usize, sources: &[usize]) -> Option<Self> {
+    fn new(load: AtomId, rows: usize, width: usize, sources: &[usize]) -> Option<Self> {
         let first = |row: usize| sources[row * width];
         let row_stride = first(1).checked_sub(first(0))?;
         let column_stride = if width > 1 { sources[1].checked_sub(sources[0])? } else { 1 };
-        let period = (1..128).find(|&row| first(row) != first(0) + row * row_stride).unwrap_or(128);
-        let group = if period < 128 { first(period).checked_sub(first(0))? } else { 0 };
+        let period = (1..rows).find(|&row| first(row) != first(0) + row * row_stride).unwrap_or(rows);
+        let group = if period < rows { first(period).checked_sub(first(0))? } else { 0 };
         let row = Self { load, period, group, row_stride, column_stride, width };
 
         let matches = sources.iter().enumerate().all(|(index, &source)| {
@@ -2951,11 +3304,12 @@ impl StagedRow {
     }
 }
 
-/// Finds the arrays with one row per thread among the tile loads in `staged` and their shape changes. Each result pairs
-/// the array with the position of its rows in the tile.
+/// Finds the arrays with `height` rows among the tile loads in `staged` and their shape changes. Each result pairs the
+/// array with the position of its rows in the tile.
 fn staged_rows<Extension: KernelExtension>(
     body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
     staged: &[AtomId],
+    height: usize,
     columns: usize,
 ) -> Vec<(AtomId, StagedRow)> {
     let mut rows = Vec::new();
@@ -2963,11 +3317,11 @@ fn staged_rows<Extension: KernelExtension>(
         let Some((load, elements)) = elements else { continue };
         let array = body.atoms()[index].r#type();
         let width = match array.as_array_type().unwrap().static_dimensions().as_deref() {
-            Some([128]) => 1,
-            Some(&[128, width]) if width != 0 => width,
+            Some([rows]) if *rows == height => 1,
+            Some(&[rows, width]) if rows == height && width != 0 => width,
             _ => continue,
         };
-        rows.extend(StagedRow::new(*load, width, elements).map(|row| (AtomId::new(index), row)));
+        rows.extend(StagedRow::new(*load, height, width, elements).map(|row| (AtomId::new(index), row)));
     }
     rows
 }
@@ -3231,6 +3585,112 @@ mod tests {
         let stores = [right.inputs()[1], left.inputs()[1]];
         let rows = Rows::new(body, 128, products, None, None, &[], &[], &stores).unwrap();
         assert!(!rows.supports_early_store(body));
+    }
+
+    #[test]
+    fn test_lowering_fragment_rows() {
+        /// Scales each row by its largest element and sums it. A mask hides all columns from a bound on.
+        #[kernel(crate = "ryft_kernels")]
+        fn scale_rows<const MASK: usize>(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[output(data_type = BF16, shape = [128, 128])] output: &mut Array,
+            #[output(data_type = F32, shape = [128, 1])] sums: &mut Array,
+        ) {
+            let product = left.load().dot::<f32>(right.load());
+            #[specialize]
+            let masked = if MASK == 1 {
+                let columns = iota::<u32>(128).broadcast([128, 128], [1]);
+                select(columns < 200u32, product, 0.0)
+            } else {
+                product
+            };
+            let scaled = masked - masked.max_keep_dims([1]);
+            sums.store(scaled.sum_keep_dims([1]));
+            output.store(scaled as bf16);
+        }
+
+        let left = ArrayType::new_static(DataType::BF16, [128, 32]);
+        let right = ArrayType::new_static(DataType::BF16, [32, 128]);
+
+        for (mask, proven, expected, selections) in [
+            // Without a mask the sums follow every publication. The four partial sums take 60 additions of pairs, which
+            // four more additions and the identity complete.
+            (false, false, [0, 0], 0),
+            (true, true, [0, 0], 0),
+            // The path with a mask adds the elements of each fragment before its publication, so nothing has to wait.
+            (true, false, [44, 60], 128),
+        ] {
+            let definition = if mask {
+                scale_rows::definition::<1>(&left, &right).unwrap()
+            } else {
+                scale_rows::definition::<0>(&left, &right).unwrap()
+            };
+            let body = definition.body().entry_region_ref();
+            let product = body.instructions()[2].outputs()[0];
+            let [.., conversion, _] = body.instructions() else { unreachable!() };
+            let conversion = conversion.outputs()[0];
+            let reduction = |expected| {
+                body.instructions()
+                    .iter()
+                    .find(|instruction| {
+                        matches!(
+                            instruction.operation(),
+                            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Reduce(reduce)))
+                                if reduce.kind() == expected
+                        )
+                    })
+                    .unwrap()
+                    .outputs()[0]
+            };
+            let (factor, sum) = (reduction(ReductionKind::Max), reduction(ReductionKind::Sum));
+            let mut rows =
+                Rows::new(body, 128, vec![product], Some(conversion), Some(factor), &[], &[], &[sum]).unwrap();
+            rows.updates = take(&mut rows.stores);
+
+            let context = Context::new();
+            let location = context.unknown_location();
+            let index = context.index_type().as_ref();
+            let dimensions = [VectorTypeDimension::Fixed(128)];
+            let vector = context.vector_type(context.float32_type(), &dimensions, location).unwrap();
+            let mut block = context.block(&[(index, location), (index, location), (vector.as_ref(), location)]);
+            let mut lowering =
+                lowering(&context, block.argument(0).unwrap().as_ref(), block.argument(1).unwrap().as_ref());
+            lowering.row_reduction = RowReduction::Eight;
+            let inputs = [(product, block.argument(2).unwrap().as_ref())];
+            assert_eq!(lowering.prove_fragment_rows(&mut block, body, &rows, &inputs).unwrap().is_some(), mask);
+
+            let count = |block: &DetachedBlock<'_, '_>, name: &str| {
+                block
+                    .operations()
+                    .unwrap()
+                    .filter(|operation| operation.as_ref().unwrap().name().as_str() == Ok(name))
+                    .count()
+            };
+            let start = count(&block, "arith.select");
+            let mut steps = Vec::new();
+            let updates = lowering
+                .fragment_rows(&mut block, body, &rows, &inputs, 96, None, proven, |block, step| {
+                    let step = match step {
+                        RowStep::Factor(_) => "factor".to_string(),
+                        RowStep::Fragment { first, elements } => format!("{first}..{}", first + elements.len()),
+                        RowStep::Published => "published".to_string(),
+                    };
+                    steps.push((step, count(block, "arith.addf")));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(updates.len(), 1);
+            let mut order = vec![
+                ("factor".to_string(), 0),
+                ("0..96".to_string(), expected[0]),
+                ("96..128".to_string(), expected[1]),
+            ];
+            order.extend((proven || !mask).then(|| ("published".to_string(), 0)));
+            assert_eq!(steps, order);
+            assert_eq!(count(&block, "arith.addf"), 60 + 5);
+            assert_eq!(count(&block, "arith.select") - start, selections);
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Connects the portable definitions with the PTX kernels that schedule them.
 //!
 //! The PTX kernels decide when and where each part of the computation runs. What they compute comes from a
-//! [`VerifiedKernel`](ryft::kernels::VerifiedKernel), which can be the result of automatic differentiation:
+//! [`VerifiedKernel`](ryft_kernels::VerifiedKernel), which can be the result of automatic differentiation:
 //!
 //! ```text
 //!                      ┌──▶ products, windows, layouts, loop ──▶ compared with the tables of the schedule
@@ -12,8 +12,8 @@
 //! The bindings start at the stores of the definition and follow the data. They do not use the names or the order of
 //! instructions. A missing or ambiguous match, a different index and an instruction without a role in the schedule are
 //! errors. So is every attribute of an operation, a parameter or a type that the bindings do not interpret, unless it
-//! has its default value. Only the forms of [`definitions`](super::definitions) are accepted, so another way to write
-//! the same formula is an error as well.
+//! has its default value. Each schedule accepts specific instruction patterns. An equivalent formula can fail to match
+//! if it uses a different pattern.
 //!
 //! For a workload with [`Mask::Lengths`], a definition describes one sequence and has its length as the last parameter.
 //! The schedule contains the comparisons with this length and the values for padding, so the bindings compare them with
@@ -36,8 +36,8 @@
 //! The results may round differently from the definition. Exponentials and logarithms use base two and share a
 //! rounding with sums (see [`ElementwiseArithmetic`]), the reciprocal of a row sum is approximate, and sums over a row
 //! or over several products use the order of the PTX kernel. The caller chooses whether a polynomial replaces some of
-//! the exponentials (see [`Exponentials`]). The normalizers, the probabilities and all products must be finite, since a
-//! hidden score only then has a probability of zero.
+//! the exponentials (see [`Exponentials`]). The normalizers, the probabilities and all products must be finite, since
+//! a hidden score only then has a probability of zero.
 
 mod backward;
 mod conversion;
@@ -46,20 +46,22 @@ mod statistics;
 
 pub(super) use backward::BackwardBindings;
 pub(super) use conversion::ConversionBindings;
-pub(super) use forward::{Exponentials, ForwardBindings};
+pub(super) use forward::ForwardBindings;
 pub(super) use statistics::StatisticsBindings;
+
+pub use forward::Exponentials;
 
 use std::collections::BTreeSet;
 
-use ryft::cuda::kernels::ptx::{Elementwise, ElementwiseArithmetic, ElementwiseSource};
-use ryft::kernels::{KernelOperation, KernelParameterAccess};
-use ryft::{
+use ryft_core::{
     ArrayIrOperation, ArrayOperation, ArrayType, ComparisonDirection, DataType, DotDimensionNumbers, DotOperation,
     InstructionId, ReduceOperation, ReductionKind, Typed, ValueId,
 };
+use ryft_kernels::{KernelOperation, KernelParameterAccess};
 
-use super::dataflow::{Affine, Dataflow, Result, mismatch, one};
-use super::workload::{Array, CHANNELS, Mask, Workload};
+use crate::kernels::ptx::attention::dataflow::{Affine, Dataflow, Result, mismatch, one};
+use crate::kernels::ptx::attention::workload::{Array, CHANNELS, Mask, Workload};
+use crate::kernels::ptx::portable::{Elementwise, ElementwiseArithmetic, ElementwiseSource};
 
 /// Axes of a source with the shape of the result of a formula.
 const MATRIX_AXES: [Option<usize>; 2] = [Some(0), Some(1)];
@@ -213,8 +215,8 @@ fn without_padding(
 ) -> Result<(ValueId, Affine)> {
     let selection = flow
         .producer(value)
-        .filter(|id| matches!(flow.array_operation(*id), Some(ArrayOperation::Select(_))));
-    let selection = selection.ok_or_else(|| mismatch("padding", "a selection of the value for padding"))?;
+        .filter(|id| matches!(flow.array_operation(*id), Some(ArrayOperation::Select(_))))
+        .ok_or_else(|| mismatch("padding", "a selection of the value for padding"))?;
     let (mask, tokens) = (flow.input(selection, 0), flow.input(selection, 1));
     let comparison = flow.producer(mask).ok_or_else(|| flow.unsupported(selection, "a comparison with the length"))?;
     let positions = in_front_of_length(flow, comparison, axes, shape)?;
@@ -265,6 +267,7 @@ fn compared(
             format!("one `U32` element for each of {} positions", elements.iter().product::<usize>()),
         ));
     }
+
     flow.cover(broadcast);
     flow.affine(flow.input(broadcast, 0))
 }
@@ -327,6 +330,7 @@ fn validate_product(flow: &Dataflow, id: InstructionId, shapes: [[u32; 2]; 2], c
         let capability = format!("the sum over the axes {contracted:?} of `BF16` matrices of the shapes {shapes:?}");
         return Err(flow.unsupported(id, capability));
     }
+
     Ok(())
 }
 
@@ -404,25 +408,26 @@ fn validate_window(
     Ok(())
 }
 
-/// Returns the operation and the missing capability of an error.
-#[cfg(test)]
-fn describe(error: ryft::kernels::KernelCompilationError<ryft::cuda::kernels::ptx::Error>) -> (String, String) {
-    let ryft::kernels::KernelCompilationError::Unsupported { operation, capability, .. } = error else {
-        panic!("{error}")
-    };
-
-    (operation.to_string(), capability.to_string())
-}
-
 #[cfg(test)]
 mod tests {
-    use ryft::kernel;
+    use ryft_kernels::KernelCompilationError;
+    use ryft_macros::kernel;
 
-    use super::super::definitions::{self, Derivation, STATISTICS_PARAMETERS};
+    use crate::kernels::ptx::attention::bindings::statistics::tests::statistics_definition;
+    use crate::kernels::ptx::attention::definitions::STATISTICS_PARAMETERS;
+    use crate::kernels::ptx::errors::Error;
+
     use super::*;
 
+    /// Returns the operation and the missing capability of an error.
+    pub(super) fn describe(error: KernelCompilationError<Error>) -> (String, String) {
+        let KernelCompilationError::Unsupported { operation, capability, .. } = error else { panic!("{error}") };
+
+        (operation.to_string(), capability.to_string())
+    }
+
     /// Copies the rows in front of the length. It is correct if `DEFECT` is zero. Any other value selects one change.
-    #[kernel(grid(tile = values.shape()[0] / 2))]
+    #[kernel(crate = "ryft_kernels", grid(tile = values.shape()[0] / 2))]
     fn altered_padding<const DEFECT: usize>(
         #[input(data_type = F32, rank = 2, block = [2, 4], index = [tile, 0])] values: &Array,
         #[output(data_type = F32, shape = [values.shape()[0], 4], block = [2, 4], index = [tile, 0])]
@@ -443,6 +448,7 @@ mod tests {
         } else {
             positions < end.broadcast([2, 4], [])
         };
+
         let value = values.load();
         #[specialize]
         let output = if DEFECT == 5 {
@@ -454,6 +460,7 @@ mod tests {
         } else {
             select(mask, value, 0.0f32)
         };
+
         outputs.store(output);
     }
 
@@ -506,11 +513,12 @@ mod tests {
     #[test]
     fn test_validate_signature() {
         let workload = Workload::new(512, 8, 2, CHANNELS).unwrap();
-        let definition = definitions::statistics(&workload, Derivation::Explicit).unwrap();
+        let definition = statistics_definition::<0, 0>();
         let flow = Dataflow::new(definition.verify().unwrap()).unwrap();
         let validate = |grid: &[u32], parameters: &[Array], inputs, access| {
             validate_signature(&flow, &workload, grid, parameters, inputs, |_| access).map_err(describe)
         };
+
         let (read, write) = (KernelParameterAccess::ReadOnly, KernelParameterAccess::WriteOnly);
         assert_eq!(validate(&[4, 8], &STATISTICS_PARAMETERS, 3, write), Ok(()));
 

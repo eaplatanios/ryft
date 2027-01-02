@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Added `kernels_flash_attention_4`, a single-file tour of causal attention. It checks the output, log normalizers and
+  three gradients against an `f64` reference and can compare the PTX of derived and explicit gradients on both GPUs.
+
+### Changed
+
+- Moved the PTX attention benchmark to `ryft-cuda/benchmarks`. Run
+  `cargo bench -p ryft-cuda --features ptx,kernels --bench flash_attention_4` from a checkout.
+  It shares the tour's causal definitions and preserves the file format, timing options and handwritten formulas.
+  The tour and matrix product example share `cuda::kernels::ptx::Device`.
+
 ## [0.0.6] - 2027-01-01
 
 ### Added

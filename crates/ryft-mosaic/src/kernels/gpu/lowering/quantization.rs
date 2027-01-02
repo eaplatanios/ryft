@@ -255,7 +255,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let input = inputs[0].array();
         let groups = shape(&outer.r#type)?[0];
         let count = element_count(&shape(&input.r#type)?) / groups;
-        let threads = if self.specialized { 128 } else { self.synchronization[0].participants().get() as usize };
+        let threads = self.synchronization[0].roles().computation().len();
         let warps = if groups == 1 { count.div_ceil(32).min(threads / 32) } else { 1 };
         let location = self.location;
         let zero = self.index(block, 0)?;

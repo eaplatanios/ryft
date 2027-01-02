@@ -220,6 +220,7 @@ use crate::kernels::gpu::lowering::{
     SharedMemory, Storage, append,
 };
 use crate::kernels::gpu::operations::GpuExtension;
+use crate::kernels::gpu::scheduling::roles::{AccumulatorStorage, ProductRoles};
 use crate::kernels::gpu::scheduling::single_block::{
     Guard, PUBLISH, RowInputs, SingleBlockOrder, SingleBlockStep, arrivals, barrier_bytes, copies as copy_actions,
 };
@@ -227,10 +228,7 @@ use crate::kernels::gpu::synchronization::{
     ProductAction, ProductBarrier, ProductRole, ProductSynchronization, StoreAction, SynchronizationEvent,
 };
 use crate::kernels::gpu::tmem::{Accumulation, TmemOperation};
-use crate::kernels::gpu::{
-    Error, Launch, LoopResources, MAXIMUM_COPY_GROUPS, Options, PAIRED_ROW_THREADS, RowReduction, SPECIALIZED_THREADS,
-    tensor_issuer,
-};
+use crate::kernels::gpu::{Error, Launch, LoopResources, MAXIMUM_COPY_GROUPS, Options, RowReduction};
 
 /// The schedule of a whole kernel whose loops all run as product pipelines. It covers a chain of one or more loops that
 /// share an invariant input, a running sum and the same tensor memory layout, together with the values that enter the
@@ -413,20 +411,7 @@ impl ProductPipeline {
 
             // Each destination belongs to this loop alone. Another capture could move a read before the update,
             // and the final stores may assign its elements to different computation threads.
-            let stored = body
-                .instructions()
-                .iter()
-                .filter(|instruction| matches!(instruction.operation(), KernelOperation::TileStore(_)))
-                .filter_map(|store| {
-                    let position = body.input_ids().iter().position(|input| *input == store.inputs()[0])?;
-                    source_parameter(kernel.definition(), ValueId::new(entry.id(), instruction.inputs()[position]))
-                })
-                .collect::<Vec<_>>();
-            if stored.iter().any(|&index| uses[entry.input_ids()[index].index()] != 1)
-                || call.parameters().iter().enumerate().any(|(index, parameter)| {
-                    parameter.access() == KernelParameterAccess::ReadWrite && !stored.contains(&index)
-                })
-            {
+            if !owns_stored_parameters(kernel, id, &uses)? {
                 plan.product_fallback = Some((leader, "a read-write parameter can change a staged input"));
                 return None;
             }
@@ -442,7 +427,7 @@ impl ProductPipeline {
                 .filter(|tile| tile.swizzled())
                 .map(|tile| tile.source())
                 .collect::<Vec<_>>();
-            let mut copies = plan_product_loop(kernel, id, stages, &starts, &swizzled)?;
+            let mut copies = plan_product_loop(kernel, id, stages, &starts, &swizzled, false)?;
             if publication.is_some() && copies.stages() != stages {
                 plan.product_fallback = Some((id, "the requested input slots exceed the copy limit or the loop bound"));
                 return None;
@@ -674,61 +659,19 @@ impl ProductPipeline {
             setup[index] = false;
         }
 
-        // Never materialize a snapshot of a resident value. Setup cannot consume one, even indirectly through an
-        // unchanged loop output. All captures except the known resident positions must be available before issue.
-        let mut available = vec![false; entry.atoms().len()];
-
-        for input in entry.input_ids() {
-            available[input.index()] = true;
-        }
-
-        for (index, atom) in entry.atoms().iter().enumerate() {
-            if let Atom::Constant(value) = atom {
-                available[index] = !matches!(value, ArrayIrValue::Array(value) if value.r#type().rank() != 0);
-            }
-        }
-
-        for (index, instruction) in entry.instructions().iter().enumerate() {
-            if !setup[index] {
-                continue;
-            }
-
-            let id = InstructionId::new(entry.id(), index);
-            if !read_only(instruction.operation())
-                || !instruction.regions().is_empty()
-                || instruction.inputs().iter().any(|input| !available[input.index()])
-            {
-                plan.product_fallback = Some((id, "requires read-only setup independent of the resident values"));
-                return None;
-            }
-
-            for output in instruction.outputs() {
-                let value = entry.atoms()[output.index()].r#type();
-                if let ArrayIrType::Array(array) = value.as_ref()
-                    && array.element_count().ok().flatten() != Some(1)
-                {
-                    plan.product_fallback = Some((id, "requires single-element arrays during setup"));
-                    return None;
-                }
-
-                available[output.index()] = true;
-            }
-        }
-
-        for step in &loops {
-            for (position, input) in entry.instructions()[step.id.index()].inputs().iter().enumerate() {
-                if !available[input.index()]
-                    && Some(position) != step.pair.input()
-                    && Some(position) != step.pair.additional_input()
-                    && !step.scaled.as_ref().is_some_and(|scaled| scaled.captures(position))
-                    && Some(position) != step.pair.sum()
-                    && !step.carries.contains(&position)
-                    && !step.row_inputs.iter().any(|&(index, _)| position == index)
-                {
-                    plan.product_fallback = Some((step.id, "requires all nonresident captures before issue"));
-                    return None;
-                }
-            }
+        let supplied = |id: InstructionId, position: usize| {
+            let step = loops.iter().find(|step| step.id == id).unwrap();
+            Some(position) == step.pair.input()
+                || Some(position) == step.pair.additional_input()
+                || step.scaled.as_ref().is_some_and(|scaled| scaled.captures(position))
+                || Some(position) == step.pair.sum()
+                || step.carries.contains(&position)
+                || step.row_inputs.iter().any(|&(index, _)| position == index)
+        };
+        let ids = loops.iter().map(|step| step.id).collect::<Vec<_>>();
+        if let Err(failure) = validate_setup(entry, &setup, &ids, supplied) {
+            plan.product_fallback = Some(failure);
+            return None;
         }
 
         if let Some(order) = publication {
@@ -892,8 +835,8 @@ impl ProductPipeline {
         }
 
         let first = &self.loops[0];
-        let rows = first.pair.layout().rows();
-        let copy = rows + 32;
+        let roles = first.roles();
+        let [rows, copy] = [roles.issuers().start, roles.copy_issuer()];
         let matrix = if rows == 256 {
             format!("one elected thread of warp {}", rows / 32)
         } else if first.matrix_participants() == Participants::ProductWarp {
@@ -1112,6 +1055,11 @@ struct ProductLoop {
 }
 
 impl ProductLoop {
+    /// Returns the roles that the placement of the products requires without an explicit warp layout.
+    fn roles(&self) -> ProductRoles {
+        ProductRoles::separate(AccumulatorStorage::TensorMemory, self.pair.layout().rows() as u32)
+    }
+
     /// One warp packs the block-scaled products or elects a single issuer for two groups of rows.
     fn matrix_participants(&self) -> Participants {
         if self.scaled.is_some() || self.pair.layout().rows() == 256 {
@@ -1131,9 +1079,7 @@ impl ProductLoop {
         if let Some(paired) = &self.paired {
             return paired.arrivals().into_iter();
         }
-        arrivals(self.copies.stages(), self.scale_barriers(), self.pair.layout().rows())
-            .collect::<Vec<_>>()
-            .into_iter()
+        arrivals(&self.roles(), self.copies.stages(), self.scale_barriers()).collect::<Vec<_>>().into_iter()
     }
 
     /// Returns completion bytes relative to the handoff allocation, or to the copy ring if they share storage.
@@ -1204,6 +1150,99 @@ impl ProductLoop {
     }
 }
 
+/// Checks that the entry instructions marked in `setup` can run before all loops of a product schedule and that they
+/// supply every value that the loops capture. Otherwise, returns the responsible instruction and the unmet requirement.
+///
+/// # Parameters
+///
+///   - `entry`: Entry region of the kernel.
+///   - `setup`: One flag per entry instruction.
+///   - `loops`: Loops that the schedule replaces, in execution order.
+///   - `supplied`: Returns whether the schedule itself supplies the input of a loop at a position, e.g., because it
+///     keeps the value in registers or tensor memory.
+pub(super) fn validate_setup<Extension: GpuExtension>(
+    entry: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    setup: &[bool],
+    loops: &[InstructionId],
+    supplied: impl Fn(InstructionId, usize) -> bool,
+) -> Result<(), (InstructionId, &'static str)> {
+    // Never materialize a snapshot of a resident value. Setup cannot consume one, even indirectly through an
+    // unchanged loop output. All captures except the known resident positions must be available before issue.
+    let mut available = vec![false; entry.atoms().len()];
+
+    for input in entry.input_ids() {
+        available[input.index()] = true;
+    }
+
+    for (index, atom) in entry.atoms().iter().enumerate() {
+        if let Atom::Constant(value) = atom {
+            available[index] = !matches!(value, ArrayIrValue::Array(value) if value.r#type().rank() != 0);
+        }
+    }
+
+    for (index, instruction) in entry.instructions().iter().enumerate() {
+        if !setup[index] {
+            continue;
+        }
+
+        let id = InstructionId::new(entry.id(), index);
+        if !read_only(instruction.operation())
+            || !instruction.regions().is_empty()
+            || instruction.inputs().iter().any(|input| !available[input.index()])
+        {
+            return Err((id, "requires read-only setup independent of the resident values"));
+        }
+
+        for output in instruction.outputs() {
+            let value = entry.atoms()[output.index()].r#type();
+            if let ArrayIrType::Array(array) = value.as_ref()
+                && array.element_count().ok().flatten() != Some(1)
+            {
+                return Err((id, "requires single-element arrays during setup"));
+            }
+
+            available[output.index()] = true;
+        }
+    }
+
+    for &id in loops {
+        for (position, input) in entry.instructions()[id.index()].inputs().iter().enumerate() {
+            if !available[input.index()] && !supplied(id, position) {
+                return Err((id, "requires all nonresident captures before issue"));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Returns whether each parameter that the tile stores of a loop write belongs to this loop alone and no other
+/// parameter is both read and written. A staged tile can then run ahead of the stores, because nothing else in the
+/// kernel can change or observe it.
+pub(super) fn owns_stored_parameters<Extension: GpuExtension>(
+    kernel: &VerifiedKernel<'_, Extension>,
+    id: InstructionId,
+    uses: &[usize],
+) -> Option<bool> {
+    let entry = kernel.definition().body().entry_region_ref();
+    let instruction = &entry.instructions()[id.index()];
+    let body = entry.with_id(instruction.regions()[1]).ok()?;
+    let stored = body
+        .instructions()
+        .iter()
+        .filter(|instruction| matches!(instruction.operation(), KernelOperation::TileStore(_)))
+        .filter_map(|store| {
+            let position = body.input_ids().iter().position(|input| *input == store.inputs()[0])?;
+            source_parameter(kernel.definition(), ValueId::new(entry.id(), instruction.inputs()[position]))
+        })
+        .collect::<Vec<_>>();
+    let exclusive = stored.iter().all(|&index| uses[entry.input_ids()[index].index()] == 1)
+        && kernel.definition().operation().parameters().iter().enumerate().all(|(index, parameter)| {
+            parameter.access() != KernelParameterAccess::ReadWrite || stored.contains(&index)
+        });
+    Some(exclusive)
+}
+
 impl Plan {
     /// Fused addition is confined to final expressions evaluated by paired row owners.
     pub(crate) fn can_fuse_log_add(&self) -> bool {
@@ -1231,25 +1270,29 @@ impl Plan {
                 .entry
                 .pipeline()
                 .is_some_and(|pipeline| pipeline.loops.iter().any(|step| step.rows.can_fuse_differences()))
+            || self.registers().is_some_and(|pipeline| pipeline.rows().can_fuse_differences())
     }
 
     /// Returns whether the selected pipeline computes a row reduction that can use independent accumulators.
     pub(crate) fn can_reassociate_rows(&self, order: RowReduction) -> bool {
-        self.entry.pipeline().is_some_and(|pipeline| {
-            pipeline.loops.iter().any(|step| {
-                step.rows.can_reassociate()
-                    && match order {
-                        RowReduction::Ordered => false,
-                        RowReduction::Four => step.paired.is_none(),
-                        RowReduction::Eight => true,
-                    }
+        let registers = self.registers().is_some_and(|pipeline| pipeline.rows().can_reassociate());
+        registers && order == RowReduction::Eight
+            || self.entry.pipeline().is_some_and(|pipeline| {
+                pipeline.loops.iter().any(|step| {
+                    step.rows.can_reassociate()
+                        && match order {
+                            RowReduction::Ordered => false,
+                            RowReduction::Four => step.paired.is_none(),
+                            RowReduction::Eight => true,
+                        }
+                })
             })
-        })
     }
 
     /// Whether the selected product pipeline explicitly normalizes by a reciprocal.
     pub(crate) fn has_row_reciprocal(&self) -> bool {
         self.entry.pipeline().is_some_and(|pipeline| pipeline.epilogue.has_row_reciprocal())
+            || self.registers().is_some_and(|pipeline| pipeline.epilogue().has_row_reciprocal())
     }
 
     /// Replaces the ordinary schedule with a product pipeline if the kernel qualifies. [`ProductPipeline::new`] lists
@@ -1386,7 +1429,7 @@ impl Plan {
             paired.validate()?;
             self.apply_warp_layout(paired.layout());
         } else if layout.rows() == 256 {
-            self.launch.threads_per_block = PAIRED_ROW_THREADS;
+            self.launch.threads_per_block = products.loops[0].roles().threads();
         }
 
         if layout.groups() > 1 {
@@ -1943,6 +1986,22 @@ struct ProductRun<'o, 'c, 't> {
     synchronization: ProductSynchronization,
 }
 
+/// Values that the participants of a product loop read before its first iteration.
+pub(super) struct ProductBounds<'c, 't> {
+    /// Entry values indexed by loop input position, with each captured array already read into a uniform scalar.
+    /// Positions that the schedule supplies itself hold `None`.
+    pub(super) captures: Vec<Option<Lowered<'c, 't>>>,
+
+    /// Initial value of the source induction variable.
+    pub(super) start: KernelValue<'c, 't>,
+
+    /// Exclusive end of the induction variable after clipping the static range to the runtime limit.
+    pub(super) upper: KernelValue<'c, 't>,
+
+    /// Number of iterations as a 32-bit integer. It can be zero.
+    pub(super) count: KernelValue<'c, 't>,
+}
+
 impl<'c, 't> Lowering<'c, 't> {
     /// Returns a pinned product buffer as a native shared address.
     fn pinned_product_address(
@@ -2080,31 +2139,8 @@ impl<'c, 't> Lowering<'c, 't> {
             let body = entry.with_id(instruction.regions()[1])?;
             let pair = step.pair;
             let copies = &step.copies;
-            let mut captures = Vec::with_capacity(instruction.inputs().len());
-            for input in instruction.inputs() {
-                let mut capture = values[input.index()].clone();
-                if let Some(Lowered::Array(buffer)) = &mut capture {
-                    let scalar = self.read_scalar(block, buffer)?;
-                    buffer.storage = Storage::View(Rc::new(ScalarView::Uniform(scalar)));
-                }
-                captures.push(capture);
-            }
-
-            let range = copies.range();
-            let start = self.index(block, range.start)?;
-            let mut end = self.literal(block, DataType::I64, range.end as u64)?;
-            if let Some(limit) = copies.limit() {
-                let limit = captures[limit].as_ref().unwrap().array();
-                let value =
-                    self.widen_index_scalar(block, limit.uniform_scalar().unwrap(), limit.r#type.data_type())?;
-                let lower = self.literal(block, DataType::I64, range.start as u64)?;
-                let value = append(block, arith::maxsi(value, lower, location)?)?;
-                end = append(block, arith::minsi(value, end, location)?)?;
-            }
-
-            let upper = append(block, arith::index_castui(end, self.mlir_context.index_type(), location)?)?;
-            let count = append(block, arith::subi(upper, start, location)?)?;
-            let count = append(block, arith::index_castui(count, word, location)?)?;
+            let ProductBounds { captures, start, upper, count } =
+                self.product_bounds(block, instruction.inputs(), copies, values)?;
             let origin = if step.paired.as_ref().is_some_and(|plan| plan.pins().is_some()) {
                 self.pinned_product_address(block, 4)?
             } else {
@@ -2112,7 +2148,8 @@ impl<'c, 't> Lowering<'c, 't> {
             };
 
             let barriers = self.add_offset(block, origin, step.barriers().start)?;
-            let synchronization = ProductSynchronization::new(step.id, copies.stages());
+            let roles = self.synchronization[0].roles().clone();
+            let synchronization = ProductSynchronization::new(step.id, copies.stages(), roles);
 
             // Check the issued projections and packed rows independently of the stride reserved by placement.
             let projections = pair.first().into_iter().chain(pair.additional()).count();
@@ -2266,10 +2303,56 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
+    /// Reads the scalars that a loop captures into registers and clips its static range to the runtime limit. Every
+    /// thread of the block runs the emitted code.
+    ///
+    /// # Parameters
+    ///
+    ///   - `block`: Block that receives the operations.
+    ///   - `inputs`: Inputs of the loop in the entry region.
+    ///   - `copies`: Copies of the loop, which hold its range and the position of its limit.
+    ///   - `values`: Entry values indexed by atom.
+    pub(super) fn product_bounds(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        inputs: &[AtomId],
+        copies: &Pipeline,
+        values: &[Option<Lowered<'c, 't>>],
+    ) -> Result<ProductBounds<'c, 't>, Error> {
+        let location = self.location;
+        let word = self.mlir_context.signless_integer_type(32);
+        let mut captures = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let mut capture = values[input.index()].clone();
+            if let Some(Lowered::Array(buffer)) = &mut capture {
+                let scalar = self.read_scalar(block, buffer)?;
+                buffer.storage = Storage::View(Rc::new(ScalarView::Uniform(scalar)));
+            }
+            captures.push(capture);
+        }
+
+        let range = copies.range();
+        let start = self.index(block, range.start)?;
+        let mut end = self.literal(block, DataType::I64, range.end as u64)?;
+        if let Some(limit) = copies.limit() {
+            let limit = captures[limit].as_ref().unwrap().array();
+            let value = self.widen_index_scalar(block, limit.uniform_scalar().unwrap(), limit.r#type.data_type())?;
+            let lower = self.literal(block, DataType::I64, range.start as u64)?;
+            let value = append(block, arith::maxsi(value, lower, location)?)?;
+            end = append(block, arith::minsi(value, end, location)?)?;
+        }
+
+        let upper = append(block, arith::index_castui(end, self.mlir_context.index_type(), location)?)?;
+        let count = append(block, arith::subi(upper, start, location)?)?;
+        let count = append(block, arith::index_castui(count, word, location)?)?;
+
+        Ok(ProductBounds { captures, start, upper, count })
+    }
+
     /// Runs the operations built by `emit` on the computation threads and returns the values from `emit`. Each
     /// computation thread gets its own row state. The threads of the other two warps get undefined values, which they
     /// never read.
-    fn compute_product_rows(
+    pub(super) fn compute_product_rows(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         rows: usize,
@@ -2318,13 +2401,10 @@ impl<'c, 't> Lowering<'c, 't> {
 
         let step = run.step;
         if initialize && step.paired.is_none() {
-            let threads = self.synchronization[0].participants().get();
-            let start = tensor_issuer(threads);
-            let width = if step.matrix_participants() == Participants::ProductWarp { 32 } else { 1 };
+            let matrix = if step.matrix_participants() == Participants::ProductWarp { 32 } else { 1 };
             run.synchronization.validate_participants(
-                threads,
-                start..start + width,
-                self.copy_issuer(),
+                self.synchronization[0].participants().get(),
+                matrix,
                 step.pair.layout().rows(),
                 step.scaled.as_ref().map(|scaled| (scaled.barriers(), scaled.has_update())),
                 step.arrivals(),
@@ -2414,7 +2494,7 @@ impl<'c, 't> Lowering<'c, 't> {
         block: &mut DetachedBlock<'c, 't>,
         emit: impl FnOnce(&mut DetachedBlock<'c, 't>) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let issuer = self.index(block, tensor_issuer(SPECIALIZED_THREADS) as usize)?;
+        let issuer = self.index(block, self.synchronization[0].roles().issuers().start as usize)?;
         let elected =
             append(block, arith::cmpi(self.thread, issuer, IntegerComparisonPredicate::Equal, self.location)?)?;
         self.when(block, elected, emit)
@@ -2460,7 +2540,7 @@ impl<'c, 't> Lowering<'c, 't> {
     /// the slots that the device uses. `barriers` is the 32-bit address of the first barrier and `step` is the current
     /// step of the calling role's own loop. The site accesses the iteration `step - distance`, so the caller must not
     /// run it in the first `distance` steps.
-    fn product_site(
+    pub(super) fn product_site(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         barriers: KernelValue<'c, 't>,
@@ -2484,7 +2564,7 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Returns the shared pointer to the slot of `barrier` for `iteration` in a ring of `stages` inputs.
-    fn product_barrier(
+    pub(super) fn product_barrier(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         barriers: KernelValue<'c, 't>,
@@ -2538,8 +2618,9 @@ impl<'c, 't> Lowering<'c, 't> {
         match action {
             ProductAction::Copy { .. } => {
                 let slot = self.product_slot(block, run.shared, iteration, stages, copies.slot_bytes())?;
-                let index = self.product_index(block, run, iteration)?;
-                self.issue_product_copies(block, copies, &run.captures, index, slot, pointer)
+                let index = self.product_index(block, run.start, iteration)?;
+                let mode = TmaLoad::Matrix(CtaGroupKind::Cta1);
+                self.issue_product_copies(block, copies, &run.captures, index, slot, pointer, mode)
             }
             ProductAction::Project | ProductAction::Multiply | ProductAction::Accumulate => {
                 let pair = run.step.pair;
@@ -2815,14 +2896,15 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Converts a zero-based iteration to the value of the source loop's induction variable, as an MLIR index.
-    fn product_index(
+    /// The first iteration has the value `start`.
+    pub(super) fn product_index(
         &self,
         block: &mut DetachedBlock<'c, 't>,
-        run: &ProductRun<'_, 'c, 't>,
+        start: KernelValue<'c, 't>,
         iteration: KernelValue<'c, 't>,
     ) -> Result<KernelValue<'c, 't>, Error> {
         let ordinal = append(block, arith::index_castui(iteration, self.mlir_context.index_type(), self.location)?)?;
-        append(block, arith::addi(run.start, ordinal, self.location)?)
+        append(block, arith::addi(start, ordinal, self.location)?)
     }
 
     /// Builds a loop over the 32-bit iterations `0..count` and returns its final state. It starts with the values in
@@ -2955,7 +3037,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         let counter = body.input_ids()[copies.counter()];
         let counter_type = body.atoms()[counter.index()].r#type().as_array_type().unwrap().data_type();
-        let index = self.product_index(block, run, iteration)?;
+        let index = self.product_index(block, run.start, iteration)?;
         let index =
             append(block, arith::index_castui(index, element_type(self.mlir_context, counter_type)?, location)?)?;
         inputs.push((counter, index));
@@ -2996,7 +3078,7 @@ impl<'c, 't> Lowering<'c, 't> {
             project(block).map(Some)
         })?;
 
-        let index = self.product_index(block, run, iteration)?;
+        let index = self.product_index(block, run.start, iteration)?;
         for (store, &value) in copies.stores().iter().zip(values.stores()) {
             let captures = &run.captures;
             let window =
@@ -3357,13 +3439,15 @@ impl<'c, 't> Lowering<'c, 't> {
         // uses the two projection slots to mirror the release protocol, including the final drain.
         let early =
             self.early_tmem_release && stages == ProductBarrier::Projection.slots(stages) && range.len() > stages;
+        let roles = self.synchronization[0].roles().clone();
         let arrivals = || {
             [ProductBarrier::Input, ProductBarrier::Projection, ProductBarrier::Release]
                 .into_iter()
                 .filter(|&barrier| early || barrier != ProductBarrier::Projection)
                 .flat_map(|barrier| {
                     let first = barrier.offset(stages);
-                    (first..first + barrier.slots(stages)).map(move |index| (index, barrier.arrivals()))
+                    let arrivals = roles.arrivals(barrier);
+                    (first..first + barrier.slots(stages)).map(move |index| (index, arrivals))
                 })
         };
 
@@ -3387,7 +3471,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let [expected, transferred] = ring_bytes(ring, body, transfers, self.synchronization.len());
         let [reuse, copy] = copy_actions(expected, transferred);
 
-        let mut synchronization = ProductSynchronization::new(product, stages);
+        let mut synchronization = ProductSynchronization::new(product, stages, self.synchronization[0].roles().clone());
         let count = self.integer(block, 32, range.len() as u64)?;
         let mut windows = None;
         self.with_participants(block, Participants::CopyWarp, |this, block| {
@@ -3717,7 +3801,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     /// In a pair, both blocks credit the inputs to the barrier of the first block and its commits signal both blocks.
     /// Every wait of the ring therefore has cluster scope.
-    fn await_product(
+    pub(super) fn await_product(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         barriers: KernelValue<'c, 't>,
@@ -3803,7 +3887,7 @@ pub(super) mod tests {
     use crate::kernels::gpu::authoring::trace_event;
     use crate::kernels::gpu::lowering::tests::{
         Site, assert_serializes, constant_offset, double_projection_definition, evaluate, integer_constant, loop_id,
-        producer, scaled_projection_definition, thread_sites,
+        lowering, producer, proven_paths, scaled_projection_definition, thread_sites,
     };
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
     use crate::kernels::gpu::scheduling::{
@@ -5427,6 +5511,27 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn test_lowering_product_index() {
+        let mlir_context = Context::new();
+        let location = mlir_context.unknown_location();
+        let word = mlir_context.signless_integer_type(32).as_ref();
+        let mut block = mlir_context.block(&[(mlir_context.index_type().as_ref(), location), (word, location)]);
+        let start = block.argument(0).unwrap().as_ref();
+        let iteration = block.argument(1).unwrap().as_ref();
+        let index = lowering(&mlir_context, start, start).product_index(&mut block, start, iteration).unwrap();
+        assert_eq!(block.operations().unwrap().count(), 2);
+
+        // The start value can differ from zero, so the index is its sum with the converted iteration.
+        let sum = producer(index);
+        assert!(is_named(&sum, "arith.addi"));
+        assert_eq!(sum.operand_value(0).unwrap(), start);
+        let converted = producer(sum.operand_value(1).unwrap());
+        assert!(is_named(&converted, "arith.index_castui"));
+        assert_eq!(converted.operand_value(0).unwrap(), iteration);
+        assert_eq!(index.r#type().unwrap(), mlir_context.index_type());
+    }
+
+    #[test]
     fn test_lowering_row_reduction() {
         let [left, right, values] = types([(BF16, &[128, 64]), (BF16, &[256, 64]), (BF16, &[256, 128])]);
         let plain = normalize_by_sum::definition::<0>(&left, &right, &values).unwrap();
@@ -5473,6 +5578,81 @@ pub(super) mod tests {
                 assert_serializes(&module);
             }
         }
+    }
+
+    #[test]
+    fn test_lowering_product_pipeline_masked_rows() {
+        /// Hides the columns behind the diagonal from the largest element and from the weights.
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn normalized(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[input(data_type = BF16, rank = 2)] values: &Array,
+            #[output(data_type = BF16, shape = [128, 128])] output: &mut Array,
+        ) {
+            let matrix = left.load();
+            let right_tiles = right.tiles([64, 64]).pad(0.0);
+            let value_tiles = values.tiles([64, 128]).pad(0.0);
+            let mut total = zeros::<f32>([128, 128]);
+            let mut scale = zeros::<f32>([128, 1]);
+            for index in 0..4 {
+                let tile = right_tiles.load([index as u32, 0u32]);
+                let value = value_tiles.load([index as u32, 0u32]);
+                let rows = iota::<u32>(128).broadcast([128, 64], [0]);
+                let columns = (iota::<u32>(64) + index as u32 * scalar::<u32>(64)).broadcast([128, 64], [1]);
+                let allowed = columns <= rows;
+                let projected = select(allowed, matrix.dot::<f32>(tile.transpose([1, 0])), -1.0);
+                let peak = projected.reduce_max_keep_dims([1]);
+                let weight = select(allowed, projected - peak, 0.0);
+                total = total * peak + (weight as bf16).dot::<f32>(value);
+                scale += weight.sum_keep_dims([1]);
+            }
+            output.store((total / scale) as bf16);
+        }
+
+        let [left, right, values] = types([(BF16, &[128, 64]), (BF16, &[256, 64]), (BF16, &[256, 128])]);
+        let definition = normalized::definition(&left, &right, &values).unwrap();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let body = work.entry().only_loop().unwrap().body();
+        let order = Schedule::single_block(&work, |pipeline| {
+            pipeline.update(&body.product(1)?)?;
+            pipeline.project(&body.product(0)?)?;
+            pipeline.publish_prefix(NonZeroUsize::new(32).unwrap())?;
+            pipeline.seed_row_sum()
+        })
+        .unwrap();
+        let layout = WarpLayout::new(|roles| {
+            roles.assign(WarpRole::Correction, 0..4)?;
+            roles.assign(WarpRole::Rows, 4..8)?;
+            roles.assign(WarpRole::Store, 8..9)?;
+            roles.assign(WarpRole::Copy, 9..10)?;
+            roles.assign(WarpRole::Matrix, 10..11)
+        })
+        .unwrap();
+        let options = Options::default()
+            .with_mma(Mma::Tmem)
+            .with_loop_schedule(order)
+            .with_warp_layout(layout)
+            .with_reassociated_rows(true);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let context = Context::new();
+        let module = Compiler.module(&context, &kernel, &ring_target(), &options, &schedule).unwrap();
+
+        // The warp may skip the mask only on the path that runs after every thread has proven it. That path delays its
+        // sums behind a wait for the published rows. The other one selects each of the 64 columns twice.
+        let counts = proven_paths(&module).map(|path| {
+            let count = |name: &str| path.iter().filter(|operation| is_named(operation, name)).count();
+            // Each path adds the sum of the preceding iterations to its own sum once.
+            let seeds = path
+                .iter()
+                .filter(|operation| is_named(operation, "llvm.insertelement"))
+                .filter(|operation| operation.operand_value(1).unwrap().cast::<BlockArgumentRef>().is_some())
+                .count();
+            [count("arith.select"), count("nvvm.mbarrier.try_wait.parity"), seeds]
+        });
+        assert_eq!(counts, [[0, 1, 1], [128, 0, 1]]);
+        assert_serializes(&module);
     }
 
     #[test]

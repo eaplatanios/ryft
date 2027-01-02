@@ -5,7 +5,7 @@
 //! each parameter independently, while [`Clip`] can change individual elements. [`AdaptiveGradientClip`] uses the
 //! parameters to set a separate limit for each unit, such as an output channel.
 
-use ryft_core::{ArrayType, Div, Mul, Parameterized, ReductionKind, Typed};
+use ryft_core::{ArrayType, CollectiveAxes, Div, Mul, Parameterized, ReductionKind, Typed};
 
 use crate::transformations::normalization::{
     normalization_factors, scale_normalized_updates, scaled_global_norm, scaled_norm, split_coefficient, split_scale,
@@ -22,10 +22,16 @@ use crate::{
 /// through unchanged.
 ///
 /// The sum accumulates in `f64` if any update uses `f64` and in `f32` otherwise. Each update keeps its data type.
+///
+/// Inside a [shard map](ryft_core::shard_map()), the arrays are local shards. Use [`Self::with_mesh_axes`] to clip
+/// across devices that hold different parts of the same update. By default, each device clips its own arrays.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClipByGlobalNorm {
     /// Positive, finite bound on the global norm.
     maximum_norm: f64,
+
+    /// Manual mesh axes across which the updates share a clipping factor.
+    mesh_axes: CollectiveAxes,
 }
 
 impl ClipByGlobalNorm {
@@ -37,7 +43,40 @@ impl ClipByGlobalNorm {
     #[inline]
     pub fn new(maximum_norm: f64) -> Result<Self, OptimizerError> {
         validate_positive("maximum_norm", maximum_norm)?;
-        Ok(Self { maximum_norm })
+        Ok(Self { maximum_norm, mesh_axes: CollectiveAxes::default() })
+    }
+
+    /// Shares the clipping factor across the selected manual mesh axes. For example, use
+    /// `ClipByGlobalNorm::new(6.5)?.with_mesh_axes(["model"])?` when the model is split across `model`.
+    /// Passing an empty list restores local clipping.
+    ///
+    /// Each gradient contributes once along axes where it is replicated. Along each selected axis where its type
+    /// [varies](ryft_core::Sharding::varying_manual_axes), the devices must hold disjoint slices of that gradient.
+    /// Combine partial gradients from different data batches before clipping. An update with gradients requires
+    /// each selected axis to be bound by a shard map with manual variation checking enabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OptimizerError::InvalidConfiguration`] for an empty or repeated axis name.
+    pub fn with_mesh_axes(mut self, mesh_axes: impl Into<CollectiveAxes>) -> Result<Self, OptimizerError> {
+        let axes = mesh_axes.into();
+        for (index, name) in axes.names().iter().enumerate() {
+            if name.is_empty() {
+                return Err(OptimizerError::InvalidConfiguration {
+                    message: "clipping mesh axis names must not be empty".to_string(),
+                });
+            }
+
+            if axes.names()[..index].contains(name) {
+                return Err(OptimizerError::InvalidConfiguration {
+                    message: format!("clipping mesh axis `{name}` appears more than once"),
+                });
+            }
+        }
+
+        self.mesh_axes = axes;
+
+        Ok(self)
     }
 
     /// Returns the upper bound on the global L2 norm.
@@ -46,12 +85,18 @@ impl ClipByGlobalNorm {
         self.maximum_norm
     }
 
+    /// Returns the manual mesh axes that share a clipping factor, in reduction order.
+    #[inline]
+    pub fn mesh_axes(&self) -> &[String] {
+        self.mesh_axes.names()
+    }
+
     /// Clips the validated gradients together before computing momentum.
     pub(crate) fn apply_to_validated<P: OptimizerValue, S: Parameterized<P>>(
         &self,
         gradients: S,
     ) -> Result<S, OptimizerError> {
-        let Some((scale, norm)) = scaled_global_norm(&gradients)? else {
+        let Some((scale, norm)) = scaled_global_norm(&gradients, self.mesh_axes())? else {
             return Ok(gradients);
         };
 
@@ -370,11 +415,45 @@ impl<P: OptimizerValue> Optimizer<P> for AdaptiveGradientClip {
 mod tests {
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{Array, DataType, bf16, differentiate_at};
+    use ryft_core::{
+        Array, ArrayIrOperation, ArrayIrValue, DataType, EagerContext, LogicalMesh, MeshAxis, MeshAxisType,
+        ProgramError, ShardMap, ShardMapError, ShardMapOptions, Sharding, ShardingDimension, bf16, differentiate_at,
+    };
 
     use crate::tests::{assert_parity, parity_updates, vector_updates};
 
     use super::*;
+
+    /// Clips vector gradients on the reference backend, returning the assembled values with the input shardings.
+    fn clip_on_mesh(
+        clip: &ClipByGlobalNorm,
+        mesh: &LogicalMesh,
+        inputs: &[(&[f32], &[&str])],
+        options: ShardMapOptions,
+    ) -> Result<Vec<Vec<f32>>, ShardMapError> {
+        let context = EagerContext::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let mut gradients = Vec::new();
+        let mut shardings = Vec::new();
+        for &(values, axes) in inputs {
+            gradients.push(Array::vector(values.to_vec()).unwrap());
+            let dimension = if axes.is_empty() {
+                ShardingDimension::replicated()
+            } else {
+                ShardingDimension::sharded(axes.iter().copied())
+            };
+            shardings.push(Sharding::new(mesh.clone(), vec![dimension]).unwrap());
+        }
+
+        let updates = context.shard_map(
+            |_, local| Ok(clip.update(&local, local.clone(), ())?.0),
+            gradients,
+            mesh.clone(),
+            shardings.clone(),
+            shardings,
+            options,
+        )?;
+        Ok(updates.iter().map(|update| update.elements::<f32>().unwrap()).collect())
+    }
 
     #[test]
     fn test_clip_by_global_norm_new() {
@@ -388,6 +467,25 @@ mod tests {
             ClipByGlobalNorm::new(f64::INFINITY),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`maximum_norm` must be positive and finite but got `inf`",
+        ));
+    }
+
+    #[test]
+    fn test_clip_by_global_norm_with_mesh_axes() {
+        let clip = ClipByGlobalNorm::new(1.0).unwrap();
+        assert!(clip.mesh_axes().is_empty());
+        let distributed = clip.clone().with_mesh_axes(["y", "x"]).unwrap();
+        assert_eq!(distributed.mesh_axes(), ["y", "x"]);
+        assert_eq!(distributed.with_mesh_axes([]).unwrap(), clip);
+        assert!(matches!(
+            clip.clone().with_mesh_axes([""]),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "clipping mesh axis names must not be empty",
+        ));
+        assert!(matches!(
+            clip.with_mesh_axes(["x", "x"]),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "clipping mesh axis `x` appears more than once",
         ));
     }
 
@@ -411,6 +509,76 @@ mod tests {
         // A structure without leaves has no global norm and keeps its nesting.
         let empty = vec![Vec::<Array>::new()];
         assert_eq!(clip.update(&empty, empty.clone(), ()), Ok((empty, ())));
+    }
+
+    #[test]
+    fn test_clip_by_global_norm_update_on_mesh() {
+        let clip = ClipByGlobalNorm::new(6.5).unwrap().with_mesh_axes(["x"]).unwrap();
+        let first = &[3.0, 0.0, 0.0, 4.0][..];
+        let second = &[0.0, 12.0][..];
+        let expected = vec![vec![1.5, 0.0, 0.0, 2.0], vec![0.0, 6.0]];
+        for size in [1, 2] {
+            let mesh = LogicalMesh::new(vec![MeshAxis::new("x", size, MeshAxisType::Manual).unwrap()]).unwrap();
+            // The same logical gradients have norm 13 under every combination of partitioning and replication.
+            let split = &["x"][..];
+            for (left, right) in [(split, split), (split, &[]), (&[], split), (&[], &[])] {
+                let inputs = [(first, left), (second, right)];
+                assert_eq!(clip_on_mesh(&clip, &mesh, &inputs, ShardMapOptions::new()).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn test_clip_by_global_norm_update_multiple_mesh_axes() {
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap(),
+            MeshAxis::new("y", 2, MeshAxisType::Manual).unwrap(),
+        ])
+        .unwrap();
+        let clip = ClipByGlobalNorm::new(2.5).unwrap().with_mesh_axes(["x", "y"]).unwrap();
+        let updates = clip_on_mesh(
+            &clip,
+            &mesh,
+            &[(&[1.0], &[]), (&[0.0, 2.0], &["x"]), (&[2.0, 0.0], &["y"]), (&[0.0, 0.0, 0.0, 4.0], &["x", "y"])],
+            ShardMapOptions::new(),
+        )
+        .unwrap();
+        assert_eq!(updates, vec![vec![0.5], vec![0.0, 1.0], vec![1.0, 0.0], vec![0.0, 0.0, 0.0, 2.0]]);
+
+        // With only x selected, the two y positions have independent norms of 5 and 10.
+        let clip = ClipByGlobalNorm::new(5.0).unwrap().with_mesh_axes(["x"]).unwrap();
+        let updates = clip_on_mesh(&clip, &mesh, &[(&[3.0, 6.0, 4.0, 8.0], &["x", "y"])], ShardMapOptions::new());
+        assert_eq!(updates.unwrap(), vec![vec![3.0, 3.0, 4.0, 4.0]]);
+    }
+
+    #[test]
+    fn test_clip_by_global_norm_update_mesh_extremes() {
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let clip = ClipByGlobalNorm::new(1.0).unwrap().with_mesh_axes("x").unwrap();
+        let zeros = clip_on_mesh(&clip, &mesh, &[(&[0.0, 0.0], &["x"]), (&[0.0], &[])], ShardMapOptions::new());
+        assert_eq!(zeros.unwrap(), vec![vec![0.0, 0.0], vec![0.0]]);
+
+        // The first shard is zero and the norm of the second overflows f32.
+        let values = [0.0, 0.0, 0.0, 0.0, f32::MAX, f32::MAX, f32::MAX, f32::MAX];
+        let updates = clip_on_mesh(&clip, &mesh, &[(&values, &["x"])], ShardMapOptions::new());
+        assert_eq!(updates.unwrap(), vec![vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 0.5]]);
+    }
+
+    #[test]
+    fn test_clip_by_global_norm_update_local_and_unchecked_axes() {
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let clip = ClipByGlobalNorm::new(4.0).unwrap();
+        let inputs = [(&[3.0, 8.0][..], &["x"][..])];
+        assert_eq!(clip_on_mesh(&clip, &mesh, &inputs, ShardMapOptions::new()).unwrap(), vec![vec![3.0, 4.0]]);
+
+        let clip = clip.with_mesh_axes(["x"]).unwrap();
+        let options = ShardMapOptions::new().with_check_manual_variation(false);
+        let error = clip_on_mesh(&clip, &mesh, &inputs, options).unwrap_err();
+        assert!(matches!(
+            OptimizerError::from(ProgramError::from(error)),
+            OptimizerError::InvalidConfiguration { message }
+                if message == "global norm requires manual variation checking on mesh axis `x`",
+        ));
     }
 
     #[test]

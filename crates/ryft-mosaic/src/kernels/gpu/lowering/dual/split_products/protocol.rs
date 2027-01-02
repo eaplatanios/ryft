@@ -1924,7 +1924,7 @@ mod tests {
         project_definition, project_rows_definition, scaled_projection_definition, target, terminal_definition,
     };
     use crate::kernels::gpu::lowering::tests::{
-        Site, assert_serializes, evaluate, integer_constant, producer, thread_sites,
+        Site, assert_serializes, evaluate, integer_constant, producer, proven_paths, thread_sites,
     };
     use crate::kernels::gpu::lowering::{EntrySchedule, Plan};
     use crate::kernels::gpu::scheduling::split_products::SPLIT_PRODUCT_THREADS;
@@ -2888,6 +2888,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_protocol_masked_row_fragments() {
+        let definition = fragment_definition::<256, 128, 8, 6>();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let placement = SplitProductPlacement::sharing_reduction(0, |pins| {
+            pins.tensor(TensorView::Projection(0), TensorColumn::new(384)?)?;
+            pins.tensor(TensorView::Projection(1), TensorColumn::new(0)?)?;
+            pins.tensor(TensorView::Sum(0), TensorColumn::new(128)?)?;
+            pins.tensor(TensorView::Sum(1), TensorColumn::new(256)?)
+        })
+        .unwrap();
+        let plan = Schedule::split_products(&step, RowPublication::Early, placement)
+            .unwrap()
+            .with_matrix_order(advanced_order(&step))
+            .unwrap()
+            .with_row_fragments([&body.product(0).unwrap(), &body.product(1).unwrap()], 32)
+            .unwrap();
+        let options = cluster_options(512).with_warp_layout(fragment_layout()).with_loop_schedule(plan);
+        let schedule = KernelSchedule::new();
+
+        // The instruction budget covers the row arithmetic of both paths.
+        let plan = Plan::new(&kernel, &target(), &options, &schedule).unwrap();
+        let EntrySchedule::Dual(products) = plan.entry else { panic!("expected split products") };
+        assert_eq!(products.rows.work(), 2 * 1_927);
+
+        let context = Context::new();
+        let module = Compiler.module(&context, &kernel, &target(), &options, &schedule).unwrap();
+
+        // Only the path after a failed proof may contain the mask. Each thread owns two fragments of 32 columns.
+        let [direct, fallback] = proven_paths(&module);
+        let masks = [&direct, &fallback]
+            .map(|path| path.iter().filter(|operation| is_named(operation, "arith.select")).count());
+        assert_eq!(masks, [0, 64]);
+
+        // Both paths access the same memory and use the same handoffs in the same order.
+        let [direct, fallback] = [direct, fallback].map(|path| {
+            path.iter()
+                .filter_map(|operation| {
+                    let name = operation.name().as_str().unwrap().to_string();
+                    if name == "llvm.call_intrinsic" {
+                        Some(operation.string_attribute("intrin").unwrap().string().as_str().unwrap().to_string())
+                    } else {
+                        (name.starts_with("nvvm.") || matches!(&*name, "llvm.load" | "llvm.store")).then_some(name)
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
+        assert!(direct.iter().any(|name| name.contains("mbarrier")));
+        assert_eq!(direct, fallback);
     }
 
     #[test]

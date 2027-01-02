@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Added `KernelDefinition::inline_pullback_for_accumulation` to compose tile pullbacks inside a kernel.
+  It pairs output positions with seeds and saved values and returns cotangents in the requested input order.
+
 ## [0.0.4] - 2027-01-01
 
 ### Added

@@ -169,6 +169,14 @@ impl Roles {
         }
     }
 
+    /// Describes the threads that compute rows, accumulate the reduction and issue products.
+    pub(super) fn participants(&self) -> String {
+        format!(
+            "rows by threads {:?}, reduction by threads {:?}, products by one thread of warp {} in the first block",
+            self.rows, self.reductions, self.matrix,
+        )
+    }
+
     /// Returns the number of warps that transform rows in each block.
     pub(super) fn row_warps(&self) -> usize {
         self.rows.len() / 32

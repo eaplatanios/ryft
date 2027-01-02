@@ -101,9 +101,9 @@ pub enum GpuOperation {
     },
 
     /// Warp matrix multiplication with an initial `F32` accumulator. The inputs are the accumulator `[M, N]` followed
-    /// by two `BF16` matrices `[M, K]` and `[K, N]`. Each warp starts with a 16-by-8 tile of the accumulator and
-    /// updates it in registers with successive 16-element slices along `K` using `mma.sync`. Native rounding applies
-    /// at each step, so adding the accumulator to a completed product can give a different result.
+    /// by two `F16` or two `BF16` matrices `[M, K]` and `[K, N]`. Each warp starts with a 16-by-8 tile of the
+    /// accumulator and updates it in registers with successive 16-element slices along `K` using `mma.sync`. Native
+    /// rounding applies at each step, so adding the accumulator to a completed product can give a different result.
     ///
     /// The matrices must have static, positive `M`, `N` and `K` divisible by 16, 8 and 16 respectively. Target
     /// admission requires a whole number of warps.
@@ -323,8 +323,8 @@ impl Operation for GpuOperation {
 
                 if !supports_warp_mma(left, right, [1, 0], false) {
                     return Err(TypeError::invalid(
-                        "`mosaic_gpu.warp_mma` requires `bf16` matrices [M, K] and [K, N] with positive M, N and K \
-                         divisible by 16, 8 and 16 respectively",
+                        "`mosaic_gpu.warp_mma` requires two `f16` or two `bf16` matrices [M, K] and [K, N] with \
+                         positive M, N and K divisible by 16, 8 and 16 respectively",
                     ));
                 }
 
@@ -852,8 +852,8 @@ pub(super) fn supports_warp_mma(
     [left_axis, right_axis]: [usize; 2],
     allow_short_rows: bool,
 ) -> bool {
-    if left.data_type() != DataType::BF16
-        || right.data_type() != DataType::BF16
+    if !matches!(left.data_type(), DataType::F16 | DataType::BF16)
+        || right.data_type() != left.data_type()
         || left.rank() != 2
         || right.rank() != 2
     {
@@ -1081,19 +1081,30 @@ mod tests {
             ArrayIrType::Array(ArrayType::new_static(DataType::BF16, [32, 8])),
         ];
         assert_eq!(operation.infer_output_types(&inputs, &[]), Ok(vec![inputs[0].clone()]));
+        let halves = [
+            inputs[0].clone(),
+            ArrayIrType::Array(ArrayType::new_static(DataType::F16, [16, 32])),
+            ArrayIrType::Array(ArrayType::new_static(DataType::F16, [32, 8])),
+        ];
+        assert_eq!(operation.infer_output_types(&halves, &[]), Ok(vec![inputs[0].clone()]));
         assert_eq!(
             operation.infer_output_types(&inputs[1..], &[]),
             Err(TypeError::invalid("`mosaic_gpu.warp_mma` requires three array inputs")),
         );
 
-        for (data_type, rows, width) in [(DataType::F16, 16, 32), (DataType::BF16, 16, 24), (DataType::BF16, 4, 32)] {
-            let left = ArrayIrType::Array(ArrayType::new_static(data_type, [rows, width]));
-            let right = ArrayIrType::Array(ArrayType::new_static(data_type, [width, 8]));
+        for (data_types, rows, width) in [
+            ([DataType::F16, DataType::BF16], 16, 32),
+            ([DataType::F32; 2], 16, 32),
+            ([DataType::BF16; 2], 16, 24),
+            ([DataType::BF16; 2], 4, 32),
+        ] {
+            let left = ArrayIrType::Array(ArrayType::new_static(data_types[0], [rows, width]));
+            let right = ArrayIrType::Array(ArrayType::new_static(data_types[1], [width, 8]));
             assert_eq!(
                 operation.infer_output_types(&[inputs[0].clone(), left, right], &[]),
                 Err(TypeError::invalid(
-                    "`mosaic_gpu.warp_mma` requires `bf16` matrices [M, K] and [K, N] with positive M, N and K \
-                     divisible by 16, 8 and 16 respectively",
+                    "`mosaic_gpu.warp_mma` requires two `f16` or two `bf16` matrices [M, K] and [K, N] with positive \
+                     M, N and K divisible by 16, 8 and 16 respectively",
                 )),
             );
         }

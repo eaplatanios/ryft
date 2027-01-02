@@ -1,6 +1,8 @@
 //! Kernel that computes the output and the logarithm of the normalizer of each query row.
 //!
-//! It started from FlashAttention-4. The last section of `main` describes how to change it.
+//! This schedule adapts FlashAttention-4. See the [guide to changing the kernel][changes].
+//!
+//! [changes]: https://platanios.ai/ryft/kernels/flash-attention-4.html#changing-the-kernel
 //!
 //! # Work of a Block
 //!
@@ -108,8 +110,10 @@
 //! # From Rust to the Machine Code
 //!
 //! Every recorded instruction becomes one or a few lines of PTX, and `ptxas` turns these into machine instructions.
-//! This is the product of queries and keys, from the call to the warps that wait for it. `main` shows the commands that
-//! print both.
+//! The table follows the product of queries and keys, from the call to the warps that wait for it.
+//! The [benchmark guide][instructions] shows the commands that print both.
+//!
+//! [instructions]: https://platanios.ai/ryft/kernels/flash-attention-4.html#reading-the-ptx-and-the-machine-code
 //!
 //! | Rust                                                    | PTX                                              | Machine Code            |
 //! | ------------------------------------------------------- | ------------------------------------------------ | ----------------------- |
@@ -142,15 +146,25 @@ use std::array::from_fn;
 use std::f32::consts::{LN_2, LOG2_E};
 use std::ops::{Range, Sub};
 
-use ryft::cuda::kernels::ptx::{
-    Axis, BF16, Carried, Coordinate, Cursor, Error, Global, KernelBuilder, KernelSignature, LeftMatrix, MatrixOrder,
-    MatrixProduct, NamedBarrier, Pair, PairedBarriers, Pipeline, Pointer, Predicate, Program, Rounding, Shared,
-    SharedMatrix, SharedMatrixLayout, SpecialRegister, Subnormals, TensorColumns, TensorCoreGroup, TensorFence,
-    TensorMemory, TensorTiles, TransactionBarrier, TransactionBarriers, Value, WarpLayout,
+use crate::kernels::ptx::attention::workload::{
+    Array, Arrays, CHANNELS, HEADS_PER_GROUP, TILE_ROWS, TILE_VALUES, Tiles, Workload,
 };
-use ryft::cuda::{CudaKernelArgument, CudaKernelLauncher, CudaTensorMapSwizzle};
-
-use super::workload::{Array, Arrays, CHANNELS, HEADS_PER_GROUP, TILE_ROWS, TILE_VALUES, Tiles, Workload};
+use crate::kernels::ptx::builder::KernelBuilder;
+use crate::kernels::ptx::errors::Error;
+use crate::kernels::ptx::instructions::bulk_copies::TensorTiles;
+use crate::kernels::ptx::instructions::registers::{Axis, SpecialRegister};
+use crate::kernels::ptx::instructions::synchronization::{NamedBarrier, PairedBarriers};
+use crate::kernels::ptx::instructions::tensor_cores::{TensorCoreGroup, TensorFence};
+use crate::kernels::ptx::instructions::transaction_barriers::{Cursor, TransactionBarrier, TransactionBarriers};
+use crate::kernels::ptx::matrix_products::{LeftMatrix, MatrixOrder, MatrixProduct, SharedMatrix, SharedMatrixLayout};
+use crate::kernels::ptx::pipelines::Pipeline;
+use crate::kernels::ptx::programs::Program;
+use crate::kernels::ptx::roles::WarpLayout;
+use crate::kernels::ptx::signatures::KernelSignature;
+use crate::kernels::ptx::tensor_memory::{TensorColumns, TensorMemory};
+use crate::kernels::ptx::types::{BF16, Global, Pair, Rounding, Shared, Subnormals};
+use crate::kernels::ptx::values::{Carried, Coordinate, Pointer, Predicate, Value};
+use crate::{CudaKernelArgument, CudaKernelLauncher, CudaTensorMapSwizzle, Error as CudaError};
 
 /// Parts of a work tile that take turns on the tensor cores.
 pub(super) const STAGES: usize = 2;
@@ -519,7 +533,7 @@ pub(super) fn arguments<'o>(
     workload: &Workload,
     launcher: &CudaKernelLauncher,
     arrays: &Arrays<'o>,
-) -> Result<Vec<CudaKernelArgument<'o>>, ryft::cuda::Error> {
+) -> Result<Vec<CudaKernelArgument<'o>>, CudaError> {
     let queries = workload.query_map(HEADS_PER_GROUP, TILE_ROWS);
     let keys = workload.key_value_map(TILE_ROWS);
     let mut arguments: Vec<CudaKernelArgument<'o>> = vec![
@@ -977,7 +991,7 @@ impl<'k> Block<'k> {
         self.for_each_tile(cursors, |tile, (scores, statistics)| {
             let last = self.key_blocks(tile) - 1;
             let visible_keys = match self.length(tile) {
-                None => formulas.visible_keys(RowPosition { tile: tile.tile, row, key_block: last }),
+                None => formulas.visible_keys(RowPosition::new(tile.tile, row, last)),
                 Some(length) => sequence_visible_keys(length, last + 1).reinterpret(),
             };
 
@@ -1371,123 +1385,16 @@ fn round<'k>(pair: Value<'k, Pair<f32>>) -> Value<'k, Pair<BF16>> {
 pub(super) mod tests {
     use std::collections::HashSet;
 
-    use ryft::cuda::kernels::ptx::Target;
-
-    use crate::benchmark::synthetic;
-    use crate::graph::Kernel;
-    use crate::tests::launch;
-    use crate::workload::ProductMemory;
+    use crate::kernels::ptx::attention::graph::Kernel;
+    use crate::kernels::ptx::attention::tests::{launch, synthetic};
+    use crate::kernels::ptx::attention::workload::ProductMemory;
+    use crate::kernels::ptx::targets::Target;
 
     use super::*;
 
     /// Returns the workload of the comparison with FlashAttention-4 for one length.
     fn workload(tokens: u32) -> Workload {
         Workload::new(tokens, 32, 8, 128).unwrap()
-    }
-
-    #[test]
-    fn test_flash_attention_constants() {
-        let coefficients = POWER_COEFFICIENTS;
-        assert_eq!(coefficients.map(f32::to_bits), [0x3d9d_f09d, 0x3e69_06a4, 0x3f31_f519, 0x3f80_0000]);
-
-        // The error of the polynomial is small compared with half a unit in the last place of `BF16`, i.e. 2⁻⁸.
-        for index in 0..=1024 {
-            let x = index as f32 / 1024.0;
-            let power = coefficients.into_iter().reduce(|power, coefficient| power.mul_add(x, coefficient)).unwrap();
-            assert!((power / x.exp2() - 1.0).abs() < 1e-4);
-        }
-
-        let emulated = (0..128).filter(|column| is_emulated(*column)).collect::<Vec<_>>();
-        assert_eq!(emulated, [44, 45, 46, 47, 60, 61, 62, 63, 76, 77, 78, 79, 92, 93, 94, 95]);
-    }
-
-    #[test]
-    fn test_work_tile() {
-        // FlashAttention-4 visits (tile, key/value head) in this order.
-        let tiles = |tokens, indices: [u32; 6]| {
-            indices.map(|index| {
-                let tile = work_tile(&workload(tokens), index);
-                (tile.tile, tile.key_value_head)
-            })
-        };
-        assert_eq!(tiles(2048, [0, 1, 7, 8, 247, 255]), [(31, 0), (31, 1), (31, 7), (30, 0), (1, 7), (0, 7)]);
-        assert_eq!(tiles(8192, [0, 1, 7, 8, 1015, 1023]), [(127, 0), (127, 1), (127, 7), (126, 0), (1, 7), (0, 7)]);
-        assert_eq!(tiles(32768, [0, 1, 2, 1023, 1024, 4095]), [(511, 0), (511, 1), (510, 0), (0, 1), (511, 2), (0, 7)]);
-
-        for tokens in [256, 2048, 8192, 32768] {
-            let workload = workload(tokens);
-            let blocks = workload.forward_grid().into_iter().product::<u32>();
-            let visited = (0..blocks).map(|index| work_tile(&workload, index));
-            let visited = visited.map(|tile| (tile.tile, tile.key_value_head)).collect::<HashSet<_>>();
-            assert_eq!(visited.len(), blocks as usize);
-            assert!(visited.into_iter().all(|(tile, head)| tile < tokens / 64 && head < 8));
-        }
-    }
-
-    #[test]
-    fn test_key_blocks() {
-        // The blocks cover all visible keys, and only the last one has hidden keys.
-        for tile in 0..512 {
-            let last = key_blocks(tile) - 1;
-            for row in 0..256 {
-                let token = 64 * tile + row / 4;
-                assert_eq!(token / 128, last);
-                assert_eq!(visible_keys(ProductMemory::TensorMemory.tiles(), tile, row, last), token - 128 * last + 1);
-            }
-        }
-    }
-
-    #[test]
-    fn test_sequence_key_blocks() {
-        // The blocks cover all tokens of the sequence, and only the last one has padding.
-        for length in 0..=512 {
-            for tile in 0..8 {
-                let blocks = sequence_key_blocks(tile, length);
-                if 64 * tile < length {
-                    let visible = sequence_visible_keys(length, blocks);
-                    assert_eq!((blocks - 1) * 128 + visible, length);
-                    assert!((1..=128).contains(&visible));
-                } else {
-                    assert_eq!(blocks, 1);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn test_work_tile_with_lengths() {
-        // The blocks compute each tile of each head of all sequences once.
-        for (tokens, sequences) in [(256, 3), (2048, 5), (8192, 4), (32768, 3)] {
-            let workload = workload(tokens).with_lengths(sequences).unwrap();
-            let blocks = workload.forward_grid().into_iter().product::<u32>();
-            let visited = (0..blocks).map(|index| work_tile(&workload, index));
-            let visited = visited.map(|tile| (tile.key_value_head, tile.tile)).collect::<HashSet<_>>();
-            assert_eq!(visited.len(), blocks as usize);
-            assert!(visited.into_iter().all(|(head, tile)| tile < tokens / 64 && head < 8 * sequences));
-        }
-    }
-
-    #[test]
-    fn test_program() {
-        for tokens in [256, 2048, 8192, 32768] {
-            let program = program(&workload(tokens)).unwrap().verify(Target::Sm100a).unwrap();
-
-            // FlashAttention-4 launched its kernel with the same resources.
-            let resources = program.resources();
-            assert_eq!((resources.threads(), resources.blocks_per_cluster()), (512, 1));
-            assert_eq!((resources.shared_bytes(), resources.local_bytes()), (232_448, 0));
-            assert_eq!(resources.initial_registers(), Some(128));
-            assert_eq!(resources.warpgroup_registers(), [192, 192, 72, 56]);
-
-            // Two products before the loop, four in it and two after it, with eight steps each.
-            let ptx = program.emit(None).unwrap();
-            let count = |instruction: &str| ptx.text().matches(instruction).count();
-            assert_eq!(count("tcgen05.mma."), 8 * (2 + 4 + 2));
-            assert_eq!(count("clusterlaunchcontrol.try_cancel."), 1);
-
-            // All roles except the idle one read the answer to a claim.
-            assert_eq!(count("clusterlaunchcontrol.query_cancel.is_canceled."), 5);
-        }
     }
 
     /// Changes the queries and the keys of a test.
@@ -1532,6 +1439,7 @@ pub(super) mod tests {
             &inputs,
             results,
         );
+
         let [outputs, normalizers] = results.unwrap();
 
         let (tokens, heads) = (workload.tokens() as usize, workload.query_heads() as usize);
@@ -1552,6 +1460,7 @@ pub(super) mod tests {
                 let key = row(&keys, key_value_row(key));
                 query.iter().zip(key).map(|(query, key)| query * key).sum::<f64>()
             });
+
             let scores = scores.collect::<Vec<_>>();
             let maximum = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             let sum = scores.iter().map(|score| (score - maximum).exp()).sum::<f64>();
@@ -1598,7 +1507,139 @@ pub(super) mod tests {
                 );
             }
         }
+
         rows
+    }
+
+    /// Checks equal, hidden and undefined scores for a workload with 512 tokens and one key/value head.
+    pub(crate) fn check_special_scores(workload: Workload) {
+        // All keys are equal, so all scores of a row are equal too.
+        let rows = check_program(workload, 1, |_, keys| {
+            let (first, others) = keys.split_at_mut(128);
+            others.chunks_mut(128).for_each(|key| key.copy_from_slice(first));
+        });
+
+        assert_eq!(rows, SpecialRows { shifted: 0, undefined: 0 });
+
+        // The scores of keys 128 to 160 are negative infinity. Some rows see no other key in their first block.
+        let rows = check_program(workload, 1, |queries, keys| {
+            queries.chunks_mut(128).for_each(|query| query[0][1] &= 0x7f);
+            keys.chunks_mut(128).skip(128).take(33).for_each(|key| key[0] = 0xff80u16.to_le_bytes());
+        });
+
+        assert!(rows.shifted >= 33 * 4);
+        assert_eq!(rows.undefined, 0);
+
+        // One NaN in key 261 reaches the output and the logarithm of all rows that see this key. Its scores are in
+        // column 5, because an emulated exponential of NaN is zero.
+        let rows = check_program(workload, 1, |_, keys| keys[261 * 128 + 5] = 0x7fc0u16.to_le_bytes());
+        assert_eq!(rows.undefined, (512 - 261) * 4);
+    }
+
+    #[test]
+    fn test_flash_attention_constants() {
+        let coefficients = POWER_COEFFICIENTS;
+        assert_eq!(coefficients.map(f32::to_bits), [0x3d9d_f09d, 0x3e69_06a4, 0x3f31_f519, 0x3f80_0000]);
+
+        // The error of the polynomial is small compared with half a unit in the last place of `BF16`, i.e. 2⁻⁸.
+        for index in 0..=1024 {
+            let x = index as f32 / 1024.0;
+            let power = coefficients.into_iter().reduce(|power, coefficient| power.mul_add(x, coefficient)).unwrap();
+            assert!((power / x.exp2() - 1.0).abs() < 1e-4);
+        }
+
+        let emulated = (0..128).filter(|column| is_emulated(*column)).collect::<Vec<_>>();
+        assert_eq!(emulated, [44, 45, 46, 47, 60, 61, 62, 63, 76, 77, 78, 79, 92, 93, 94, 95]);
+    }
+
+    #[test]
+    fn test_work_tile() {
+        // FlashAttention-4 visits (tile, key/value head) in this order.
+        let tiles = |tokens, indices: [u32; 6]| {
+            indices.map(|index| {
+                let tile = work_tile(&workload(tokens), index);
+                (tile.tile, tile.key_value_head)
+            })
+        };
+
+        assert_eq!(tiles(2048, [0, 1, 7, 8, 247, 255]), [(31, 0), (31, 1), (31, 7), (30, 0), (1, 7), (0, 7)]);
+        assert_eq!(tiles(8192, [0, 1, 7, 8, 1015, 1023]), [(127, 0), (127, 1), (127, 7), (126, 0), (1, 7), (0, 7)]);
+        assert_eq!(tiles(32768, [0, 1, 2, 1023, 1024, 4095]), [(511, 0), (511, 1), (510, 0), (0, 1), (511, 2), (0, 7)]);
+
+        for tokens in [256, 2048, 8192, 32768] {
+            let workload = workload(tokens);
+            let blocks = workload.forward_grid().into_iter().product::<u32>();
+            let visited = (0..blocks).map(|index| work_tile(&workload, index));
+            let visited = visited.map(|tile| (tile.tile, tile.key_value_head)).collect::<HashSet<_>>();
+            assert_eq!(visited.len(), blocks as usize);
+            assert!(visited.into_iter().all(|(tile, head)| tile < tokens / 64 && head < 8));
+        }
+    }
+
+    #[test]
+    fn test_work_tile_with_lengths() {
+        // The blocks compute each tile of each head of all sequences once.
+        for (tokens, sequences) in [(256, 3), (2048, 5), (8192, 4), (32768, 3)] {
+            let workload = workload(tokens).with_lengths(sequences).unwrap();
+            let blocks = workload.forward_grid().into_iter().product::<u32>();
+            let visited = (0..blocks).map(|index| work_tile(&workload, index));
+            let visited = visited.map(|tile| (tile.key_value_head, tile.tile)).collect::<HashSet<_>>();
+            assert_eq!(visited.len(), blocks as usize);
+            assert!(visited.into_iter().all(|(head, tile)| tile < tokens / 64 && head < 8 * sequences));
+        }
+    }
+
+    #[test]
+    fn test_key_blocks() {
+        // The blocks cover all visible keys, and only the last one has hidden keys.
+        for tile in 0..512 {
+            let last = key_blocks(tile) - 1;
+            for row in 0..256 {
+                let token = 64 * tile + row / 4;
+                assert_eq!(token / 128, last);
+                assert_eq!(visible_keys(ProductMemory::TensorMemory.tiles(), tile, row, last), token - 128 * last + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn test_sequence_key_blocks() {
+        // The blocks cover all tokens of the sequence, and only the last one has padding.
+        for length in 0..=512 {
+            for tile in 0..8 {
+                let blocks = sequence_key_blocks(tile, length);
+                if 64 * tile < length {
+                    let visible = sequence_visible_keys(length, blocks);
+                    assert_eq!((blocks - 1) * 128 + visible, length);
+                    assert!((1..=128).contains(&visible));
+                } else {
+                    assert_eq!(blocks, 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_program() {
+        for tokens in [256, 2048, 8192, 32768] {
+            let program = program(&workload(tokens)).unwrap().verify(Target::Sm100a).unwrap();
+
+            // FlashAttention-4 launched its kernel with the same resources.
+            let resources = program.resources();
+            assert_eq!((resources.threads(), resources.blocks_per_cluster()), (512, 1));
+            assert_eq!((resources.shared_bytes(), resources.local_bytes()), (232_448, 0));
+            assert_eq!(resources.initial_registers(), Some(128));
+            assert_eq!(resources.warpgroup_registers(), [192, 192, 72, 56]);
+
+            // Two products before the loop, four in it and two after it, with eight steps each.
+            let ptx = program.emit(None).unwrap();
+            let count = |instruction: &str| ptx.text().matches(instruction).count();
+            assert_eq!(count("tcgen05.mma."), 8 * (2 + 4 + 2));
+            assert_eq!(count("clusterlaunchcontrol.try_cancel."), 1);
+
+            // All roles except the idle one read the answer to a claim.
+            assert_eq!(count("clusterlaunchcontrol.query_cancel.is_canceled."), 5);
+        }
     }
 
     #[test]
@@ -1623,28 +1664,5 @@ pub(super) mod tests {
     #[ignore = "requires a B200 GPU and `ptxas`"]
     fn test_program_on_device_with_special_scores() {
         check_special_scores(Workload::new(512, 4, 1, 128).unwrap());
-    }
-
-    /// Checks equal, hidden and undefined scores for a workload with 512 tokens and one key/value head.
-    pub(crate) fn check_special_scores(workload: Workload) {
-        // All keys are equal, so all scores of a row are equal too.
-        let rows = check_program(workload, 1, |_, keys| {
-            let (first, others) = keys.split_at_mut(128);
-            others.chunks_mut(128).for_each(|key| key.copy_from_slice(first));
-        });
-        assert_eq!(rows, SpecialRows { shifted: 0, undefined: 0 });
-
-        // The scores of keys 128 to 160 are negative infinity. Some rows see no other key in their first block.
-        let rows = check_program(workload, 1, |queries, keys| {
-            queries.chunks_mut(128).for_each(|query| query[0][1] &= 0x7f);
-            keys.chunks_mut(128).skip(128).take(33).for_each(|key| key[0] = 0xff80u16.to_le_bytes());
-        });
-        assert!(rows.shifted >= 33 * 4);
-        assert_eq!(rows.undefined, 0);
-
-        // One NaN in key 261 reaches the output and the logarithm of all rows that see this key. Its scores are in
-        // column 5, because an emulated exponential of NaN is zero.
-        let rows = check_program(workload, 1, |_, keys| keys[261 * 128 + 5] = 0x7fc0u16.to_le_bytes());
-        assert_eq!(rows.undefined, (512 - 261) * 4);
     }
 }

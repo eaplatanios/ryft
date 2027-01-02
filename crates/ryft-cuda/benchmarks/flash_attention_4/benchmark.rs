@@ -1,6 +1,6 @@
 //! Timed replays of the complete pass, on synthetic inputs or on files that another implementation shares.
 //!
-//! A comparison sets these environment variables:
+//! These variables control the comparison.
 //!
 //! | Variable   | Meaning                                                                                   |
 //! | ---------- | ----------------------------------------------------------------------------------------- |
@@ -22,12 +22,12 @@
 //!
 //! # Setup Times
 //!
-//! Each run prints one line that starts with `SETUP`. It has the milliseconds of the steps before the measured replays:
+//! Each run prints a `SETUP` line with the time in milliseconds for each step before the measured replays.
 //!
 //! | Name           | Step                                                                             |
 //! | -------------- | -------------------------------------------------------------------------------- |
 //! | `trace`        | Records and checks all kernels and converts them to PTX                          |
-//! | `compile`      | Does the same again and assembles the results, so `ptxas` takes the difference   |
+//! | `compile`      | Includes `trace` and assembly of those same programs by `ptxas`                  |
 //! | `load`         | Loads all images on the GPU for the first time, as a launch without a graph does |
 //! | `graph`        | Records the graph, which loads its own copy of the images                        |
 //! | `first_replay` | Replays the graph for the first time                                             |
@@ -36,16 +36,18 @@
 //!
 //! Both programs must run the same pass on the same GPU and the same input files. Our files contain normal values with
 //! a standard deviation of 128^(-1/4) for the queries and keys, so the one of the scores is about one, and of 1/4 for
-//! the values and output cotangents. Build this program with the command in `main.rs`, but `build` instead of `run`,
-//! and start the binary under Nsight Systems, which records the start and the end of each kernel:
+//! the values and output cotangents. Build from the repository root and start the binary under Nsight Systems
+//! to record the start and end of each kernel. Use `jq` to get the path Cargo chose for this build.
 //!
 //! ```bash
+//! benchmark=$(cargo bench --locked -p ryft-cuda --features ptx,kernels --bench flash_attention_4 \
+//!     --no-run --message-format=json | jq -r 'select(.executable != null) | .executable')
 //! CASE=inputs/m4-c128-h32-8192 CALLS=48 WARM_UP=1 FORMULAS=derived CUDA_VISIBLE_DEVICES=0 \
 //!     nsys profile --trace=cuda --cuda-graph-trace=node --export=sqlite --output=attention \
-//!     target/release/examples/kernels_ptx_attention
+//!     "$benchmark"
 //! ```
 //!
-//! For FlashAttention-4 4.0.0b45, write a program for PyTorch that calls the following two functions of
+//! For FlashAttention-4 4.0.0b45, `reference.py` calls the following two PyTorch functions of
 //! `flash_attn.cute.interface` once, so that they compile, and then captures both calls in one `torch.cuda.CUDAGraph`.
 //! It replays the graph for one second and then 48 times, with `torch.cuda.synchronize()` after each replay.
 //! The arrays have the shape `[1, tokens, heads, channels]`.
@@ -55,16 +57,16 @@
 //! dq, dk, dv = _flash_attn_bwd(q, k, v, o, dy, lse, softmax_scale=1.0, causal=True, deterministic=False)
 //! ```
 //!
-//! **Reading the times:** the table `CUPTI_ACTIVITY_KIND_KERNEL` in `attention.sqlite` has one row for each kernel of
-//! each replay, and the two memsets of FlashAttention-4 are in `CUPTI_ACTIVITY_KIND_MEMSET`. Sort the rows of each
-//! `graphNodeId` by `start`. The row with index `n` belongs to replay `n`, and the last 48 replays are the measured
-//! ones. Skip their first eight and take the median of the other 40. The time of the pass goes from the first start to
-//! the last end within one replay.
+//! Run `python trace.py attention.sqlite` to read the timings. In the SQLite export, `CUPTI_ACTIVITY_KIND_KERNEL`
+//! contains one row for each kernel of each replay. The two memsets of FlashAttention-4 appear in
+//! `CUPTI_ACTIVITY_KIND_MEMSET`. Sort each node's rows by `start` and group them by replay index. The last 48
+//! replays are the measured ones. Skip their first eight and take the median of the other 40. Measure the full
+//! graph from its first start to its last end. Count everything after the forward kernel as backward time.
 //!
-//! **Order of the runs:** start a new process for each measurement, alternate between the programs, and compare
+//! Start a new process for each measurement, alternate between the programs, and compare
 //! neighbors only. Run FlashAttention-4 twice in each round. The difference of these two runs is the noise.
 //!
-//! **Limits of the Comparison:**
+//! ## Limits of the Comparison
 //!
 //! - With 8,192 and 32,768 tokens, a B200 reaches its power limit of 1,000 W and lowers its clock. Without a warm-up
 //!   this happens during the measured replays.
@@ -83,15 +85,15 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use ryft::cuda::kernels::ptx::{Assembler, Target};
+use ryft::cuda::kernels::ptx::attention::{
+    Array, CHANNELS, HEADS_PER_GROUP, Kernel, LoweredPass, Mask, Workload, ZERO_BLOCK_BYTES, ZERO_KERNEL,
+};
+use ryft::cuda::kernels::ptx::{Assembler, Device, Target};
 use ryft::cuda::{CudaKernelLauncher, CudaVersion};
 use sha2::{Digest, Sha256};
 
 use super::compiler::Formulas;
-use super::device::Device;
-use super::graph::{Kernel, Kernels};
-use super::preprocess::{ZERO_BLOCK_BYTES, ZERO_KERNEL};
-use super::workload::{Array, Arrays, CHANNELS, HEADS_PER_GROUP, Mask, Workload};
+pub(super) use super::flash_attention_4::synthetic;
 
 /// Names of the input files.
 const INPUTS: [(Array, &str); 4] =
@@ -131,9 +133,15 @@ impl Protocol {
         Self::new(calls.as_deref(), warm_up.as_deref(), formulas.as_deref())
     }
 
-    /// Returns the origin of the formulas.
-    pub(super) fn formulas(self) -> Formulas {
-        self.formulas
+    /// Measures tracing and PTX emission separately from assembly. Keep the checked programs for both inspection
+    /// and replay so that the graph uses exactly the formulas that the caller inspected.
+    pub(super) fn trace(self, workload: Workload) -> Result<(LoweredPass, Duration), Box<dyn Error>> {
+        let start = Instant::now();
+        let pass = self.formulas.lower(workload)?;
+        for (_, program) in pass.programs() {
+            program.emit(None)?;
+        }
+        Ok((pass, start.elapsed()))
     }
 
     /// Parses the values of `CALLS`, `WARM_UP` and `FORMULAS`.
@@ -157,12 +165,13 @@ impl Protocol {
 /// Returns an error if a kernel does not assemble or if the driver fails.
 pub(super) fn run_synthetic(
     device: &Device,
-    workload: Workload,
+    traced: (LoweredPass, Duration),
     assembler: &Assembler,
     protocol: Protocol,
 ) -> Result<(), Box<dyn Error>> {
+    let workload = traced.0.workload();
     let inputs = INPUTS.map(|(array, _)| (array, synthetic(workload.size_bytes(array) / 2, array as u32)));
-    let (mut times, _) = replay(device, workload, assembler, protocol, &inputs)?;
+    let (mut times, _) = replay(device, traced, assembler, protocol, &inputs)?;
     times.sort_by(f64::total_cmp);
     let (tokens, median) = (workload.tokens(), (times[(times.len() - 1) / 2] + times[times.len() / 2]) / 2.0);
     println!("{} tokens, {} formulas: median {:.3} ms of {} replays", tokens, protocol.formulas, median, times.len());
@@ -185,6 +194,17 @@ pub(super) fn run_case(
     protocol: Protocol,
 ) -> Result<(), Box<dyn Error>> {
     let workload = parse_case(device.target()?, case)?;
+    let inputs = read_inputs(case, &workload)?;
+    let (times, outputs) = replay(device, protocol.trace(workload)?, assembler, protocol, &inputs)?;
+    println!("HOST {times:?}");
+    if Kernel::all(&workload).contains(&Kernel::Zero) {
+        println!("ZERO {ZERO_KERNEL} {ZERO_BLOCK_BYTES}");
+    }
+
+    write_outputs(case, &workload, outputs)
+}
+
+fn read_inputs(case: &Path, workload: &Workload) -> Result<Vec<(Array, Vec<u8>)>, Box<dyn Error>> {
     let mut files = INPUTS.to_vec();
     if let Mask::Lengths { .. } = workload.mask() {
         files.push((Array::Length, "lengths"));
@@ -211,16 +231,14 @@ pub(super) fn run_case(
         inputs.push((array, bytes));
     }
 
-    let (times, outputs) = replay(device, workload, assembler, protocol, &inputs)?;
-    println!("HOST {times:?}");
-    if Kernel::all(&workload).contains(&Kernel::Zero) {
-        println!("ZERO {ZERO_KERNEL} {ZERO_BLOCK_BYTES}");
-    }
+    Ok(inputs)
+}
 
+fn write_outputs(case: &Path, workload: &Workload, outputs: Vec<Vec<u8>>) -> Result<(), Box<dyn Error>> {
     for ((array, name), bytes) in OUTPUTS.into_iter().zip(outputs) {
         let digest = Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
         println!("OUTPUT {name} {digest}");
-        fs::write(case.join(format!("native-{name}.bin")), sample(&workload, array, &bytes))?;
+        fs::write(case.join(format!("native-{name}.bin")), sample(workload, array, &bytes))?;
     }
 
     Ok(())
@@ -234,22 +252,17 @@ pub(super) fn run_case(
 /// Returns an error if a kernel does not assemble or if the driver fails.
 fn replay(
     device: &Device,
-    workload: Workload,
+    traced: (LoweredPass, Duration),
     assembler: &Assembler,
     protocol: Protocol,
     inputs: &[(Array, Vec<u8>)],
 ) -> Result<(Vec<f64>, Vec<Vec<u8>>), Box<dyn Error>> {
     let milliseconds = |start: Instant| start.elapsed().as_secs_f64() * 1e3;
+    let (pass, duration) = traced;
+    let trace = duration.as_secs_f64() * 1e3;
     let start = Instant::now();
-    for kernel in Kernel::all(&workload) {
-        kernel.verify(&workload, protocol.formulas)?.emit(None)?;
-    }
-
-    let trace = milliseconds(start);
-
-    let start = Instant::now();
-    let kernels = Kernels::assemble(workload, protocol.formulas, assembler)?;
-    let compile = milliseconds(start);
+    let kernels = pass.assemble(assembler)?;
+    let compile = trace + milliseconds(start);
     println!("FORMULAS {}", protocol.formulas);
 
     for (kernel, image) in kernels.images() {
@@ -269,21 +282,14 @@ fn replay(
     // SAFETY: The context is still current, and nothing captures its stream.
     unsafe { launcher.shutdown()? };
 
-    let arrays = Arrays::new(&workload, |size_bytes| device.allocate(size_bytes))?;
-    for (array, bytes) in inputs {
-        device.write(arrays.get(*array), bytes)?;
-    }
-
+    let prepared = kernels.prepare(device, &borrow_inputs(inputs))?;
     let start = Instant::now();
-    // SAFETY: The arrays belong to this workload. The device keeps its context current on this thread and outlives the
-    // graph, and only this function uses its stream.
-    let mut graph = unsafe { kernels.capture(device.stream(), &arrays)? };
+    // SAFETY: We trust the assembler and its cache and have exclusive use of the device through the last replay.
+    let mut graph = unsafe { prepared.capture()? };
     let capture = milliseconds(start);
     let mut launch = || -> Result<f64, Box<dyn Error>> {
         let start = Instant::now();
-        // SAFETY: The requirements of the capture still hold, and each replay completes before the next one starts.
-        unsafe { graph.launch()? };
-        graph.synchronize()?;
+        graph.replay()?;
         Ok(milliseconds(start))
     };
 
@@ -295,13 +301,16 @@ fn replay(
     }
 
     let times = (0..protocol.calls).map(|_| launch()).collect::<Result<Vec<_>, _>>()?;
-    graph.shutdown()?;
+    let outputs = graph.finish()?;
 
     let first = first.unwrap_or(times[0]);
     println!("SETUP trace={trace:.3} compile={compile:.3} load={load:.3} graph={capture:.3} first_replay={first:.3}");
 
-    let outputs = OUTPUTS.map(|(array, _)| device.read(arrays.get(array), workload.size_bytes(array)));
-    Ok((times, outputs.into_iter().collect::<Result<_, _>>()?))
+    Ok((times, outputs.into()))
+}
+
+pub(super) fn borrow_inputs(inputs: &[(Array, Vec<u8>)]) -> Vec<(Array, &[u8])> {
+    inputs.iter().map(|(array, bytes)| (*array, bytes.as_slice())).collect()
 }
 
 /// Reads the shape in the name of the folder `case` for a workload on the GPU `target`.
@@ -321,7 +330,7 @@ fn parse_case(target: Target, case: &Path) -> Result<Workload, Box<dyn Error>> {
     match numbers.as_deref() {
         Some(&[ref sequences @ .., members, channels, heads, tokens]) if members != 0 => {
             let workload = Workload::for_target(target, tokens, heads, heads / members, channels)?;
-            sequences.first().map_or(Ok(workload), |sequences| workload.with_lengths(*sequences))
+            Ok(sequences.first().map_or(Ok(workload), |sequences| workload.with_lengths(*sequences))?)
         }
         _ => Err(format!("`{name}` does not have the form `m4-c128-h32-2048` or `s4-m4-c128-h32-2048`").into()),
     }
@@ -341,22 +350,8 @@ fn sample(workload: &Workload, array: Array, bytes: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-/// Returns reproducible `BF16` values with magnitudes between 2⁻⁷ and 2.
-pub(super) fn synthetic(count: usize, seed: u32) -> Vec<u8> {
-    let mut state = 0x9e37_79b9 ^ (seed + 1);
-    let values = (0..count).flat_map(|_| {
-        // This is the 32-bit xorshift generator of Marsaglia.
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        let (sign, exponent, fraction) = (state >> 31, 120 + (state >> 8) % 8, state & 0x7f);
-        ((sign << 15 | exponent << 7 | fraction) as u16).to_le_bytes()
-    });
-
-    values.collect()
-}
-
 #[cfg(test)]
+#[allow(dead_code, unused_imports)]
 mod tests {
     use super::*;
 
@@ -382,14 +377,59 @@ mod tests {
     }
 
     #[test]
+    fn test_read_inputs() {
+        let directory = tempfile::tempdir().unwrap();
+        let case = directory.path();
+        let causal = Workload::for_target(Target::Sm100a, 256, 32, 8, 128).unwrap();
+        let padded = causal.with_lengths(2).unwrap();
+        for workload in [padded, causal] {
+            let mut expected = Vec::new();
+            for (index, (array, name)) in INPUTS.into_iter().enumerate() {
+                let bytes = vec![index as u8; workload.size_bytes(array)];
+                fs::write(case.join(format!("{name}.bin")), &bytes).unwrap();
+                expected.push((array, bytes));
+            }
+            if workload == padded {
+                let path = case.join("lengths.bin");
+                fs::write(&path, [0u32.to_le_bytes(), 257u32.to_le_bytes()].concat()).unwrap();
+                let error = read_inputs(case, &workload).unwrap_err();
+                assert_eq!(error.to_string(), "the length 257 exceeds the 256 tokens of a sequence");
+
+                let lengths = [0u32.to_le_bytes(), 256u32.to_le_bytes()].concat();
+                fs::write(path, &lengths).unwrap();
+                expected.push((Array::Length, lengths));
+            }
+            assert_eq!(read_inputs(case, &workload).unwrap(), expected);
+        }
+
+        let path = case.join("k.bin");
+        fs::write(&path, [0; 2]).unwrap();
+        let error = read_inputs(case, &causal).unwrap_err();
+        assert_eq!(error.to_string(), format!("`{}` has 2 bytes instead of 524288", path.display()));
+    }
+
+    #[test]
+    fn test_write_outputs() {
+        let directory = tempfile::tempdir().unwrap();
+        let workload = Workload::for_target(Target::Sm121, 256, 32, 8, 128).unwrap();
+        let outputs = [32, 32, 8, 8].into_iter().enumerate().map(|(i, heads)| vec![i as u8; 256 * heads * 128 * 2]);
+        write_outputs(directory.path(), &workload, outputs.collect()).unwrap();
+
+        for (i, (name, heads)) in [("o", 8), ("dq", 8), ("dk", 2), ("dv", 2)].into_iter().enumerate() {
+            let bytes = fs::read(directory.path().join(format!("native-{name}.bin"))).unwrap();
+            assert_eq!(bytes, vec![i as u8; 256 * heads * 128 * 2]);
+        }
+    }
+
+    #[test]
     fn test_parse_case() {
         assert_eq!(
             parse_case(Target::Sm100a, Path::new("/inputs/m4-c128-h32-8192")).unwrap(),
-            Workload::new(8192, 32, 8, 128).unwrap(),
+            Workload::for_target(Target::Sm100a, 8192, 32, 8, 128).unwrap(),
         );
         assert_eq!(
             parse_case(Target::Sm100a, Path::new("s4-m4-c128-h32-8192")).unwrap(),
-            Workload::new(8192, 32, 8, 128).unwrap().with_lengths(4).unwrap(),
+            Workload::for_target(Target::Sm100a, 8192, 32, 8, 128).unwrap().with_lengths(4).unwrap(),
         );
         for name in ["m4-c128-h32", "4-m4-c128-h32-2048", "m0-c128-h32-2048", "m4-c128-h32-2048-1", "m4-h32-c128-2048"]
         {
@@ -400,7 +440,7 @@ mod tests {
 
     #[test]
     fn test_sample() {
-        let workload = Workload::new(256, 32, 8, 128).unwrap();
+        let workload = Workload::for_target(Target::Sm100a, 256, 32, 8, 128).unwrap();
         for (array, heads, expected) in
             [(Array::Output, 32, vec![0, 1, 2, 3, 28, 29, 30, 31]), (Array::KeyCotangent, 8, vec![0, 7])]
         {

@@ -477,8 +477,11 @@ mod tests {
                 selected.push(pairs - 1);
             }
         }
-        assert_eq!(pairs, 64);
-        assert_eq!(selected, [47, 48, 63]);
+
+        // The path without a mask comes first and the one with a mask repeats its exponentials.
+        assert_eq!(pairs, 2 * 64);
+        assert_eq!(selected, [47, 48, 63, 64 + 47, 64 + 48, 64 + 63]);
+
         Ok(())
     }
 
@@ -550,10 +553,12 @@ mod tests {
                     });
                     counts.push(products);
                 }
-                // Two 32-column fragments, each scaled in pairs.
-                assert_eq!(counts[0] - counts[1], if supplied { 32 } else { 0 });
+
+                // Two 32-column fragments, each scaled in pairs, on the paths with and without a mask.
+                assert_eq!(counts[0] - counts[1], if supplied { 2 * 32 } else { 0 });
             }
         }
+
         Ok(())
     }
 }

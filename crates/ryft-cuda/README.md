@@ -409,12 +409,18 @@ positive multiples of 32. For quantized backward products without a Hadamard tra
 matrices directly. The kernel widens each value to `f32` as it reads it, avoiding a full-size copy. Both encodings are
 live together, so peak memory still depends on the projection shape and the compiler's buffer reuse. Unsupported shapes,
 placements and stochastic rounding use the portable operations. Recompile the PTX when updating the source to include
-both entry points.
+all three entry points.
+
+Both encodings keep the elements in input order. For a `bf16` matrix with dimensions divisible by 128, the kernel
+packs 128 × 128 tiles and writes the scales in the order cuBLASLt reads them. A column-blocked product can then
+read the elements and scales directly.
 
 A product that accumulates in `f32`, like each quantized backward product, contracts the packed inputs with cuBLASLt
 directly. The product writes its result at the final data type, so a `bf16` cotangent needs no full-size `f32`
 intermediate. For `[1, M, K] × [1, N, K] → [1, M, N]`, use positive extents with `K` a multiple of 128 and `N` a
-multiple of 8 for `bf16` or 4 for `f32`. Other products use `ScaledDot` with the same packed inputs. The session loads
+multiple of 8 for `bf16` or 4 for `f32`. When all three extents are multiples of 128, a forward product that requests
+`bf16` accumulation and output also uses cuBLASLt. It accumulates in `f32` and writes `bf16`.
+Other products use `ScaledDot` with the same packed inputs. The session loads
 `libcublasLt` when it first executes such a product. The handler makes the same checks as for the
 [NVFP4 products](#fused-nvfp4-quantization).
 
@@ -465,6 +471,22 @@ cotangents whose dimensions are multiples of 128. The session loads `libcublasLt
 product. The handler checks that the stream belongs to the current CUDA context, that matrices and scale tiles start
 at multiples of 16 bytes and that the global scale factors are aligned for `f32`. Exclude graph capture as for the
 packing kernels.
+
+[`Nvfp4Recipe::TransformerEngine`][nvfp4] reproduces the codes, block scales and global scales that Transformer Engine
+2.22 produces for a finite `bf16` activation together with its Hadamard transform, with the kernels of the same CUDA
+source and without loading the library. It multiplies each element by the reciprocal of the rounded product of its
+decoded block scale and the global scale, where the portable recipe divides by both, and it rounds the transformed
+matrix to `bf16`. A first kernel reads each tile of 128 × 128 elements once through a tensor map and writes the maxima
+of the tile and of its transform. The second packs both orientations with tensor core products of the transform, using
+512 threads and most of the shared memory of a multiprocessor. The recipe contracts with cuBLASLt like the native
+recipe. It requires whole matrices whose dimensions are multiples of 128 and returns an error otherwise. For stochastic
+rounding, the two words of the state supply the seed and offset of the library's Philox generator, as for the
+Transformer Engine quantizer, and each block of 16 elements reads one Philox output at the position where the library
+draws it. The recipe also packs weights in square tiles of 16 × 16 elements with the library's tile arithmetic, one
+block scale per tile and the same codes in both orientations. It rounds `f32` weights to `bf16` first and declares that
+precision, like the [Transformer Engine quantizer](#nvfp4-quantization-with-transformer-engine), so a projection that
+uses the recipe makes no library call. Blocks along the rows or columns of a matrix without its transform keep the
+nearest codes of the other recipes.
 
 The local weight encoder writes both orientations of each square tile and keeps a single scale per tile. With
 `parallel_block_scaled_dot`, devices agree on the global maximum before packing their local tiles. They gather
@@ -520,12 +542,13 @@ this precision, so the product returns an error if `with_rhs_precision` selects 
 device matrices whose dimensions are multiples of 128. With `parallel_block_scaled_dot`, each local weight shard must
 satisfy that requirement. Otherwise gather the weights before the product.
 
-The codes and block scales are those of the library and can differ from both recipes of `Nvfp4Quantizer`. For
+The codes and block scales are those of the library and can differ from the portable and native recipes of
+`Nvfp4Quantizer`, and `Nvfp4Recipe::TransformerEngine` reproduces them for activations, gradients and weights. For
 stochastic rounding, the two words of the state supply the seed and offset of the library's Philox generator. When
-calling the quantizer directly, the state may vary only on manual axes on which the matrix varies. Equal states
-replay equal codes within this recipe.
-The quantizer returns an error when the library cannot serve a request. Removing `with_quantizer` returns the
-projection to the portable implementation, and building without the feature removes the bridge.
+calling the quantizer directly, the state may vary only on manual axes on which the matrix varies. Equal states replay
+equal codes within this recipe. The quantizer returns an error when the library cannot serve a request. Removing
+`with_quantizer` returns the projection to the portable implementation, and building without the feature removes the
+bridge.
 
 ## cuTile Compilation
 
@@ -945,13 +968,33 @@ To launch a kernel, pass the verified program and its grid to `Assembler::assemb
 13.2 and 13.4) and returns an `AssembledKernel`. Its `artifact()` is a `CudaKernelArtifact` whose arguments follow the
 order of the signature. Set `RYFT_PTXAS` to select the binary. The caller creates the CUDA context, the stream and the
 device memory, passes them in a `CudaKernelLaunch` and calls the unsafe functions `CudaKernelLauncher::launch` and
-`shutdown`, as [the device of the examples][ptx-device] does. The [Gram matrix example][ptx-example] introduces roles,
-transaction barriers and tensor memory. The API reference explains how to [inspect and tune][ptx-tuning] a kernel and
-lists the [limits][ptx-limits] of the module and what it does not check.
+`shutdown`, as the [Gram matrix example][ptx-example] does. [`ptx::Device`][ptx-device] can own the context, stream and
+allocations for you. The example introduces roles, transaction barriers and tensor memory. The API reference explains
+how to [inspect and tune][ptx-tuning] a kernel and lists the [limits][ptx-limits] of the module and what it does not
+check.
 
-The [grouped-query attention example][ptx-attention] uses `Elementwise` to take formulas from a verified portable kernel
-definition. Set `FORMULAS=derived` to use the gradients that automatic differentiation produces with either target's
-schedule. The `ptx` feature of `ryft` includes `Elementwise`. With `ryft-cuda` alone, also enable `kernels`.
+The [FlashAttention-4 tour][flash-attention-4] supplies three verified portable kernels to
+[`ptx::attention`][ptx-schedules]. `Workload::lower` checks the definitions against the selected schedule. Inspect
+`LoweredPass::programs` before calling `assemble` to build those same programs. `Kernels::run` runs one pass.
+For repeated measurements, use `Kernels::prepare` and capture the graph once. Execution requires trusted assembler
+output and exclusive use of the stream. The tour derives the gradients by default. Add `-- --compare` to compare
+the emitted PTX with explicit gradients on either target. The `ptx` feature of `ryft` includes this support.
+With `ryft-cuda` alone, also enable `kernels`.
+
+From a Ryft checkout, inspect the handwritten PTX control with the following command. Set `FORMULAS=derived`
+to use the tour's pullbacks. The [benchmark guide][attention-benchmark] covers shared inputs, padding on B200,
+the two GPU schedules and how to measure a graph replay.
+
+```sh
+cargo bench --locked -p ryft-cuda --features ptx,kernels --bench flash_attention_4
+```
+
+The schedules adapt FlashAttention-4 4.0.0b45. See the
+[BSD 3-Clause license][attention-license] and [changes to the original kernels][attention-changes].
+
+[attention-license]: https://docs.rs/crate/ryft-cuda/latest/source/src/kernels/ptx/attention/LICENSE-FLASH-ATTENTION-4
+[attention-changes]:
+  https://docs.rs/crate/ryft-cuda/latest/source/src/kernels/ptx/attention/DIFFERENCES-FLASH-ATTENTION-4.md
 
 ## Verification
 
@@ -963,7 +1006,7 @@ and cleanup failures.
 cargo test -p ryft-cuda --lib
 cargo test -p ryft-cuda --features cutile --lib
 cargo test -p ryft-cuda --features cutile,xla --lib xla::
-cargo test -p ryft-cuda --features ptx --lib kernels::ptx::
+cargo test -p ryft-cuda --features ptx,kernels --lib kernels::ptx::
 cargo test -p ryft-cuda --features cutile,xla --doc
 cargo test -p ryft-cuda --features ptx,kernels --doc
 cargo clippy -p ryft-cuda --all-targets --features cutile,xla --no-deps -- -D warnings
@@ -1047,8 +1090,10 @@ RYFT_TEST_EXECUTION_PLATFORM=cuda-13 RYFT_PJRT_RUN_CUTILE_KERNELS=1 \
 [lib]: https://docs.rs/crate/ryft-cuda/latest/source/src/lib.rs
 [mxfp8]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/mxfp8.rs
 [mxfp8-source]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/mxfp8.cu
-[ptx-attention]: https://docs.rs/crate/ryft/latest/source/examples/kernels/ptx_attention/main.rs
-[ptx-device]: https://docs.rs/crate/ryft/latest/source/examples/kernels/ptx_device.rs
+[attention-benchmark]: https://platanios.ai/ryft/kernels/flash-attention-4.html
+[flash-attention-4]: https://docs.rs/crate/ryft/latest/source/examples/kernels/flash_attention_4.rs
+[ptx-device]: https://docs.rs/ryft-cuda/latest/ryft_cuda/kernels/ptx/struct.Device.html
+[ptx-schedules]: https://docs.rs/ryft-cuda/latest/ryft_cuda/kernels/ptx/attention/index.html
 [ptx-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/ptx_matrix_product.rs
 [ptx-limits]: https://docs.rs/ryft-cuda/latest/ryft_cuda/kernels/ptx/index.html#limits
 [ptx-tuning]: https://docs.rs/ryft-cuda/latest/ryft_cuda/kernels/ptx/index.html#inspection-and-tuning

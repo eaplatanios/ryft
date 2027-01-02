@@ -22,6 +22,7 @@ use ryft_core::{ArrayMemberType, DataType, InstructionId, Typed};
 
 use crate::kernels::gpu::Error;
 use crate::kernels::gpu::scheduling::placement::{SharedOffset, TENSOR_COLUMNS, TensorColumn};
+use crate::kernels::gpu::scheduling::roles::ProductRoles;
 use crate::kernels::gpu::scheduling::work::{LoopWork, WorkProduct};
 use crate::kernels::gpu::synchronization::{ProductAction as Action, ProductBarrier};
 
@@ -1079,17 +1080,14 @@ pub(crate) fn barrier_bytes(stages: usize, stride: usize, payload: usize, scales
     start..start + 8 * (ProductBarrier::count(stages) + scales)
 }
 
-/// Returns the arrival count of each barrier in physical order. All computation warps publish the initial inputs
-/// together. Each group then publishes its own rows. Each scale copy has a separate completion.
-pub(crate) fn arrivals(stages: usize, scales: usize, rows: usize) -> impl Iterator<Item = usize> {
-    use ProductBarrier::{Input, Projection, Release, Rows};
+/// Returns the arrival count of each barrier in physical order. Each scale copy has a separate completion after the
+/// barriers of the products.
+pub(crate) fn arrivals(roles: &ProductRoles, stages: usize, scales: usize) -> impl Iterator<Item = usize> {
+    use ProductBarrier::{Initial, Input, Projection, Release, Rows};
 
-    std::iter::once(rows / 32)
-        .chain(
-            [Input, Projection, Rows, Release]
-                .into_iter()
-                .flat_map(move |barrier| std::iter::repeat_n(barrier.arrivals(), barrier.slots(stages))),
-        )
+    [Initial, Input, Projection, Rows, Release]
+        .into_iter()
+        .flat_map(move |barrier| std::iter::repeat_n(roles.arrivals(barrier), barrier.slots(stages)))
         .chain(std::iter::repeat_n(1, scales))
 }
 

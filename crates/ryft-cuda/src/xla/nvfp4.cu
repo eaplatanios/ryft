@@ -1,7 +1,9 @@
 // Standard NVFP4 encoding of contiguous [1, M, N] matrices, with M and N positive multiples of 16.
 // Launch (ceil(N / 128), M / 16, 1) blocks of 256 threads for packing one orientation and 128 for
 // partial maxima and for packing both orientations. Each lane that packs one orientation encodes
-// four columns of two adjacent rows, low coordinate first.
+// four columns of two adjacent rows, low coordinate first. The square tiles of the combined-scale
+// recipe use the same launch.
+// The entry points of the combined-scale recipe at the end of the file describe their own launches.
 
 namespace {
 
@@ -157,18 +159,65 @@ __device__ __forceinline__ void store_transposed(
     reinterpret_cast<unsigned*>(elements)[word] = packed;
 }
 
-template<Blocks Layout, bool Stochastic>
+// Returns the factor by which the combined-scale recipe multiplies the elements of a square tile whose
+// maximum magnitude is `peak`, in a matrix whose maximum magnitude is `maximum`, and stores the tile's
+// E4M3 scale. The encoding factor 2688 / `maximum` is bounded by the largest float and is 1 when the
+// maximum or the factor is zero. The tile scale is the peak times the encoding factor and the float
+// nearest to 1/6. The element factor is the reciprocal of the product of the decoded tile scale and the
+// reciprocal of the encoding factor, bounded by the largest float.
+__device__ __forceinline__ float combined_factor(float peak, float maximum, Byte& code) {
+    const float largest = __uint_as_float(0x7f7fffffu);
+    float encoding = fminf(__fdiv_rn(2688.0f, maximum), largest);
+    if (maximum == 0.0f || encoding == 0.0f) encoding = 1.0f;
+    const float multiplier = __fmul_rn(encoding, 1.0f / 6.0f);
+    unsigned short pair;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %1;" : "=h"(pair) : "f"(__fmul_rn(peak, multiplier)));
+    code = Byte(pair);
+
+    float decoded;
+    asm("{ .reg .b32 pair; .reg .b16 lo, hi;\n"
+        "  cvt.rn.f16x2.e4m3x2 pair, %1;\n"
+        "  mov.b32 {lo, hi}, pair;\n"
+        "  cvt.f32.f16 %0, lo; }"
+        : "=f"(decoded) : "h"(pair));
+    return fminf(largest, __frcp_rn(__fmul_rn(decoded, __frcp_rn(encoding))));
+}
+
+// With `Combined`, square tiles follow the combined-scale recipe and `global_scale` points to the
+// maximum magnitude of the matrix instead of its global scale.
+template<Blocks Layout, bool Stochastic, bool Combined = false>
 __device__ __forceinline__ void encode(
     const float (&values)[4][2], const float* global_scale, const Counter* state, Byte* elements, Byte* block_scales,
     unsigned row, unsigned column, unsigned n, Byte* transposed_elements = nullptr
 ) {
+    static_assert(!Combined || (Layout == Blocks::Tiles && !Stochastic));
     const unsigned lane = threadIdx.x % 32;
     const Counter index = Counter(row) * n + column;
     float x[4], y[4], scale[4];
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        x[i] = __fdiv_rn(values[i][0], *global_scale);
-        y[i] = __fdiv_rn(values[i][1], *global_scale);
+        x[i] = Combined ? values[i][0] : __fdiv_rn(values[i][0], *global_scale);
+        y[i] = Combined ? values[i][1] : __fdiv_rn(values[i][1], *global_scale);
+    }
+
+    if constexpr (Combined) {
+        float peak = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) peak = fmaxf(peak, fmaxf(fabsf(x[i]), fabsf(y[i])));
+        Byte code;
+        const float factor = combined_factor(maximum<32>(peak), *global_scale, code);
+        if (lane == 0) block_scales[Counter(row / 16) * (n / 16) + column / 16] = code;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            x[i] = __fmul_rn(x[i], factor);
+            y[i] = __fmul_rn(y[i], factor);
+        }
+        const unsigned short low = nearest({x[0], x[1], x[2], x[3]});
+        const unsigned short high = nearest({y[0], y[1], y[2], y[3]});
+        *reinterpret_cast<unsigned short*>(elements + index / 2) = low;
+        *reinterpret_cast<unsigned short*>(elements + (index + n) / 2) = high;
+        if (transposed_elements != nullptr) store_transposed(transposed_elements, row, column, low, high);
+        return;
     }
 
     if constexpr (Layout == Blocks::Columns) {
@@ -230,7 +279,7 @@ __device__ __forceinline__ void encode(
     if (transposed_elements != nullptr) store_transposed(transposed_elements, row, column, low, high);
 }
 
-template<Blocks Layout, bool Stochastic>
+template<Blocks Layout, bool Stochastic, bool Combined = false>
 __device__ __forceinline__ void pack(
     const float* __restrict__ input, const float* global_scale, const Counter* state,
     Byte* __restrict__ elements, Byte* __restrict__ block_scales, unsigned n,
@@ -246,7 +295,9 @@ __device__ __forceinline__ void pack(
     const float4 a = *reinterpret_cast<const float4*>(input + index);
     const float4 b = *reinterpret_cast<const float4*>(input + index + n);
     const float values[4][2] = {{a.x, b.x}, {a.y, b.y}, {a.z, b.z}, {a.w, b.w}};
-    encode<Layout, Stochastic>(values, global_scale, state, elements, block_scales, row, column, n, transposed_elements);
+    encode<Layout, Stochastic, Combined>(
+        values, global_scale, state, elements, block_scales, row, column, n, transposed_elements
+    );
 }
 
 // Signed Hadamard transform of the 16 rows of one column. The butterflies proceed from the most
@@ -606,6 +657,476 @@ __device__ __forceinline__ void pack_pair_native(
     reinterpret_cast<Counter*>(transposed_elements)[Counter(column) * gridDim.y + blockIdx.y] = packed;
 }
 
+// The combined-scale recipe of the entry points below reads the input through tensor maps and
+// rounds each element with one multiplication by the reciprocal of the rounded product of its
+// decoded block scale and the global scale. The global encoding factor is 2688 divided by the
+// maximum magnitude of the matrix, and the block scale is the block maximum times that factor
+// divided by six, rounded to E4M3. The transformed matrix is the signed Hadamard transform of
+// each group of 16 rows, computed with tensor core products and rounded to BF16.
+
+// Descriptor of a tensor map that the launcher passes by value. Only copy instructions read it.
+struct alignas(64) TensorMap {
+    Counter words[16];
+};
+
+__device__ __forceinline__ unsigned shared_address(const void* pointer) {
+    return unsigned(__cvta_generic_to_shared(pointer));
+}
+
+// Each barrier below completes a single phase, so waiting for parity zero suffices.
+__device__ __forceinline__ void initialize_barrier(Counter* barrier) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(shared_address(barrier)) : "memory");
+}
+
+__device__ __forceinline__ void wait_barrier(Counter* barrier) {
+    unsigned complete;
+    do {
+        asm volatile(
+            "{ .reg .pred done;\n"
+            "  mbarrier.try_wait.parity.shared::cta.b64 done, [%1], 0;\n"
+            "  selp.u32 %0, 1, 0, done; }"
+            : "=r"(complete) : "r"(shared_address(barrier)) : "memory");
+    } while (!complete);
+}
+
+__device__ __forceinline__ void arrive_barrier(Counter* barrier) {
+    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(shared_address(barrier)) : "memory");
+}
+
+// Announces the number of bytes that the copies completing on `barrier` will deliver.
+__device__ __forceinline__ void expect_bytes(Counter* barrier, unsigned bytes) {
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                 :: "r"(shared_address(barrier)), "r"(bytes) : "memory");
+}
+
+// Copies the tile of the rank-3 tensor map whose first element is at `column` and `row`.
+__device__ __forceinline__ void copy_tile(
+    const TensorMap* map, void* destination, Counter* barrier, unsigned column, unsigned row
+) {
+    asm volatile(
+        "cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes "
+        "[%0], [%1, {%2, %3, %4}], [%5];"
+        :: "r"(shared_address(destination)), "l"(map), "r"(column), "r"(row), "r"(0u),
+           "r"(shared_address(barrier))
+        : "memory");
+}
+
+// Sign bit of the coefficient that input row `k` of a group contributes to output row `j`. Row
+// `k` of the Sylvester matrix is negated when bit `k` of 0xd7e8 is set.
+__device__ __forceinline__ unsigned hadamard_sign(unsigned k, unsigned j) {
+    unsigned parity = k & j;
+    parity ^= parity >> 2;
+    parity ^= parity >> 1;
+    return ((parity ^ (0xd7e8u >> k)) & 1u) << 15;
+}
+
+// The BF16 coefficients of input rows `k` and `k + 1` for output row `j`, each a quarter in
+// magnitude, with row `k` in the low half.
+__device__ __forceinline__ unsigned hadamard_coefficients(unsigned k, unsigned j) {
+    return (0x3e80u | hadamard_sign(k, j)) | ((0x3e80u | hadamard_sign(k + 1, j)) << 16);
+}
+
+// Index of chunk `chunk` (16 bytes) of row `row` in a tile of 128-byte rows with the 128-byte
+// swizzle. The tile starts at an address that is a multiple of 1024.
+__device__ __forceinline__ unsigned swizzled_chunk(unsigned row, unsigned chunk) {
+    return row * 8 + (chunk ^ (row % 8));
+}
+
+// Folds the magnitudes of the two BF16 values of `word` into the two halves of `maxima`. Clearing the
+// sign bits leaves patterns that order like unsigned integers.
+__device__ __forceinline__ unsigned fold_magnitudes(unsigned maxima, unsigned word) {
+    return __vmaxu2(maxima, word & 0x7fff7fffu);
+}
+
+// Rounds a pair of FP32 values to BF16, `low` in the low half.
+__device__ __forceinline__ unsigned round_pair(float low, float high) {
+    unsigned result;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(result) : "f"(high), "f"(low));
+    return result;
+}
+
+// Accumulates the magnitudes of a swizzled 64 x 64 quarter tile and of its transform into the two
+// halves of both words of `magnitudes`. Each warp covers 16 columns, and each of the four steps
+// transposes 16 rows of them into the operand of one product.
+__device__ __forceinline__ void accumulate_quarter(const uint4* quarter, unsigned (&magnitudes)[2]) {
+    const unsigned lane = threadIdx.x % 32;
+    const unsigned first = swizzled_chunk(lane % 8 + 8 * (lane / 16), threadIdx.x / 32 * 2 + lane / 8 % 2);
+    unsigned low[2], high[2];
+    #pragma unroll
+    for (unsigned half = 0; half < 2; ++half) {
+        low[half] = hadamard_coefficients(lane % 4 * 2, lane / 4 + 8 * half);
+        high[half] = hadamard_coefficients(lane % 4 * 2 + 8, lane / 4 + 8 * half);
+    }
+
+    #pragma unroll
+    for (unsigned step = 0; step < 4; ++step) {
+        unsigned a[4];
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
+                     : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
+                     : "r"(shared_address(quarter + 128 * step + first))
+                     : "memory");
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) magnitudes[0] = fold_magnitudes(magnitudes[0], a[i]);
+
+        #pragma unroll
+        for (unsigned half = 0; half < 2; ++half) {
+            float d[4];
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %10, %10, %10};"
+                         : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+                         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(low[half]), "r"(high[half]),
+                           "f"(0.0f));
+            magnitudes[1] = fold_magnitudes(magnitudes[1], round_pair(d[0], d[1]));
+            magnitudes[1] = fold_magnitudes(magnitudes[1], round_pair(d[2], d[3]));
+        }
+    }
+}
+
+// Encoding factors of one matrix in both orientations. `multiplier` maps a block maximum to its
+// block scale before rounding, and `factors[side][code]` multiplies the elements of a block whose
+// scale has the E4M3 code `code`.
+struct CombinedScales {
+    float factors[2][256];
+    float multiplier[2];
+};
+
+// Thread `thread` of 512 fills one entry. The first 256 threads cover the original matrix.
+__device__ __forceinline__ void initialize_combined_scales(
+    CombinedScales& scales, unsigned thread, float original_maximum, float transformed_maximum
+) {
+    const unsigned side = thread / 256, code = thread % 256;
+    const float largest = __uint_as_float(0x7f7fffffu);
+    const float peak = side ? transformed_maximum : original_maximum;
+    float encoding = fminf(__fdiv_rn(2688.0f, peak), largest);
+    if (peak == 0.0f || encoding == 0.0f) encoding = 1.0f;
+    if (code == 0) scales.multiplier[side] = __fmul_rn(encoding, 1.0f / 6.0f);
+
+    float decoded;
+    asm("{ .reg .b32 pair; .reg .b16 lo, hi;\n"
+        "  cvt.rn.f16x2.e4m3x2 pair, %1;\n"
+        "  mov.b32 {lo, hi}, pair;\n"
+        "  cvt.f32.f16 %0, lo; }"
+        : "=f"(decoded) : "h"((unsigned short)(code * 257u)));
+    scales.factors[side][code] = fminf(largest, __frcp_rn(__fmul_rn(decoded, __frcp_rn(encoding))));
+}
+
+// Returns one output block of the Philox-4x32 generator with ten rounds, as defined by Salmon et al.
+// (2011). Each round multiplies the even counter words by two constants, mixes the 64-bit products
+// with the odd words and the key, and then advances the key by two more constants.
+__device__ __forceinline__ uint4 philox(uint2 key, uint4 counter) {
+    #pragma unroll
+    for (unsigned round = 0; round < 10; ++round) {
+        const Counter even = Counter(counter.x) * 0xd2511f53u;
+        const Counter odd = Counter(counter.z) * 0xcd9e8d57u;
+        counter = make_uint4(
+            unsigned(odd >> 32) ^ counter.y ^ key.x, unsigned(odd), unsigned(even >> 32) ^ counter.w ^ key.y,
+            unsigned(even));
+        key.x += 0x9e3779b9u;
+        key.y += 0xbb67ae85u;
+    }
+    return counter;
+}
+
+// Random state of the stochastic combined-scale packer, whose blocks of 16 elements each read one
+// Philox output block.
+struct CombinedDraws {
+    uint2 key;
+    Counter offset;
+    unsigned rows;
+    unsigned columns;
+};
+
+// Philox counter of the block of 16 elements that starts at `row` and `column` of the original
+// matrix, along its rows or, with `Transposed`, along its columns. The counter places these blocks
+// where the library's packer draws them. Its low half is the offset plus the index of the block
+// among the blocks of one launch thread, and its high half identifies that thread. Launch threads
+// are numbered by tile, at 512 per tile, over strips of up to eight tiles of 128 rows. The row
+// numbering of a tile starts one tile later than the column numbering.
+template <bool Transposed>
+__device__ __forceinline__ uint4 draw_counter(const CombinedDraws& draws, unsigned row, unsigned column) {
+    const unsigned strip = row / 1024 * (draws.columns / 128) + column / 128;
+    const unsigned tile = strip * min(draws.rows / 128, 8u) + row / 128 % 8 + (Transposed ? 0 : 1);
+    const unsigned thread = Transposed ? 128 + column % 128 : 256 + 2 * (row % 128) + column / 64 % 2;
+    const unsigned index = Transposed ? row / 16 % 8 : column / 16 % 4;
+    const Counter low = draws.offset + index;
+    const Counter high = Counter(tile) * 512 + thread + (low < draws.offset ? 1 : 0);
+    return make_uint4(unsigned(low), unsigned(low >> 32), unsigned(high), unsigned(high >> 32));
+}
+
+// Encodes one block of 16 values of orientation `Side` to codes, the nearest ones or, with
+// `Random`, stochastically rounded ones whose four words of randomness come from the Philox block
+// at `counter`. Returns the packed codes with the first value in the low bits and stores the block
+// scale.
+template <unsigned Side, bool Random>
+__device__ __forceinline__ Counter encode_combined(
+    const float (&values)[16], const CombinedScales& scales, Byte& code, uint2 key, uint4 counter
+) {
+    float peak = 0.0f;
+    #pragma unroll
+    for (unsigned i = 0; i < 16; ++i) peak = fmaxf(peak, fabsf(values[i]));
+    unsigned short pair;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %1;" : "=h"(pair) : "f"(__fmul_rn(peak, scales.multiplier[Side])));
+    code = Byte(pair);
+
+    const float factor = scales.factors[Side][pair & 255];
+    uint4 bits = {};
+    if constexpr (Random) bits = philox(key, counter);
+    const unsigned words[] = {bits.x, bits.y, bits.z, bits.w};
+    Counter packed = 0;
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        const float2 a = __fmul2_rn({values[4 * i], values[4 * i + 1]}, {factor, factor});
+        const float2 b = __fmul2_rn({values[4 * i + 2], values[4 * i + 3]}, {factor, factor});
+        const unsigned codes = Random ? stochastic(a.x, a.y, b.x, b.y, words[i]) : nearest({a.x, a.y, b.x, b.y});
+        packed |= Counter(codes) << (16 * i);
+    }
+    return packed;
+}
+
+// Stores the codes of 64 consecutive elements of row `row`, starting at column `column`, with one
+// 32-byte store, and their four block scales with one word in the tiled order.
+__device__ __forceinline__ void store_sector(
+    const Counter (&words)[4], const Byte (&codes)[4], unsigned row, unsigned column, unsigned width,
+    Byte* elements, Byte* scales
+) {
+    Byte* destination = elements + (Counter(row) * width + column) / 2;
+    asm volatile("st.global.L1::no_allocate.v8.u32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};"
+                 :: "l"(destination), "r"(unsigned(words[0])), "r"(unsigned(words[0] >> 32)),
+                    "r"(unsigned(words[1])), "r"(unsigned(words[1] >> 32)), "r"(unsigned(words[2])),
+                    "r"(unsigned(words[2] >> 32)), "r"(unsigned(words[3])), "r"(unsigned(words[3] >> 32))
+                 : "memory");
+    const unsigned packed =
+        unsigned(codes[0]) | (unsigned(codes[1]) << 8) | (unsigned(codes[2]) << 16) | (unsigned(codes[3]) << 24);
+    *reinterpret_cast<unsigned*>(scales + scale_offset<true>(row, column / 16, width / 16)) = packed;
+}
+
+// Loads 64 consecutive columns of tensor memory from the 32 rows of this warp, one row per thread.
+__device__ __forceinline__ void load_columns(unsigned address, float (&values)[64]) {
+    asm volatile(
+        "tcgen05.ld.sync.aligned.32x32b.x64.b32 {"
+        "%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, "
+        "%16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, "
+        "%32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, "
+        "%48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63"
+        "}, [%64];\n"
+        "tcgen05.wait::ld.sync.aligned;"
+        : "=f"(values[0]), "=f"(values[1]), "=f"(values[2]), "=f"(values[3]), "=f"(values[4]), "=f"(values[5]),
+        "=f"(values[6]), "=f"(values[7]), "=f"(values[8]), "=f"(values[9]), "=f"(values[10]), "=f"(values[11]),
+        "=f"(values[12]), "=f"(values[13]), "=f"(values[14]), "=f"(values[15]), "=f"(values[16]), "=f"(values[17]),
+        "=f"(values[18]), "=f"(values[19]), "=f"(values[20]), "=f"(values[21]), "=f"(values[22]), "=f"(values[23]),
+        "=f"(values[24]), "=f"(values[25]), "=f"(values[26]), "=f"(values[27]), "=f"(values[28]), "=f"(values[29]),
+        "=f"(values[30]), "=f"(values[31]), "=f"(values[32]), "=f"(values[33]), "=f"(values[34]), "=f"(values[35]),
+        "=f"(values[36]), "=f"(values[37]), "=f"(values[38]), "=f"(values[39]), "=f"(values[40]), "=f"(values[41]),
+        "=f"(values[42]), "=f"(values[43]), "=f"(values[44]), "=f"(values[45]), "=f"(values[46]), "=f"(values[47]),
+        "=f"(values[48]), "=f"(values[49]), "=f"(values[50]), "=f"(values[51]), "=f"(values[52]), "=f"(values[53]),
+        "=f"(values[54]), "=f"(values[55]), "=f"(values[56]), "=f"(values[57]), "=f"(values[58]), "=f"(values[59]),
+        "=f"(values[60]), "=f"(values[61]), "=f"(values[62]), "=f"(values[63])
+        : "r"(address)
+        : "memory");
+}
+
+// Shared memory of the nearest pair packer. A block packs one strip of 128 columns over up to eight
+// tiles of 128 rows. Tile `i` arrives in stage `i % 7`, so only the first stage is reused.
+struct CombinedPairShared {
+    uint4 stages[7][2048];
+    uint4 basis[32];
+    CombinedScales scales;
+    Counter arrived[8];
+    Counter transformed[8];
+    Counter released[4];
+    Counter first_rows_read;
+    unsigned tensor_memory;
+};
+
+// Copies tile `tile` as two swizzled halves of 64 columns. Before the eighth tile overwrites the
+// first stage, the row packers and the product of the first tile must have read it.
+__device__ __forceinline__ void fetch_tile(
+    const TensorMap* map, CombinedPairShared& shared, unsigned tile, unsigned row, unsigned column
+) {
+    if (tile == 7) {
+        wait_barrier(&shared.first_rows_read);
+        wait_barrier(&shared.transformed[0]);
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    }
+    uint4* stage = shared.stages[tile % 7];
+    expect_bytes(&shared.arrived[tile], 32768);
+    copy_tile(map, stage, &shared.arrived[tile], column, row);
+    copy_tile(map, stage + 1024, &shared.arrived[tile], column + 64, row);
+}
+
+// Issues the products that transform tile `tile` into one of four slots of 128 tensor memory
+// columns, after the columns of the tile four places earlier have been packed.
+__device__ __forceinline__ void transform_tile(CombinedPairShared& shared, unsigned tile) {
+    wait_barrier(&shared.arrived[tile]);
+    if (tile >= 4) wait_barrier(&shared.released[tile - 4]);
+    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+
+    // Shared memory descriptors of the swizzled input stage and of the basis, and the instruction
+    // descriptor of a BF16 product with FP32 accumulation.
+    const unsigned destination = shared.tensor_memory + 128 * (tile % 4);
+    const Counter input = (2ull << 61) | (1ull << 46) | (64ull << 32) | (1024ull << 16)
+        | (shared_address(shared.stages[tile % 7]) >> 4);
+    const Counter basis = (6ull << 61) | (1ull << 46) | (16ull << 32) | (shared_address(shared.basis) >> 4);
+    constexpr unsigned instruction = (8u << 24) | (2u << 17) | (1u << 15) | (1u << 10) | (1u << 7) | (1u << 4);
+    #pragma unroll
+    for (unsigned group = 0; group < 8; ++group) {
+        asm volatile("{ .reg .pred accumulate; setp.ne.u32 accumulate, 0, 0;\n"
+                     "  tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, accumulate; }"
+                     :: "r"(destination + 16 * group), "l"(input + 128 * group), "l"(basis), "r"(instruction)
+                     : "memory");
+    }
+    asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];"
+                 :: "r"(shared_address(&shared.transformed[tile])) : "memory");
+}
+
+// Packs the transformed columns of tile `tile` from tensor memory. Thread `t` of 128 reads the
+// transform of column `t` and stores it as a row of the transpose. The four warps are the last four
+// of the block, so each reads the 32 tensor memory rows that its position in a warpgroup selects.
+template <bool Random>
+__device__ __forceinline__ void pack_transformed_tile(
+    CombinedPairShared& shared, unsigned tile, unsigned row, unsigned column, const CombinedDraws& draws,
+    Byte* elements, Byte* scales
+) {
+    const unsigned t = threadIdx.x - 384;
+    wait_barrier(&shared.transformed[tile]);
+    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+    #pragma unroll 1
+    for (unsigned half = 0; half < 2; ++half) {
+        float products[64];
+        load_columns(shared.tensor_memory + 128 * (tile % 4) + 64 * half + ((t / 32) << 21), products);
+        Counter words[4];
+        Byte codes[4];
+        #pragma unroll
+        for (unsigned block = 0; block < 4; ++block) {
+            float values[16];
+            #pragma unroll
+            for (unsigned i = 0; i < 8; ++i) {
+                const unsigned pair = round_pair(products[16 * block + 2 * i], products[16 * block + 2 * i + 1]);
+                values[2 * i] = __uint_as_float(pair << 16);
+                values[2 * i + 1] = __uint_as_float(pair & 0xffff0000u);
+            }
+            const unsigned token = row + 64 * half + 16 * block;
+            const uint4 counter = Random ? draw_counter<true>(draws, token, column + t) : uint4{};
+            words[block] = encode_combined<1, Random>(values, shared.scales, codes[block], draws.key, counter);
+        }
+        store_sector(words, codes, column + t, row + 64 * half, draws.rows, elements, scales);
+    }
+    if (tile < 4) {
+        asm volatile("tcgen05.fence::before_thread_sync;\n"
+                     "bar.sync 1, 128;" ::: "memory");
+        if (t == 0) arrive_barrier(&shared.released[tile]);
+    }
+}
+
+// Packs the rows of tile `tile` from shared memory. Thread `t` of 256 packs 64 columns of row
+// `t % 128`, in the half `t / 128`.
+template <bool Random>
+__device__ __forceinline__ void pack_row_tile(
+    CombinedPairShared& shared, unsigned tile, unsigned row, unsigned column, const CombinedDraws& draws,
+    Byte* elements, Byte* scales
+) {
+    const unsigned t = threadIdx.x - 128;
+    const unsigned r = t % 128, half = t / 128;
+    wait_barrier(&shared.arrived[tile]);
+    uint4 chunks[8];
+    #pragma unroll
+    for (unsigned i = 0; i < 8; ++i) chunks[i] = shared.stages[tile % 7][1024 * half + swizzled_chunk(r, i)];
+    if (tile == 0) {
+        asm volatile("bar.sync 2, 256;" ::: "memory");
+        if (t == 0) arrive_barrier(&shared.first_rows_read);
+    }
+
+    Counter words[4];
+    Byte codes[4];
+    #pragma unroll
+    for (unsigned block = 0; block < 4; ++block) {
+        float values[16];
+        #pragma unroll
+        for (unsigned i = 0; i < 2; ++i) {
+            const uint4 chunk = chunks[2 * block + i];
+            const unsigned pairs[] = {chunk.x, chunk.y, chunk.z, chunk.w};
+            #pragma unroll
+            for (unsigned j = 0; j < 8; ++j) {
+                values[8 * i + j] = __uint_as_float((pairs[j / 2] >> (16 * (j % 2))) << 16);
+            }
+        }
+        const uint4 counter = Random ? draw_counter<false>(draws, row + r, column + 64 * half + 16 * block) : uint4{};
+        words[block] = encode_combined<0, Random>(values, shared.scales, codes[block], draws.key, counter);
+    }
+    store_sector(words, codes, row + r, column + 64 * half, draws.columns, elements, scales);
+}
+
+// Packs both orientations of one strip of up to eight tiles, as the combined-scale entry points
+// below describe. With `Random`, `state` holds the seed and the offset of the Philox generator.
+template <bool Random>
+__device__ __forceinline__ void pair_combined(
+    const TensorMap& map, const float* original_maximum, const float* transformed_maximum, const Counter* state,
+    Byte* elements, Byte* scales, Byte* transposed_elements, Byte* transposed_scales, unsigned rows, unsigned columns
+) {
+    extern __shared__ __align__(1024) unsigned char storage[];
+    CombinedPairShared& shared = *reinterpret_cast<CombinedPairShared*>(storage);
+    const unsigned t = threadIdx.x;
+    if (t < 32) {
+        asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;\n"
+                     "tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;"
+                     :: "r"(shared_address(&shared.tensor_memory)) : "memory");
+    }
+
+    // The basis holds the coefficients of the transform in the 32-byte swizzle of the product.
+    if (t < 128) {
+        const unsigned j = t / 8, k = 2 * (t % 8);
+        reinterpret_cast<unsigned*>(shared.basis + 2 * j + ((k / 8) ^ (j / 4 % 2)))[k / 2 % 4] =
+            hadamard_coefficients(k, j);
+    }
+    if (t < 8) {
+        initialize_barrier(&shared.arrived[t]);
+        initialize_barrier(&shared.transformed[t]);
+    }
+    if (t < 4) initialize_barrier(&shared.released[t]);
+    if (t == 0) initialize_barrier(&shared.first_rows_read);
+    initialize_combined_scales(shared.scales, t, *original_maximum, *transformed_maximum);
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    __syncthreads();
+
+    CombinedDraws draws = {{}, 0, rows, columns};
+    if constexpr (Random) draws = {{unsigned(state[0]), unsigned(state[0] >> 32)}, state[1], rows, columns};
+    const unsigned first_row = 1024 * blockIdx.y, column = 128 * blockIdx.x;
+    const unsigned tiles = min(8u, (rows - first_row) / 128);
+    // The first warpgroup only issues instructions and gives registers to the packers, which need
+    // at least the 128 registers that the compiler assumes.
+    if (t < 128) {
+        asm volatile("setmaxnreg.dec.sync.aligned.u32 32;" ::: "memory");
+        if (t == 0) {
+            #pragma unroll 1
+            for (unsigned i = 0; i < tiles; ++i) fetch_tile(&map, shared, i, first_row + 128 * i, column);
+        }
+        if (t == 32) {
+            #pragma unroll 1
+            for (unsigned i = 0; i < tiles; ++i) transform_tile(shared, i);
+        }
+    } else if (t < 384) {
+        asm volatile("setmaxnreg.inc.sync.aligned.u32 144;" ::: "memory");
+        #pragma unroll 1
+        for (unsigned i = 0; i < tiles; ++i) {
+            pack_row_tile<Random>(shared, i, first_row + 128 * i, column, draws, elements, scales);
+        }
+    } else {
+        asm volatile("setmaxnreg.inc.sync.aligned.u32 176;" ::: "memory");
+        #pragma unroll 1
+        for (unsigned i = 0; i < tiles; ++i) {
+            pack_transformed_tile<Random>(
+                shared, i, first_row + 128 * i, column, draws, transposed_elements, transposed_scales);
+        }
+        asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
+    }
+    __syncthreads();
+    if (t < 32) {
+        asm volatile("tcgen05.fence::after_thread_sync;\n"
+                     "tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;"
+                     :: "r"(shared.tensor_memory) : "memory");
+    }
+}
+
 } // namespace
 
 extern "C" __global__ void ryft_nvfp4_rows(
@@ -630,6 +1151,19 @@ extern "C" __global__ void ryft_nvfp4_tiles_transposed(
     const float* input, const float* global_scale, Byte* elements, Byte* scales, Byte* transposed_elements, unsigned n
 ) {
     pack<Blocks::Tiles, false>(input, global_scale, nullptr, elements, scales, n, transposed_elements);
+}
+
+// The combined-scale recipe's square tiles, whose second argument is the maximum magnitude of the matrix.
+extern "C" __global__ void ryft_nvfp4_tiles_combined(
+    const float* input, const float* maximum, Byte* elements, Byte* scales, unsigned n
+) {
+    pack<Blocks::Tiles, false, true>(input, maximum, nullptr, elements, scales, n);
+}
+
+extern "C" __global__ void ryft_nvfp4_tiles_transposed_combined(
+    const float* input, const float* maximum, Byte* elements, Byte* scales, Byte* transposed_elements, unsigned n
+) {
+    pack<Blocks::Tiles, false, true>(input, maximum, nullptr, elements, scales, n, transposed_elements);
 }
 
 extern "C" __global__ void ryft_nvfp4_rows_stochastic(
@@ -720,4 +1254,85 @@ extern "C" __global__ void ryft_nvfp4_pair_stochastic_native_tiled(
 ) {
     pack_pair_native<true>(
         input, scale, transformed_scale, state, elements, scales, transposed_elements, transposed_scales, n);
+}
+
+// Launch (N / 128, M / 128, 1) blocks of 128 threads with 32,832 bytes of dynamic shared memory, with
+// a rank-3 tensor map of [1, M, N] BF16 elements in tiles of 64 x 64 and the 128-byte swizzle.
+// Each block writes the maximum magnitude of its tile and of the transform of its tile.
+extern "C" __global__ void ryft_nvfp4_tile_maxima(
+    const __grid_constant__ TensorMap map, float* original_maxima, float* transformed_maxima
+) {
+    // Each quarter of the tile has its own buffer and barrier, so all four copies are in flight at once
+    // and no buffer is reused. Quarter `i` covers rows 64 * (i / 2) and columns 64 * (i % 2).
+    extern __shared__ __align__(1024) uint4 quarters[];
+    Counter* arrived = reinterpret_cast<Counter*>(quarters + 2048);
+    unsigned* warp_maxima = reinterpret_cast<unsigned*>(arrived + 4);
+    if (threadIdx.x == 0) {
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) initialize_barrier(arrived + i);
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            expect_bytes(arrived + i, 8192);
+            copy_tile(&map, quarters + 512 * i, arrived + i, 128 * blockIdx.x + 64 * (i % 2),
+                      128 * blockIdx.y + 64 * (i / 2));
+        }
+    }
+    __syncthreads();
+
+    unsigned magnitudes[2] = {};
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        wait_barrier(arrived + i);
+        accumulate_quarter(quarters + 512 * i, magnitudes);
+    }
+
+    // The larger half of each word, as the bits of an FP32 value, is the maximum of its thread.
+    const unsigned warp = threadIdx.x / 32;
+    #pragma unroll
+    for (unsigned side = 0; side < 2; ++side) {
+        const unsigned word = magnitudes[side];
+        const unsigned value = __reduce_max_sync(0xffffffffu, max(word << 16, word & 0xffff0000u));
+        if (threadIdx.x % 32 == 0) warp_maxima[4 * side + warp] = value;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned original = 0, transformed = 0;
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            original = max(original, warp_maxima[i]);
+            transformed = max(transformed, warp_maxima[4 + i]);
+        }
+        const Counter tile = Counter(blockIdx.y) * gridDim.x + blockIdx.x;
+        original_maxima[tile] = __uint_as_float(original);
+        transformed_maxima[tile] = __uint_as_float(transformed);
+    }
+}
+
+// Launch (N / 128, ceil(M / 1024), 1) blocks of 512 threads with sizeof(CombinedPairShared) bytes of
+// dynamic shared memory, with a rank-3 tensor map of [1, M, N] BF16 elements in tiles of 64 columns
+// and 128 rows and the 128-byte swizzle. M and N are multiples of 128, both element arrays are
+// 32-byte aligned and both scale arrays use the tiled order. The maxima are those of the original
+// and the transformed matrix. Warp 0 copies tiles, warp 1 issues the transform, warps 4 to 11 pack
+// the rows and warps 12 to 15 pack the transformed columns.
+extern "C" __global__ void __launch_bounds__(512, 1) ryft_nvfp4_pair_combined(
+    const __grid_constant__ TensorMap map, const float* original_maximum, const float* transformed_maximum,
+    Byte* elements, Byte* scales, Byte* transposed_elements, Byte* transposed_scales, unsigned rows,
+    unsigned columns
+) {
+    pair_combined<false>(
+        map, original_maximum, transformed_maximum, nullptr, elements, scales, transposed_elements,
+        transposed_scales, rows, columns);
+}
+
+// Launch like ryft_nvfp4_pair_combined. The two words of `state` are the seed and the offset of the
+// Philox generator, and both orientations round stochastically with its draws.
+extern "C" __global__ void __launch_bounds__(512, 1) ryft_nvfp4_pair_combined_stochastic(
+    const __grid_constant__ TensorMap map, const float* original_maximum, const float* transformed_maximum,
+    const Counter* state, Byte* elements, Byte* scales, Byte* transposed_elements, Byte* transposed_scales,
+    unsigned rows, unsigned columns
+) {
+    pair_combined<true>(
+        map, original_maximum, transformed_maximum, state, elements, scales, transposed_elements,
+        transposed_scales, rows, columns);
 }

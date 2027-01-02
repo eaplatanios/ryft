@@ -81,6 +81,7 @@
 - [The Kernel Language](kernels/kernel-language.md)
 - [Using Kernels in Programs](kernels/using-kernels-in-programs.md)
 - [CUDA](kernels/cuda.md)
+  - [Benchmarking FlashAttention-4 Kernels](kernels/flash-attention-4.md)
 - [Triton](kernels/triton.md)
 - [Mosaic GPU](kernels/mosaic-gpu.md)
 - [Tuning and Ahead-of-Time Bundles](kernels/tuning-and-ahead-of-time-bundles.md)

@@ -117,6 +117,18 @@ pub(super) struct TileLayout {
 }
 
 impl TileLayout {
+    /// A left-hand side input whose consecutive cells cover consecutive contracted elements of the same eight rows. The
+    /// matrix has `columns` contracted 16-bit elements per row.
+    pub(super) fn row_cells(source: ValueId, columns: usize) -> Self {
+        Self {
+            source,
+            storage: TileStorage::Cells([columns, 8]),
+            contraction: columns,
+            contiguous_columns: false,
+            column_offset: 0,
+        }
+    }
+
     /// A matrix of eight-row cells, with consecutive cells covering consecutive rows.
     pub(super) fn cells(source: ValueId, rows: usize) -> Self {
         Self {
@@ -233,6 +245,16 @@ impl TileLayout {
                 start / swizzle * group_rows(rows, groups) * swizzle / 16
                     + swizzled_offset(rows, groups, self.contiguous_columns, swizzle, element_bytes, group)
             }
+        }
+    }
+
+    /// Returns the distance from the start of a left-hand side matrix to output row `row`, in units of 16 bytes. The
+    /// row must be a multiple of 64, so that the swizzle pattern repeats there.
+    pub(super) fn row_offset(self, row: usize) -> usize {
+        debug_assert!(row.is_multiple_of(64));
+        match self.storage {
+            TileStorage::Cells([rows, _]) => row / 8 * rows,
+            TileStorage::Swizzled { groups, swizzle, .. } => row * groups * swizzle / 16,
         }
     }
 }
@@ -357,11 +379,14 @@ pub(super) fn transpose_input<Extension: KernelExtension>(
 ///   - `depths`: Number of deferred operations behind each atom, where zero requires storage. When an ordinary product
 ///     reads its tile directly, the function gives storage to the tile alone and defers the shape changes after it. It
 ///     does the same for a plain tile whose only transpose becomes a view.
+///   - `products`: Array products that are eligible without a place in tensor memory, because their sums stay in
+///     registers.
 pub(super) fn plan_tiles<Extension: GpuExtension>(
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
     uses: &[usize],
     matrix: &mut MatrixPlan,
     depths: &mut [u8],
+    products: &[InstructionId],
 ) {
     if !region
         .instructions()
@@ -390,7 +415,9 @@ pub(super) fn plan_tiles<Extension: GpuExtension>(
     for (index, instruction) in region.instructions().iter().enumerate() {
         let id = InstructionId::new(region.id(), index);
         if matrix.placement.requires_packing(id)
-            || !matrix.placement.contains(id) && !matches!(tmem_operation(instruction), Some(TmemOperation::Mma { .. }))
+            || !matrix.placement.contains(id)
+                && !products.contains(&id)
+                && !matches!(tmem_operation(instruction), Some(TmemOperation::Mma { .. }))
         {
             continue;
         }
@@ -560,6 +587,16 @@ mod tests {
             let result = if USES == 2 { first + tmem_matmul(left.load(), right) } else { first };
             output.store(result);
         }
+    }
+
+    #[test]
+    fn test_tile_layout_row_cells() {
+        // The 48 channels of eight rows are contiguous, so the next eight rows start 48 units of 16 bytes later and the
+        // next eight channels eight units later. Each instruction reads two cells of the same rows.
+        let layout = TileLayout::row_cells(ValueId::new(RegionId::new(0), AtomId::new(0)), 48);
+        assert_eq!(layout.wgmma_descriptor(), (48 << 32) | (8 << 16));
+        assert_eq!([0, 1, 2].map(|group| layout.offset(group, 2)), [0, 16, 32]);
+        assert_eq!([0, 64].map(|row| layout.row_offset(row)), [0, 384]);
     }
 
     #[test]

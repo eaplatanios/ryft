@@ -84,6 +84,7 @@ use crate::kernels::gpu::{Error, Launch, SPECIALIZED_THREADS};
 
 pub(super) mod explicit;
 pub(super) mod placement;
+pub(super) mod roles;
 pub(super) mod single_block;
 pub(super) mod split_products;
 pub(super) mod wgmma;
@@ -93,7 +94,6 @@ pub(super) mod work;
 mod groups;
 mod issues;
 mod program;
-mod roles;
 
 pub use explicit::{Copies, RowPublication, Schedule, WarpRoles};
 pub use groups::ProductGroups;

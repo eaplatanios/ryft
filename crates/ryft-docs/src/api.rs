@@ -1365,7 +1365,7 @@ fn build_artifact(
         .flat_map(|package| package.gated_checks().map(|(page, text)| (package.name.as_str(), page, text)))
         .collect::<Vec<_>>();
     problems.extend(validate_output(&documentation, &crates, &gated)?);
-    let broken_links = resolve_links(&documentation)?;
+    let broken_links = resolve_links(&documentation, artifact)?;
     problems.extend(compare_broken_links(&profile.known_broken_links, artifact, &broken_links));
     let (bytes, _) = directory_bytes(&documentation)?;
     let manifest = Manifest {
@@ -1558,18 +1558,50 @@ fn decode_crate_names(text: &str) -> Option<Vec<String>> {
     Some(names)
 }
 
+/// Rustdoc repeats these tags millions of times. HTML allows a single class name made of letters, digits, hyphens
+/// and underscores to go unquoted. Match only the forms that rustdoc emits and leave other attributes intact.
+fn compact_classes(text: &mut String) -> bool {
+    let mut compact = String::new();
+    let mut copied = 0;
+    for (offset, prefix) in text.match_indices(" class=\"") {
+        let before = &text[..offset];
+        if !["<a", "<span", "<h3", "<h4"].iter().any(|tag| before.ends_with(tag)) {
+            continue;
+        }
+        let start = offset + prefix.len();
+        let Some((class, rest)) = text[start..].split_once('"') else { continue };
+        if class.is_empty()
+            || !class.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            || !rest.starts_with(['>', ' '])
+        {
+            continue;
+        }
+        compact.push_str(&text[copied..start - 1]);
+        compact.push_str(class);
+        copied = start + class.len() + 1;
+    }
+    if copied == 0 {
+        return false;
+    }
+    compact.push_str(&text[copied..]);
+    *text = compact;
+    true
+}
+
 /// Resolves the links in the blanket implementations of `itertools` and `tracing`, and returns every remaining link
 /// whose target is an item path, as `(page, href)` pairs with the page relative to `documentation`.
 ///
 /// When rustdoc resolves an item but cannot locate the documentation of its crate, it writes the item's path as the
 /// link target, which no browser can follow. No valid link of rustdoc's output contains `::` before its fragment.
-fn resolve_links(documentation: &Path) -> Result<BTreeSet<(String, String)>, Error> {
+fn resolve_links(documentation: &Path, artifact: Artifact) -> Result<BTreeSet<(String, String)>, Error> {
     // The scan splits on `href="`, the only attribute quoting that rustdoc writes, instead of parsing each page with
     // `html::Page`, which found the same 15 broken links in the 756 MB Pages artifact but took nine times as long.
     let mut links = BTreeSet::new();
     for page in files_under(documentation, "html")? {
         let mut text = std::fs::read_to_string(&page).map_err(Error::io(&page))?;
-        if resolve_blanket_links(&mut text) {
+        let resolved = resolve_blanket_links(&mut text);
+        let compacted = artifact == Artifact::Pages && compact_classes(&mut text);
+        if resolved || compacted {
             std::fs::write(&page, &text).map_err(Error::io(&page))?;
         }
 
@@ -3203,6 +3235,25 @@ mod tests {
     }
 
     #[test]
+    fn test_compact_classes() {
+        let mut text =
+            r#"<h3 class="code-header"><a class="trait" href="trait.A.html">A</a></h3><span class="kw-2">let</span>"#
+                .to_string();
+        assert!(compact_classes(&mut text));
+        assert_eq!(
+            text,
+            r#"<h3 class=code-header><a class=trait href="trait.A.html">A</a></h3><span class=kw-2>let</span>"#
+        );
+        assert!(!compact_classes(&mut text));
+
+        let other =
+            r#"<a class="src rightside"><span class=""><h4 class="a=b"><div class="block">&lt;a class="fn"&gt;"#;
+        let mut text = other.to_string();
+        assert!(!compact_classes(&mut text));
+        assert_eq!(text, other);
+    }
+
+    #[test]
     fn test_resolve_links() {
         let directory = tempfile::tempdir().unwrap();
         let documentation = directory.path();
@@ -3218,7 +3269,7 @@ mod tests {
 
         // A fragment may contain `::`, a link that repeats is found once and only HTML pages are read.
         assert_eq!(
-            resolve_links(documentation).unwrap(),
+            resolve_links(documentation, Artifact::Pages).unwrap(),
             BTreeSet::from([
                 ("alpha/index.html".to_string(), "beta::Item".to_string()),
                 ("alpha/nested/index.html".to_string(), "Self::insert".to_string()),

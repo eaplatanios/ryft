@@ -1,16 +1,16 @@
-//! Bindings of the row statistics.
+use ryft_core::{ArrayOperation, ReductionKind, ValueId};
+use ryft_kernels::{KernelParameterAccess, VerifiedKernel};
 
-use ryft::cuda::kernels::ptx::{BF16, Elementwise, ElementwiseArithmetic, ElementwiseSource, Value};
-use ryft::kernels::{KernelParameterAccess, VerifiedKernel};
-use ryft::{ArrayOperation, ReductionKind, ValueId};
-
-use super::super::dataflow::{Affine, Dataflow, Result, mismatch, one};
-use super::super::definitions::STATISTICS_PARAMETERS;
-use super::super::preprocess::RowFormulas;
-use super::super::workload::{Array, CHANNELS, Mask, TILE_ROWS, Workload};
-use super::{
+use crate::kernels::ptx::attention::bindings::{
     MATRIX_AXES, bind_length, cover, is_source, reduced, validate_signature, validate_window, without_padding, written,
 };
+use crate::kernels::ptx::attention::dataflow::{Affine, Dataflow, Result, mismatch, one};
+use crate::kernels::ptx::attention::definitions::STATISTICS_PARAMETERS;
+use crate::kernels::ptx::attention::preprocess::RowFormulas;
+use crate::kernels::ptx::attention::workload::{Array, CHANNELS, Mask, TILE_ROWS, Workload};
+use crate::kernels::ptx::portable::{Elementwise, ElementwiseArithmetic, ElementwiseSource};
+use crate::kernels::ptx::types::BF16;
+use crate::kernels::ptx::values::Value;
 
 /// Formulas of a definition of the row statistics that matches the schedule of the PTX kernel.
 #[derive(Clone, Debug, PartialEq)]
@@ -173,17 +173,22 @@ fn row_formula(flow: &mut Dataflow, workload: &Workload, value: ValueId, arrays:
 }
 
 #[cfg(test)]
-mod tests {
-    use ryft::{ArrayType, DataType, kernel};
+pub(super) mod tests {
+    // The kernel macro requires literal constants.
+    #![allow(clippy::approx_constant)]
 
-    use super::super::super::definitions::{self, Derivation};
-    use super::super::describe;
+    use ryft_core::{ArrayType, DataType};
+    use ryft_kernels::KernelDefinition;
+    use ryft_macros::kernel;
+
+    use crate::kernels::ptx::attention::bindings::tests::describe;
+
     use super::*;
 
     /// Definition of the row statistics for two interleaved query heads. It is correct if both constants are zero.
     /// Any other `DEFECT` selects one change that the schedule does not implement, or that has to change its formulas.
     /// `ROW_HEADS` moves the row sums of four row heads to other ones.
-    #[kernel(grid(row_head = outputs.shape()[1] / 256, tile = outputs.shape()[0] / 64))]
+    #[kernel(crate = "ryft_kernels", grid(row_head = outputs.shape()[1] / 256, tile = outputs.shape()[0] / 64))]
     fn altered_statistics<const DEFECT: usize, const ROW_HEADS: usize>(
         #[input(data_type = BF16, rank = 2, block = [64, 256], index = [tile, row_head])] outputs: &Array,
         #[input(data_type = BF16, rank = 2, block = [64, 256], index = [tile, row_head])] cotangents: &Array,
@@ -216,6 +221,7 @@ mod tests {
         } else {
             outputs.load().reshape([128, 128]) as f32
         };
+
         let cotangent = cotangents.load().reshape([128, 128]);
         #[specialize]
         let seed = if DEFECT == 2 {
@@ -225,6 +231,7 @@ mod tests {
         } else {
             cotangent
         };
+
         sum_cotangents.store(seed.reshape([64, 256]));
 
         #[specialize]
@@ -249,6 +256,7 @@ mod tests {
         } else {
             term.sum([1])
         };
+
         total_cotangents.store(total.reshape([1, 128]));
 
         #[specialize]
@@ -265,23 +273,29 @@ mod tests {
         } else {
             logarithms * 1.442695f32
         };
+
         normalizers.store(packed);
+    }
+
+    /// Builds the row statistics fixture for 512 tokens and eight query heads.
+    pub(crate) fn statistics_definition<const DEFECT: usize, const ROW_HEADS: usize>() -> KernelDefinition {
+        let outputs = ArrayType::new_static(DataType::BF16, [512, 8 * 128]);
+        let normalizers = ArrayType::new_static(DataType::F32, [8, 512]);
+        altered_statistics::definition::<DEFECT, ROW_HEADS>(&outputs, &outputs, &normalizers).unwrap()
     }
 
     /// Matches [`altered_statistics`] against the schedule.
     fn bind<const DEFECT: usize, const ROW_HEADS: usize>() -> std::result::Result<StatisticsBindings, (String, String)>
     {
         let workload = Workload::new(512, 8, 2, 128).unwrap();
-        let outputs = ArrayType::new_static(DataType::BF16, [512, 8 * 128]);
-        let normalizers = ArrayType::new_static(DataType::F32, [8, 512]);
-        let definition = altered_statistics::definition::<DEFECT, ROW_HEADS>(&outputs, &outputs, &normalizers).unwrap();
+        let definition = statistics_definition::<DEFECT, ROW_HEADS>();
         StatisticsBindings::new(definition.verify().unwrap(), &workload).map_err(describe)
     }
 
     #[test]
     fn test_statistics_bindings_new() {
         let workload = Workload::new(512, 8, 2, 128).unwrap();
-        let definition = definitions::statistics(&workload, Derivation::Derived).unwrap();
+        let definition = statistics_definition::<0, 0>();
         for (other, operation, capability) in [
             (Workload::new(1024, 8, 2, 128).unwrap(), "grid", "the extents [4, 16]"),
             (workload.with_pack_factor(1).unwrap(), "grid", "the extents [8, 4]"),
