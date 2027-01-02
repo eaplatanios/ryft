@@ -2289,7 +2289,7 @@ fn map_concurrently<T: Send>(
 
     let mut results = thread::scope(|scope| {
         // The caller and the other threads take over the calls of a thread that does not start.
-        let spawn = |_| Builder::new().name("ryft-checkpoint-zarr".to_string()).spawn_scoped(scope, &run).ok();
+        let spawn = |_| Builder::new().name("ryft-checkpoint-zarr".to_string()).spawn_scoped(scope, run).ok();
         let threads = (1..concurrency.min(count)).map_while(spawn).collect::<Vec<_>>();
         let mut results = run();
         for thread in threads {
