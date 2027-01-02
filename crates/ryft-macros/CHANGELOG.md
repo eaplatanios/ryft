@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.7] - 2027-01-02
+
 ### Added
 
 - `#[kernel]` generates `inline_pullback_for_accumulation` for portable kernels over a single tile. It infers the

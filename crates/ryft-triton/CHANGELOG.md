@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.4] - 2027-01-02
+
+### Changed
+
+- Updated the Ryft dependencies for the kernel compiler and its XLA, CUDA and ROCm integrations.
+
 ## [0.0.3] - 2027-01-01
 
 ### Changed

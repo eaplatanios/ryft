@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.4] - 2027-01-02
+
 ### Added
 
 - Added `ClipByGlobalNorm::with_mesh_axes` to share one clipping factor across selected manual axes in `shard_map`.

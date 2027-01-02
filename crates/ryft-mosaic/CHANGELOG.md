@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.4] - 2027-01-02
+
 ### Added
 
 - The compiler report now describes the threads of a block under `thread_roles` and the shared memory of each lifetime

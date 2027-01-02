@@ -32,14 +32,27 @@ env:
   REFERENCE_RELEASE_TAG: documentation
 
 jobs:
-  check-host:
-    name: Check Examples Without Native Code
+  # Each consumer project still resolves its own dependencies. Cases with the same dependency set share a
+  # runner and target directory. Workspace examples and doctests share a separate target directory.
+  check-examples:
+    name: Check Examples (${{ matrix.group }}, ${{ matrix.partition }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [host, xla-cpu]
+        partition: [base, extended, workspace]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+
+      - name: Verify Published Native Archive
+        if: ${{ matrix.group == 'xla-cpu' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/check_xla_cpu.sh
 
       - name: Install Rust Toolchain
         shell: bash
@@ -50,37 +63,16 @@ jobs:
           cargo --version
           rustc --version
 
-      # A command may take longer on a hosted runner than the 600 seconds that the tool allows by default, which suit a
-      # workstation. The job timeout bounds the whole run.
-      - name: Check Host Examples
+      # Cargo keeps every example binary. Omit debug information to limit link time and disk use.
+      - name: Check Examples
         shell: bash
-        run: cargo run --locked -p ryft-docs -- check host --timeout 1800 --work-dir "$RUNNER_TEMP/ryft-docs"
-
-  check-xla-cpu:
-    name: Check Examples with XLA on the CPU
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-
-      - name: Verify Published Native Archive
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash .github/scripts/check_xla_cpu.sh
-
-      - name: Install Rust Toolchain
-        shell: bash
-        run: *install_rust_toolchain
-
-      - name: Check XLA CPU Examples
-        shell: bash
-        # Cargo keeps a binary for each example until the job ends. Omit debug information so that the native
-        # libraries and the doctests that follow the examples also fit on the runner.
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
-        run: cargo run --locked -p ryft-docs -- check xla-cpu --timeout 1800 --work-dir "$RUNNER_TEMP/ryft-docs"
+          GROUP: ${{ matrix.group }}
+          PARTITION: ${{ matrix.partition }}
+        run: |
+          cargo run --locked -p ryft-docs -- check "$GROUP" --partition "$PARTITION" \
+            --timeout 1800 --work-dir "$RUNNER_TEMP/ryft-docs"
 
   check-guide-and-api:
     name: Check Packages, API Reference and Site
@@ -213,7 +205,7 @@ jobs:
   passed:
     name: Docs Passed
     if: ${{ always() }}
-    needs: [check-host, check-xla-cpu, check-guide-and-api]
+    needs: [check-examples, check-guide-and-api]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
@@ -221,14 +213,14 @@ jobs:
       - name: Verify Documentation Results
         env:
           RESULTS: ${{ toJSON(needs) }}
-        run: jq -e 'length == 3 and all(.[]; .result == "success")' <<< "$RESULTS"
+        run: jq -e 'length == 2 and all(.[]; .result == "success")' <<< "$RESULTS"
 
   # Builds and runs the guide's recipes as a reader would after pasting the displayed dependency entries, which name
   # this commit in the public repository. Only a commit that is pushed to `main` can be fetched that way, so this job
   # does not run for a pull request. It publishes nothing. It runs only when deployment is on, because it would fail on
   # every push for as long as the repository is not public.
   check-install:
-    name: Check the Install Path (${{ matrix.group }})
+    name: Check the Install Path (${{ matrix.group }}, ${{ matrix.partition }})
     if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.DOCS_DEPLOY == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -236,6 +228,7 @@ jobs:
       fail-fast: false
       matrix:
         group: [host, xla-cpu]
+        partition: [base, extended]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -254,15 +247,18 @@ jobs:
       - name: Check the Install Path
         shell: bash
         env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
           GROUP: ${{ matrix.group }}
+          PARTITION: ${{ matrix.partition }}
         run: |
-          cargo run --locked -p ryft-docs -- check install "$GROUP" --timeout 2700 --work-dir "$RUNNER_TEMP/ryft-docs"
+          cargo run --locked -p ryft-docs -- check install "$GROUP" --partition "$PARTITION" \
+            --timeout 2700 --work-dir "$RUNNER_TEMP/ryft-docs"
 
   # Attaches the complete reference archive of this commit to the documentation prerelease, where the entry page of
   # the API reference links to it. This is the only job that may write to the repository, and it checks out no code.
   publish-reference:
     name: Publish the Complete API Reference
-    needs: [check-host, check-xla-cpu, check-guide-and-api, check-install]
+    needs: [check-examples, check-guide-and-api, check-install]
     if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.DOCS_DEPLOY == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -320,7 +316,7 @@ jobs:
   # Deployments wait for each other.
   deploy:
     name: Deploy the Site
-    needs: [check-host, check-xla-cpu, check-guide-and-api, check-install, publish-reference]
+    needs: [check-examples, check-guide-and-api, check-install, publish-reference]
     if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.DOCS_DEPLOY == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30

@@ -64,6 +64,11 @@ stack. It builds with `--locked`. A `run` case must finish successfully and matc
 description](#describe-a-case) covers type checks, expected failures and excerpts. Registered Cargo examples build in
 the workspace with the target's required features. The group ends with its package doctests.
 
+CI runs three parts of each group in parallel. To reproduce one job, add `--partition base` for consumer
+projects with the `reference` or `xla` dependency set, `--partition extended` for the other consumer projects or
+`--partition workspace` for Cargo examples and package doctests. The [install check](#check-the-install-path) accepts
+`base` and `extended`. Omit `--partition` to run the whole group or to select cases by name.
+
 To check an individual program, pass `--case <id>`. Repeat the option to check several. All requested cases must belong
 to the selected group. Explicit selection skips doctests. The summary and JSON report count selected cases, runs, type
 checks, expected failures and skips separately from doctests. Add `--reject-pending` to fail on any pending inventory

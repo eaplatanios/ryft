@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.7] - 2027-01-02
+
 ### Added
 
 - Added `kernels_flash_attention_4`, a single-file tour of causal attention. It checks the output, log normalizers and
