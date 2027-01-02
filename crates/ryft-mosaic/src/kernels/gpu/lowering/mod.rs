@@ -6420,6 +6420,10 @@ mod tests {
         /// Issue a matrix product with the specified inputs and accumulator column.
         Product { inputs: [usize; 2], column: usize },
 
+        /// Issue an `mma.sync` product. Each input has the address of its array and the index of the element there for
+        /// every load from shared memory, in the order of the registers.
+        WarpProduct { inputs: [Vec<[usize; 2]>; 2] },
+
         /// Synchronize the specified number of threads at a named block barrier.
         Join { index: usize, threads: usize },
 
@@ -6493,7 +6497,7 @@ mod tests {
                 | "llvm.inttoptr"
                 | "llvm.ptrtoint"
                 | "memref.extract_aligned_pointer_as_index" => input(0)?,
-                "memref.view" => input(1)?,
+                "memref.view" => input(0).unwrap_or(0) + input(1)?,
                 "nvvm.mapa" => input(0)? + ((input(1)? + 1) << Self::MAPPED),
                 "llvm.call_intrinsic"
                     if operation.string_attribute("intrin").unwrap().string().as_str()
@@ -6536,6 +6540,18 @@ mod tests {
                 }
                 _ => return None,
             })
+        }
+
+        /// Adds the loads from shared memory that contribute to `value` to `loads`, in the order of the operands.
+        fn shared_loads(&self, value: ValueRef<'o, 'c, 't>, loads: &mut Vec<[usize; 2]>) {
+            let Some(result) = value.cast::<OperationResultRef>() else { return };
+            let operation = result.operation().unwrap();
+            let operands = (0..operation.operand_count()).map(|index| operation.operand_value(index).unwrap());
+            if operation.name().as_str() != Ok("memref.load") {
+                operands.for_each(|operand| self.shared_loads(operand, loads));
+            } else if is_shared(operation.operand_value(0).unwrap()) {
+                loads.push([0, 1].map(|index| self.evaluate(operation.operand_value(index).unwrap()).unwrap()));
+            }
         }
 
         /// Splits an address into the rank of its block and the offset there.
@@ -6667,6 +6683,15 @@ mod tests {
                         let right = (value(self, 2) & 0x3fff) << 4;
                         self.sites.push(Site::Product { inputs: [left, right], column });
                     }
+                }
+                name if name.starts_with("llvm.nvvm.mma.m16n8k16.row.col") => {
+                    // The sums follow four registers of the left-hand side input and two of the other one.
+                    let inputs = [0..4, 4..6].map(|registers| {
+                        let mut loads = Vec::new();
+                        registers.for_each(|index| self.shared_loads(operand(index), &mut loads));
+                        loads
+                    });
+                    self.sites.push(Site::WarpProduct { inputs });
                 }
                 "llvm.nvvm.barrier.cta.sync.count" => {
                     self.sites.push(Site::Join { index: value(self, 0), threads: value(self, 1) });
@@ -11320,36 +11345,36 @@ mod tests {
 
         // Each row has the pipeline stages of the five kernels and the peak shared memory and thread roles of each one.
         // Tiles of 128 queries do not fit on 9.0, and neither do three stages of the first two kernels. Tiles with 32
-        // keys only leave room for two stages of these kernels on 12.0 and 12.1, and for less than two stages of
-        // `score_cotangents` with 32 queries.
+        // keys only leave room for two stages of these kernels on 12.0 and 12.1. With 32 queries, the values of
+        // `score_cotangents` arrive in halves, because two whole stages would need 102,760 bytes.
         let stages = [3, 3, 2, 4, 2];
         let fragments = [
             (
                 attention_definitions::<32, 32, 2, 4>(),
                 [2, 2, 2, 4, 2],
-                [Ok((84_176, mma(4))), Ok((98_920, mma(2))), Err(102_760), Ok((74_408, mma(4))), Ok((41_576, mma(4)))],
+                [(84_176, 4), (98_920, 2), (86_512, 4), (74_408, 4), (41_576, 4)].map(|(bytes, n)| (bytes, mma(n))),
             ),
             (
                 attention_definitions::<32, 16, 3, 4>(),
                 stages,
-                [(68_832, 4), (82_632, 2), (67_944, 4), (37_544, 4), (37_480, 4)].map(|(bytes, n)| Ok((bytes, mma(n)))),
+                [(68_832, 4), (82_632, 2), (67_944, 4), (37_544, 4), (37_480, 4)].map(|(bytes, n)| (bytes, mma(n))),
             ),
             (
                 attention_definitions::<16, 32, 2, 4>(),
                 [2, 2, 2, 4, 2],
-                [(75_920, 4), (82_408, 1), (84_200, 4), (70_056, 4), (20_840, 4)].map(|(bytes, n)| Ok((bytes, mma(n)))),
+                [(75_920, 4), (82_408, 1), (84_200, 4), (70_056, 4), (20_840, 4)].map(|(bytes, n)| (bytes, mma(n))),
             ),
             (
                 attention_definitions::<16, 16, 3, 4>(),
                 stages,
-                [(60_576, 4), (66_056, 1), (50_408, 2), (35_240, 4), (18_792, 4)].map(|(bytes, n)| Ok((bytes, mma(n)))),
+                [(60_576, 4), (66_056, 1), (50_408, 2), (35_240, 4), (18_792, 4)].map(|(bytes, n)| (bytes, mma(n))),
             ),
         ];
         let warpgroups = [(
             attention_definitions::<64, 64, 2, 4>(),
             [2, 2, 2, 4, 2],
             [(174_336, 128), (197_696, 128), (213_568, 128), (173_184, 128), (115_776, 256)]
-                .map(|(bytes, threads)| Ok((bytes, wgmma(threads)))),
+                .map(|(bytes, threads)| (bytes, wgmma(threads))),
         )];
         let tensor_memory = [(
             attention_definitions::<128, 64, 3, 4>(),
@@ -11361,7 +11386,7 @@ mod tests {
                 (198_832, "4, 1, 1, 1, 1, 1, 1, 4, 4, 1, 1, 1, 1"),
                 (198_768, "4, 1, 1, 1, 1, 4, 4, 1, 1"),
             ]
-            .map(|(bytes, arrivals)| Ok((bytes, tcgen05(arrivals)))),
+            .map(|(bytes, arrivals)| (bytes, tcgen05(arrivals))),
         )];
 
         for (capability, limit, instruction, accumulator, cases) in [
@@ -11378,45 +11403,32 @@ mod tests {
             let options = attention_options(&target);
             let schedule = KernelSchedule::new();
             for (definitions, stages, expected) in cases {
-                for (((name, definition), stages), expected) in definitions.iter().zip(stages).zip(expected) {
+                for (((name, definition), stages), (bytes, roles)) in definitions.iter().zip(stages).zip(expected) {
                     let kernel = definition.verify().unwrap();
                     let report = Compiler.report(&kernel, &target, &options, &schedule);
                     let settings = report.settings();
                     let mlir_context = Context::new();
                     let module = Compiler.module(&mlir_context, &kernel, &target, &options, &schedule);
-                    match expected {
-                        Ok((bytes, roles)) => {
-                            assert!(*bytes <= limit);
-                            assert_serializes(&module.unwrap());
+                    assert!(*bytes <= limit);
+                    assert_serializes(&module.unwrap());
 
-                            let applied = |name: &str| match settings.get(name) {
-                                Some(KernelSetting::Applied(value)) => Some(value.clone()),
-                                _ => None,
-                            };
-                            assert_eq!(applied("product_pipeline").as_deref(), Some(instruction), "{name}");
-                            assert_eq!(applied("shared_bytes"), Some(bytes.to_string()), "{name}");
-                            assert_eq!(applied("thread_roles").as_ref(), Some(roles), "{name}");
-                            assert_eq!(settings.get("schedule_fallback"), None, "{name}");
+                    let applied = |name: &str| match settings.get(name) {
+                        Some(KernelSetting::Applied(value)) => Some(value.clone()),
+                        _ => None,
+                    };
+                    assert_eq!(applied("product_pipeline").as_deref(), Some(instruction), "{name}");
+                    assert_eq!(applied("shared_bytes"), Some(bytes.to_string()), "{name}");
+                    assert_eq!(applied("thread_roles").as_ref(), Some(roles), "{name}");
+                    assert_eq!(settings.get("schedule_fallback"), None, "{name}");
 
-                            // `tree_attention` has a projection and an update. The others have one product each.
-                            let values = |prefix: &str| {
-                                let settings = settings.keys().filter(|name| name.starts_with(prefix));
-                                settings.map(|name| applied(name).unwrap()).collect::<Vec<_>>()
-                            };
-                            let products = if *name == "tree_attention" { 2 } else { 1 };
-                            assert_eq!(values("accumulator["), vec![accumulator; products], "{name}");
-                            assert_eq!(values("pipeline_stages["), [stages.to_string()], "{name}");
-                        }
-                        Err(bytes) => {
-                            let reason =
-                                format!("Mosaic GPU requires {bytes} shared memory bytes, exceeding the limit {limit}");
-                            assert_eq!(module.err().unwrap().to_string(), reason);
-                            assert_eq!(settings.get("product_pipeline"), None, "{name}");
-                            let requested = format!("{limit} bytes");
-                            let blocker = KernelSetting::Rejected { requested, reason };
-                            assert_eq!(settings.get("blocker[shared_memory]"), Some(&blocker), "{name}");
-                        }
-                    }
+                    // `tree_attention` has a projection and an update. The others have one product each.
+                    let values = |prefix: &str| {
+                        let settings = settings.keys().filter(|name| name.starts_with(prefix));
+                        settings.map(|name| applied(name).unwrap()).collect::<Vec<_>>()
+                    };
+                    let products = if *name == "tree_attention" { 2 } else { 1 };
+                    assert_eq!(values("accumulator["), vec![accumulator; products], "{name}");
+                    assert_eq!(values("pipeline_stages["), [stages.to_string()], "{name}");
                 }
             }
         }
@@ -11492,11 +11504,6 @@ mod tests {
             ];
 
             for ((name, definition), tables) in definitions.iter().zip(tables) {
-                // Tiles of 32 queries and 32 keys need too much shared memory on 12.0 and 12.1.
-                if *name == "score_cotangents" && [queries, keys] == [32, 32] {
-                    continue;
-                }
-
                 // The other inputs are pseudorandom numbers between -1 and 1, so most queries have a few large weights.
                 let mut state = 1u32;
                 let mut tables = tables.into_iter();

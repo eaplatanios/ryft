@@ -46,6 +46,22 @@
 //! A transaction barrier per slot announces its tiles, and a second barrier per slot collects one arrival from each
 //! computation warp once the warp has read the tiles. [`ProductSynchronization`] replays both.
 //!
+//! # Tiles in Halves
+//!
+//! If neither whole tiles nor the ordinary lowering fit in shared memory, the largest tile can arrive in two halves
+//! along the contraction of the product that reads it. The halves have a second ring with its own barriers. It has one
+//! slot less than the halves of all stages, so it holds fewer complete tiles than the caller requested. All other tiles
+//! keep their stages.
+//!
+//! ```text
+//! copy warp         other tiles 0 │ half 0 of tile 0 │ half 1 of tile 0 │ other tiles 1 │ half 0 of tile 1 │ ...
+//! computation warps   wait for the other tiles 0 │ half 0, product, release │ half 1, product, release │ ...
+//! ```
+//!
+//! The second part of the product continues with the sums of the first one, so the instructions and their order are the
+//! same as for a whole tile. The product has to read its other input on demand and accumulate all fragments of a warp
+//! together, and nothing else can read the split tile. [`FragmentPipeline::split_copies`] checks these conditions.
+//!
 //! # Order of Operations
 //!
 //! Every element is the result of the same sequence of operations as in the ordinary lowering. A contraction starts at
@@ -57,8 +73,9 @@
 //! [`Plan::plan_fragments`] chooses the number of groups. An estimate of the registers per thread excludes groups that
 //! are too wide. Among the others, it selects the one with the fewest matrix instructions per tensor core. A streaming
 //! multiprocessor has four of them, so more than four warps only repeat the products that the groups have in common. Of
-//! several equal choices, the smallest block wins. The ring always has the number of stages that the caller requested,
-//! limited only by the iterations of the loop and the largest ring.
+//! several equal choices, the smallest block wins. The ring has the number of stages that the caller requested, limited
+//! only by the iterations of the loop and the largest ring. The tiles belong to the kernel, so the compiler never
+//! selects smaller ones. It only splits a copy if neither the whole tiles nor the ordinary lowering fit.
 //!
 //! # Admission
 //!
@@ -85,6 +102,7 @@
 //! A kernel also keeps the ordinary lowering if the pipeline needs more registers or shared memory than the block has.
 
 use std::collections::{HashMap, HashSet};
+use std::iter;
 use std::rc::Rc;
 
 use ryft_core::{
@@ -112,7 +130,7 @@ use crate::kernels::gpu::operations::GpuExtension;
 use crate::kernels::gpu::scheduling::roles::ProductRoles;
 use crate::kernels::gpu::scheduling::single_block::copies as copy_actions;
 use crate::kernels::gpu::synchronization::{ProductAction, ProductBarrier, ProductRole, ProductSynchronization};
-use crate::kernels::gpu::{Error, LoopResources, LoopSchedule, Options, Target};
+use crate::kernels::gpu::{Error, LoopResources, LoopSchedule, MAXIMUM_COPY_GROUPS, Options, Target};
 
 /// Largest number of computation warps in a block.
 const MAXIMUM_WARPS: usize = 16;
@@ -219,13 +237,25 @@ struct FragmentRegion {
     producers: Vec<Option<usize>>,
 }
 
+/// A product whose right-hand side input arrives in two halves along the contraction.
+struct SplitProduct {
+    /// Position of the product in the loop body.
+    position: usize,
+
+    /// Copies of the first and the second half, which share one ring.
+    copies: [Pipeline; 2],
+}
+
 /// A loop of `mma.sync` products whose copies run ahead, together with the stores that follow it.
 pub(super) struct FragmentPipeline {
     /// Loop in the entry region.
     id: InstructionId,
 
-    /// Ring of input tiles.
+    /// Ring of input tiles, without the one that belongs to [`Self::split`].
     copies: Pipeline,
+
+    /// Product with a tile whose halves have their own ring, if the whole tiles of all stages do not fit.
+    split: Option<SplitProduct>,
 
     /// One flag per entry instruction. The ordinary lowering emits the marked ones before the loop.
     setup: Vec<bool>,
@@ -459,6 +489,65 @@ fn contraction<Extension: KernelExtension>(
     Some((array_type(region, instruction.inputs()[0]).static_dimensions()?[axes[0]], axes))
 }
 
+/// Returns the position of the only product that reads the given `tile` if the first half of the tile in row-major
+/// order holds the first half of the contraction. Returns `None` if anything else reads the tile.
+///
+/// The product can read the tile through any sequence of reshapes and transposes. An element of the second half must be
+/// at the same position within its half as the element of the first half with the same column and the corresponding
+/// position along the contraction. Otherwise, a product could not read both halves in the same way.
+fn split_contraction<Extension: KernelExtension>(
+    body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    tile: AtomId,
+) -> Option<usize> {
+    let count = array_type(body, tile).element_count().ok()??;
+
+    // Position within the tile of each element of the tile and its views.
+    let mut elements = HashMap::from([(tile, (0..count).collect::<Vec<_>>())]);
+    let mut product = None;
+    for (index, instruction) in body.instructions().iter().enumerate() {
+        let inputs = instruction.inputs();
+        let Some(source) = inputs.iter().find_map(|input| elements.get(input)) else { continue };
+        let KernelOperation::Portable(ArrayIrOperation::Array(operation)) = instruction.operation() else {
+            return None;
+        };
+        let view = match operation {
+            ArrayOperation::Reshape(_) => source.clone(),
+            ArrayOperation::Transpose(transpose) => {
+                let shape = array_type(body, inputs[0]).static_dimensions()?;
+                let mut view = vec![0];
+                for axis in transpose.permutation().normalize(shape.len()).ok()? {
+                    let stride = shape[axis + 1..].iter().product::<usize>();
+                    view = view.iter().flat_map(|base| (0..shape[axis]).map(move |i| base + i * stride)).collect();
+                }
+                view.into_iter().map(|position| source[position]).collect()
+            }
+            ArrayOperation::Dot(_) if product.is_none() && !elements.contains_key(&inputs[0]) => {
+                product = Some((index, source.clone()));
+                continue;
+            }
+            _ => return None,
+        };
+        elements.insert(instruction.outputs()[0], view);
+    }
+
+    if body.output_ids().iter().any(|output| elements.contains_key(output)) {
+        return None;
+    }
+
+    let (index, elements) = product?;
+    let (extent, [_, axis]) = contraction(body, index)?;
+    let columns = count / extent;
+    let element =
+        |k: usize, column: usize| elements[if axis == 0 { k * columns + column } else { column * extent + k }];
+    let halves = (0..extent / 2).all(|k| {
+        (0..columns).all(|column| {
+            let first = element(k, column);
+            first < count / 2 && element(k + extent / 2, column) == first + count / 2
+        })
+    });
+    (extent.is_multiple_of(2) && halves).then_some(index)
+}
+
 /// Returns whether a product accumulates all fragments of a warp in a single loop over the contraction.
 ///
 /// Such a loop reads the left-hand side input once but keeps the sums of all fragments live. Otherwise, the left-hand
@@ -687,6 +776,7 @@ impl FragmentPipeline {
         let pipeline = Self {
             id,
             copies,
+            split: None,
             setup,
             rows,
             groups: 1,
@@ -797,20 +887,61 @@ impl FragmentPipeline {
         (instruction.regions()[1].index(), usage)
     }
 
+    /// Returns the copies of each ring. There is a second ring if a tile arrives in halves.
+    fn rings(&self) -> impl Iterator<Item = &Pipeline> {
+        iter::once(&self.copies).chain(self.split.iter().map(|split| &split.copies[0]))
+    }
+
     /// Returns the size of the slots and the barriers that follow them.
     fn ring_bytes(&self) -> usize {
-        let stages = self.copies.stages();
-        self.barriers() + 8 * ProductBarrier::count(stages)
+        self.barriers() + self.rings().map(|copies| 8 * ProductBarrier::count(copies.stages())).sum::<usize>()
     }
 
-    /// Returns the offset of the first barrier relative to the ring.
+    /// Returns the offset of the first barrier relative to the first slot.
     fn barriers(&self) -> usize {
-        (self.copies.stages() * self.copies.slot_bytes()).next_multiple_of(8)
+        self.rings().map(|copies| copies.stages() * copies.slot_bytes()).sum::<usize>().next_multiple_of(8)
     }
 
-    /// Returns the slot and the number of arrivals of every barrier that the loop uses.
-    fn arrivals(&self, roles: &ProductRoles) -> impl Iterator<Item = (usize, usize)> {
-        let stages = self.copies.stages();
+    /// Finds a product whose right-hand side tile can arrive in two halves along the contraction and plans such copies.
+    ///
+    /// The halves of `stages` iterations get one slot less than their number, so the ring holds fewer complete tiles
+    /// than the caller requested. The function only considers the largest tile. A single product must read it, through
+    /// views that keep the two halves of the contraction apart, and it must accumulate all of its columns in one loop.
+    /// That loop then stops after the first half and continues with the same sums, so the order of the additions stays
+    /// the same. The sums are live before all other results, which the estimate of the registers has to cover.
+    ///
+    /// Returns whether the plan changed.
+    fn split_copies<Extension: KernelExtension>(
+        &mut self,
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    ) -> bool {
+        let stages = 2 * self.copies.stages() - 1;
+        let Some(tile) = self.copies.loads().iter().max_by_key(|load| load.bytes()).map(|load| load.output()) else {
+            return false;
+        };
+        let Some(position) = split_contraction(body, tile.atom()) else { return false };
+        let instruction = &body.instructions()[position];
+        let layout = self.body.layouts[instruction.outputs()[0].index()].unwrap();
+        let registers = self.registers + layout.elements(self.groups).count();
+        let (extent, _) = contraction(body, position).unwrap();
+        if stages > MAXIMUM_COPY_GROUPS
+            || u32::try_from(2 * self.copies.range().len()).is_err()
+            || !extent.is_multiple_of(2 * CONTRACTION)
+            || !accumulates_together(extent, layout.fragments(self.groups))
+            || self.body.layouts[instruction.inputs()[0].index()].is_some()
+            || registers > register_limit(32 * (self.warps() + 1))
+        {
+            return false;
+        }
+
+        let Some(copies) = self.copies.split_tile(tile, stages) else { return false };
+        self.split = Some(SplitProduct { position, copies });
+        self.registers = registers;
+        true
+    }
+
+    /// Returns the slot and the number of arrivals of every barrier that a ring with the given `stages` uses.
+    fn arrivals(roles: &ProductRoles, stages: usize) -> impl Iterator<Item = (usize, usize)> {
         let barriers =
             [ProductBarrier::Input, ProductBarrier::Release].map(|barrier| (barrier, roles.arrivals(barrier)));
         barriers.into_iter().flat_map(move |(barrier, count)| {
@@ -821,9 +952,12 @@ impl FragmentPipeline {
     /// Describes the roles and resources for the compiler report.
     pub(super) fn description(&self) -> String {
         let warps = self.warps();
+        let halves = self.split.as_ref().map_or_else(String::new, |split| {
+            format!(" with the halves of one tile in {} slots", split.copies[0].stages())
+        });
         format!(
-            "warps 0..{warps} with {WARP_ROWS} rows each, column groups {}, copy warp {warps}, {} stages, {} registers \
-             per thread estimated",
+            "warps 0..{warps} with {WARP_ROWS} rows each, column groups {}, copy warp {warps}, {} stages{halves}, {} \
+             registers per thread estimated",
             self.groups,
             self.copies.stages(),
             self.registers,
@@ -892,12 +1026,16 @@ impl Plan {
     /// requirements, [`Plan::product_fallback`] records the first one. If its resources do not suffice, the function
     /// also returns the error that describes the missing ones. In all of these cases, the caller can use the ordinary
     /// plan.
+    ///
+    /// With `halves`, the largest tile can arrive [in two halves](FragmentPipeline::split_copies) if the whole tiles do
+    /// not fit. The error then has the size that the halves need.
     pub(super) fn plan_fragments<Extension: GpuExtension>(
         &mut self,
         kernel: &VerifiedKernel<'_, Extension>,
         target: &Target,
         options: &Options,
         maximum: usize,
+        halves: bool,
     ) -> Result<Option<Error>, Error> {
         if !self.matrix.warp
             || !target.selects_fragment_schedule()
@@ -1026,11 +1164,18 @@ impl Plan {
         storage.sort_by_key(|(value, _)| *value);
 
         let alignment = if pipeline.matrices().next().is_some() { MATRIX_ALIGNMENT } else { 16 };
-        let mut buffers = storage.iter().map(|(_, array)| (array.clone(), 16)).collect::<Vec<_>>();
-        buffers.push((ArrayType::new_static(DataType::U8, [pipeline.ring_bytes()]), alignment));
-        let shared_memory = match SharedMemory::new(buffers, maximum) {
+        let place = |pipeline: &FragmentPipeline| {
+            let mut buffers = storage.iter().map(|(_, array)| (array.clone(), 16)).collect::<Vec<_>>();
+            buffers.push((ArrayType::new_static(DataType::U8, [pipeline.ring_bytes()]), alignment));
+            SharedMemory::new(buffers, maximum)
+        };
+        let mut shared_memory = place(&pipeline);
+        if halves && matches!(shared_memory, Err(Error::SharedMemory { .. })) && pipeline.split_copies(body) {
+            shared_memory = place(&pipeline);
+        }
+        let shared_memory = match shared_memory {
             Err(error @ Error::SharedMemory { .. }) => {
-                // The caller chose the number of stages, so keep it and leave the loop to the ordinary lowering.
+                // The caller chose the tiles and the number of stages, so keep them.
                 self.product_fallback = Some((pipeline.id, "the requested stages exceed the shared memory"));
                 return Ok(Some(error));
             }
@@ -1049,7 +1194,7 @@ impl Plan {
             self.pipeline_loads.insert(table, LoopLoad::Index);
         }
 
-        for load in pipeline.copies.loads() {
+        for load in pipeline.rings().flat_map(Pipeline::loads) {
             let kind = if load.matrix().is_some() { LoopLoad::Matrix } else { LoopLoad::Prefetched };
             self.pipeline_loads.insert(load.instruction(), kind);
         }
@@ -1078,6 +1223,27 @@ struct FragmentThread<'c, 't> {
 
     /// First thread of the four that share two rows, relative to the warp.
     quad: KernelValue<'c, 't>,
+}
+
+/// Ring of a [`FragmentPipeline`] during emission.
+///
+/// The two halves of a [`SplitProduct`] have the same slots and barriers and take turns. Each half has its own record
+/// of the synchronization, because the emitted code repeats the steps of the protocol for both.
+struct FragmentRing<'o, 'c, 't> {
+    /// Tiles that one slot holds.
+    copies: &'o Pipeline,
+
+    /// Shared memory address of the first slot.
+    slots: KernelValue<'c, 't>,
+
+    /// Shared memory address of the first barrier.
+    barriers: KernelValue<'c, 't>,
+
+    /// Half of a tile that `copies` transfers, or `None` if each iteration fills one slot with whole tiles.
+    half: Option<usize>,
+
+    /// Emitted steps of the protocol.
+    synchronization: ProductSynchronization,
 }
 
 /// Values of one region while its results stay in registers.
@@ -1170,59 +1336,72 @@ impl<'c, 't> Lowering<'c, 't> {
         let count = append(block, arith::subi(upper, start, location)?)?;
         let count = append(block, arith::index_castui(count, word, location)?)?;
 
-        let ring = self.pipeline_barriers.unwrap();
-        let shared = append(block, memref::extract_aligned_pointer_as_index(ring, location)?)?;
+        let memory = self.pipeline_barriers.unwrap();
+        let shared = append(block, memref::extract_aligned_pointer_as_index(memory, location)?)?;
         let shared = append(block, arith::index_castui(shared, word, location)?)?;
         let barriers = self.add_offset(block, shared, pipeline.barriers())?;
         let roles = self.synchronization[0].roles().clone();
-        self.with_participants(block, Participants::CopyIssuer, |this, body| {
-            this.set_product_barriers(body, barriers, pipeline.arrivals(&roles), true)
-        })?;
+        let ring_of = |copies, slots, barriers, half| {
+            let synchronization = ProductSynchronization::new(pipeline.id, Pipeline::stages(copies), roles.clone());
+            FragmentRing { copies, slots, barriers, half, synchronization }
+        };
+        let mut rings = vec![ring_of(copies, shared, barriers, None)];
+        if let Some(split) = &pipeline.split {
+            let slots = self.add_offset(block, shared, stages * copies.slot_bytes())?;
+            let barriers = self.add_offset(block, barriers, 8 * ProductBarrier::count(stages))?;
+            for (half, copies) in split.copies.iter().enumerate() {
+                rings.push(ring_of(copies, slots, barriers, Some(half)));
+            }
+        }
+
+        let set_barriers =
+            |this: &Self, block: &mut DetachedBlock<'c, 't>, rings: &[FragmentRing<'_, 'c, 't>], first| {
+                for ring in rings.iter().filter(|ring| ring.half != Some(1)) {
+                    let arrivals = FragmentPipeline::arrivals(&roles, ring.copies.stages());
+                    this.set_product_barriers(block, ring.barriers, arrivals, first)?;
+                }
+                Ok::<_, Error>(())
+            };
+        self.with_participants(block, Participants::CopyIssuer, |this, body| set_barriers(this, body, &rings, true))?;
 
         self.fence_async_shared(block)?;
         self.barrier(block)?;
 
-        let mut synchronization = ProductSynchronization::new(pipeline.id, stages, roles.clone());
         let threads = plan.launch.threads_per_block();
-        synchronization.validate_register_participants(threads, pipeline.warps(), pipeline.arrivals(&roles))?;
-        let transferred = copies.loads().iter().map(|load| load.bytes()).sum();
-        let [reuse, copy] = copy_actions(copies.total_bytes(), transferred);
+        for ring in &rings {
+            let arrivals = FragmentPipeline::arrivals(&roles, ring.copies.stages());
+            ring.synchronization.validate_register_participants(threads, pipeline.warps(), arrivals)?;
+        }
 
+        // A copy waits only for slots that earlier iterations release. The computation warps reach those releases
+        // without any later copy, so the two rings of a split tile cannot block each other.
         self.with_participants(block, Participants::CopyIssuer, |this, block| {
             this.product_iterations(block, count, &[], |this, block, iteration, _| {
-                let depth = this.integer(block, 32, stages as u64)?;
-                let reused = append(
-                    block,
-                    arith::cmpi(iteration, depth, IntegerComparisonPredicate::UnsignedGreaterThanOrEqual, location)?,
-                )?;
+                for ring in &mut rings {
+                    this.copy_fragment_tiles(block, ring, &captures, start, iteration)?;
+                }
+                Ok(Vec::new())
+            })?;
 
-                this.when(block, reused, |block| {
-                    this.await_product(block, barriers, &mut synchronization, reuse, iteration)?;
-
-                    // The computation warps read the slot through the generic proxy. Order those reads before the
-                    // asynchronous copies that overwrite it.
-                    this.fence_async_shared(block)
+            // Each release barrier must complete its last phase before it becomes invalid. The halves of a tile share
+            // their barriers, so the loop for the first half also waits for the second one.
+            let (first, second) = rings.split_at_mut(pipeline.rings().count());
+            for ring in first {
+                let count = match ring.half {
+                    Some(_) => append(block, arith::addi(count, count, location)?)?,
+                    None => count,
+                };
+                let depth = this.integer(block, 32, ring.copies.stages() as u64)?;
+                let drained = append(block, arith::minui(count, depth, location)?)?;
+                this.product_iterations(block, drained, &[], |this, block, distance, _| {
+                    let step = append(block, arith::subi(count, distance, location)?)?;
+                    this.await_product(block, ring.barriers, &mut ring.synchronization, ProductAction::Drain, step)?;
+                    Ok(Vec::new())
                 })?;
-
-                synchronization.record_election(ProductRole::Copy);
-
-                let slot = this.product_slot(block, shared, iteration, stages, copies.slot_bytes())?;
-                let index = this.product_index(block, start, iteration)?;
-                let ready = this.product_barrier(block, barriers, copy.barrier(), stages, iteration)?;
-
-                this.issue_product_copies(block, copies, &captures, index, slot, ready, TmaLoad::Tile)?;
-                synchronization.record(copy);
-                Ok(Vec::new())
-            })?;
-
-            // Each release barrier must complete its last phase before it becomes invalid.
-            let depth = this.integer(block, 32, stages as u64)?;
-            let drained = append(block, arith::minui(count, depth, location)?)?;
-            this.product_iterations(block, drained, &[], |this, block, distance, _| {
-                let step = append(block, arith::subi(count, distance, location)?)?;
-                this.await_product(block, barriers, &mut synchronization, ProductAction::Drain, step)?;
-                Ok(Vec::new())
-            })?;
+            }
+            for ring in second {
+                ring.synchronization.record(ProductAction::Drain);
+            }
 
             Ok(())
         })?;
@@ -1260,21 +1439,37 @@ impl<'c, 't> Lowering<'c, 't> {
             }
 
             let results = this.product_iterations(block, count, &initial, |this, block, iteration, carries| {
-                this.await_product(block, barriers, &mut synchronization, ProductAction::WaitForInput, iteration)?;
-                let slot = this.product_slot(block, shared, iteration, stages, copies.slot_bytes())?;
+                let (whole, halves) = rings.split_first_mut().unwrap();
+                let slot = this.await_fragment_tiles(block, whole, iteration)?;
                 let index = this.product_index(block, start, iteration)?;
-                let values =
-                    this.fragment_values(block, plan, pipeline, body, &captures, index, [ring, slot, shared])?;
-
                 let mut scope = FragmentScope {
                     region: body,
                     plan: &pipeline.body,
                     groups: pipeline.groups,
                     thread,
-                    values,
+                    values: Vec::new(),
                     elements: HashMap::new(),
                     inputs: HashMap::new(),
                 };
+
+                if let Some(split) = &pipeline.split {
+                    // The product continues with the sums of the first half. No other result reads this tile, so its
+                    // slot is free as soon as the product has visited it.
+                    let output = body.instructions()[split.position].outputs()[0];
+                    let layout = pipeline.body.layouts[output.index()].unwrap();
+                    for ring in halves {
+                        let step = this.fragment_step(block, ring, iteration)?;
+                        let half = this.await_fragment_tiles(block, ring, step)?;
+                        let addresses = [memory, slot, shared, half];
+                        scope.values =
+                            this.fragment_values(block, plan, pipeline, body, &captures, index, addresses)?;
+                        this.fragment_product(block, &mut scope, split.position, layout, 0, ring.half)?;
+                        this.release_fragment_tiles(block, ring, step)?;
+                    }
+                } else {
+                    let addresses = [memory, slot, shared, slot];
+                    scope.values = this.fragment_values(block, plan, pipeline, body, &captures, index, addresses)?;
+                }
 
                 for (&(position, layout, element), &value) in state.iter().zip(carries) {
                     scope.elements.insert((body.input_ids()[position], layout, element), value);
@@ -1301,23 +1496,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     )?);
                 }
 
-                // All threads of a warp must have read the slot before one of them releases it.
-                let members = this.integer(block, 32, u64::from(u32::MAX))?;
-                block.append_operation(nvvm::bar_warp_sync(&[members], &[], &[], false, location)?)?;
-                synchronization.record_election(ProductRole::Product);
-                let release = ProductAction::Accumulate;
-                let step = this.add_offset(block, iteration, release.distance(stages))?;
-                let (_, pointer) = this.product_site(block, barriers, &mut synchronization, release, step)?;
-                let warp = this.index(block, 32)?;
-                let member = append(block, arith::remui(this.thread, warp, location)?)?;
-                let zero = this.index(block, 0)?;
-                let leader = append(block, arith::cmpi(member, zero, IntegerComparisonPredicate::Equal, location)?)?;
-
-                this.when(block, leader, |body| {
-                    this.integer_intrinsic(body, "llvm.nvvm.mbarrier.arrive.shared", &[pointer], 64)?;
-                    Ok(())
-                })?;
-
+                this.release_fragment_tiles(block, whole, iteration)?;
                 Ok(updated)
             })?;
 
@@ -1349,11 +1528,99 @@ impl<'c, 't> Lowering<'c, 't> {
             Ok(())
         })?;
 
-        synchronization.simulate()?;
+        for ring in &rings {
+            ring.synchronization.simulate()?;
+        }
 
         self.barrier(block)?;
-        self.with_participants(block, Participants::CopyIssuer, |this, body| {
-            this.set_product_barriers(body, barriers, pipeline.arrivals(&roles), false)
+        self.with_participants(block, Participants::CopyIssuer, |this, body| set_barriers(this, body, &rings, false))
+    }
+
+    /// Returns the position of `iteration` in the sequence of steps that fill one slot of `ring` each.
+    fn fragment_step(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        ring: &FragmentRing<'_, 'c, 't>,
+        iteration: KernelValue<'c, 't>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let Some(half) = ring.half else { return Ok(iteration) };
+        let first = append(block, arith::addi(iteration, iteration, self.location)?)?;
+        self.add_offset(block, first, half)
+    }
+
+    /// Issues the copies of `ring` for one iteration from the copy warp, after the preceding use of the slot has ended.
+    fn copy_fragment_tiles(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        ring: &mut FragmentRing<'_, 'c, 't>,
+        captures: &[Option<Lowered<'c, 't>>],
+        start: KernelValue<'c, 't>,
+        iteration: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
+        let location = self.location;
+        let step = self.fragment_step(block, ring, iteration)?;
+        let FragmentRing { copies, slots, barriers, synchronization, .. } = ring;
+        let stages = copies.stages();
+        let transferred = copies.loads().iter().map(|load| load.bytes()).sum();
+        let [reuse, copy] = copy_actions(copies.total_bytes(), transferred);
+
+        let depth = self.integer(block, 32, stages as u64)?;
+        let reused =
+            append(block, arith::cmpi(step, depth, IntegerComparisonPredicate::UnsignedGreaterThanOrEqual, location)?)?;
+        self.when(block, reused, |block| {
+            self.await_product(block, *barriers, synchronization, reuse, step)?;
+
+            // The computation warps read the slot through the generic proxy. Order those reads before the asynchronous
+            // copies that overwrite it.
+            self.fence_async_shared(block)
+        })?;
+
+        synchronization.record_election(ProductRole::Copy);
+
+        let slot = self.product_slot(block, *slots, step, stages, copies.slot_bytes())?;
+        let index = self.product_index(block, start, iteration)?;
+        let ready = self.product_barrier(block, *barriers, copy.barrier(), stages, step)?;
+
+        self.issue_product_copies(block, copies, captures, index, slot, ready, TmaLoad::Tile)?;
+        synchronization.record(copy);
+        Ok(())
+    }
+
+    /// Waits in a computation warp for the tiles of one `step` of `ring` and returns the address of their slot.
+    fn await_fragment_tiles(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        ring: &mut FragmentRing<'_, 'c, 't>,
+        step: KernelValue<'c, 't>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        self.await_product(block, ring.barriers, &mut ring.synchronization, ProductAction::WaitForInput, step)?;
+        self.product_slot(block, ring.slots, step, ring.copies.stages(), ring.copies.slot_bytes())
+    }
+
+    /// Releases the slot of one `step` of `ring` from a computation warp.
+    fn release_fragment_tiles(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        ring: &mut FragmentRing<'_, 'c, 't>,
+        step: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
+        let location = self.location;
+
+        // All threads of a warp must have read the slot before one of them releases it.
+        let members = self.integer(block, 32, u64::from(u32::MAX))?;
+        block.append_operation(nvvm::bar_warp_sync(&[members], &[], &[], false, location)?)?;
+        ring.synchronization.record_election(ProductRole::Product);
+        let release = ProductAction::Accumulate;
+        let step = self.add_offset(block, step, release.distance(ring.copies.stages()))?;
+        let (_, pointer) = self.product_site(block, ring.barriers, &mut ring.synchronization, release, step)?;
+        let warp = self.index(block, 32)?;
+        let member = append(block, arith::remui(self.thread, warp, location)?)?;
+        let zero = self.index(block, 0)?;
+        let leader = append(block, arith::cmpi(member, zero, IntegerComparisonPredicate::Equal, location)?)?;
+
+        self.when(block, leader, |body| {
+            self.integer_intrinsic(body, "llvm.nvvm.mbarrier.arrive.shared", &[pointer], 64)?;
+            Ok(())
         })
     }
 
@@ -1401,7 +1668,9 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     ///   - `captures`: Loop inputs by position.
     ///   - `index`: Value of the counter.
-    ///   - `ring`: Byte array with all slots, address of the current slot and address of the first slot.
+    ///   - `addresses`: Byte array with all slots, address of the current slot, address of the first slot and address
+    ///     of the current slot of a [split tile](SplitProduct). The array of such a tile has the type of the whole tile
+    ///     and starts at the half in the slot, so only the elements of the first half have a valid position.
     #[allow(clippy::too_many_arguments)]
     fn fragment_values<Extension: GpuExtension>(
         &mut self,
@@ -1411,7 +1680,7 @@ impl<'c, 't> Lowering<'c, 't> {
         body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
         captures: &[Option<Lowered<'c, 't>>],
         index: KernelValue<'c, 't>,
-        [ring, slot, shared]: [KernelValue<'c, 't>; 3],
+        [memory, slot, shared, half]: [KernelValue<'c, 't>; 4],
     ) -> Result<Vec<Option<Lowered<'c, 't>>>, Error> {
         let copies = &pipeline.copies;
         let inputs = captures.iter().map(|capture| capture.clone().unwrap()).collect::<Vec<_>>();
@@ -1428,15 +1697,19 @@ impl<'c, 't> Lowering<'c, 't> {
             values[output.index()] = Some(self.uniform_array(ValueId::new(body.id(), output), r#type, scalar));
         }
 
-        let base = append(block, arith::subi(slot, shared, self.location)?)?;
-        for load in copies.loads() {
-            let owner = load.output();
-            let offset = self.add_offset(block, base, copies.load_offset(owner).unwrap())?;
-            let offset = append(block, arith::index_castui(offset, self.mlir_context.index_type(), self.location)?)?;
-            let (tile, _) = memref_type(self.mlir_context, load.tile(), true)?;
-            let view = append(block, memref::view(ring, offset, &[], tile, self.location)?)?;
-            let buffer = Buffer { owner, storage: Storage::Shared(view), r#type: load.tile().clone() };
-            values[owner.atom().index()] = Some(Lowered::Array(buffer));
+        for (copies, slot) in pipeline.rings().zip([slot, half]) {
+            let base = append(block, arith::subi(slot, shared, self.location)?)?;
+            for load in copies.loads() {
+                let owner = load.output();
+                let r#type = array_type(body, owner.atom()).clone();
+                let offset = self.add_offset(block, base, copies.load_offset(owner).unwrap())?;
+                let offset =
+                    append(block, arith::index_castui(offset, self.mlir_context.index_type(), self.location)?)?;
+                let (tile, _) = memref_type(self.mlir_context, &r#type, true)?;
+                let view = append(block, memref::view(memory, offset, &[], tile, self.location)?)?;
+                values[owner.atom().index()] =
+                    Some(Lowered::Array(Buffer { owner, storage: Storage::Shared(view), r#type }));
+            }
         }
 
         // Coordinates of the copies are not part of the computation. Bind only what the results need.
@@ -1562,7 +1835,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let inputs = instruction.inputs();
             match operation {
                 ArrayOperation::Dot(_) => {
-                    self.fragment_product(block, scope, position, layout, element.fragment)?;
+                    self.fragment_product(block, scope, position, layout, element.fragment, None)?;
                     return scope.elements.get(&(atom, layout, element)).copied().ok_or_else(missing_element);
                 }
                 ArrayOperation::Reshape(_) => self.fragment_element(block, scope, inputs[0], layout, element)?,
@@ -1669,6 +1942,9 @@ impl<'c, 't> Lowering<'c, 't> {
 
     /// Computes the product at instruction `position` for `fragment`, or for all fragments of the warp if they
     /// [accumulate together](accumulates_together), and adds the results to the elements of `scope`.
+    ///
+    /// With `half`, the function visits only that half of the contraction of a [`SplitProduct`]. The second half
+    /// continues with the results of the first one, which `scope` must hold.
     fn fragment_product<Extension: KernelExtension>(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1676,6 +1952,7 @@ impl<'c, 't> Lowering<'c, 't> {
         position: usize,
         layout: FragmentLayout,
         fragment: usize,
+        half: Option<usize>,
     ) -> Result<(), Error> {
         let location = self.location;
         let region = scope.region;
@@ -1695,6 +1972,15 @@ impl<'c, 't> Lowering<'c, 't> {
         // belong to the two rows of the thread, first for the upper and then for the lower eight elements.
         let zero = self.literal(block, DataType::F32, 0)?;
         let mut sums = vec![[zero; 4]; columns.len()];
+        if half == Some(1) {
+            // Continue with the sums of the first half.
+            for (fragment, sums) in sums.iter_mut().enumerate() {
+                for (index, sum) in sums.iter_mut().enumerate() {
+                    let element = Element { fragment, half: index / 2, pair: index % 2 };
+                    *sum = scope.elements[&(instruction.outputs()[0], layout, element)];
+                }
+            }
+        }
         let rhs = scope.buffer(right)?.clone();
         let extent = self.index(block, contraction)?;
         let width = self.index(block, array_type(region, instruction.outputs()[0]).static_dimensions().unwrap()[1])?;
@@ -1734,8 +2020,18 @@ impl<'c, 't> Lowering<'c, 't> {
             let float = self.mlir_context.float32_type();
             let mut arguments = vec![(index.as_ref(), location)];
             arguments.extend(vec![(float.as_ref(), location); 4 * sums.len()]);
+            let initial = sums.iter().flatten().copied().collect::<Vec<_>>();
             let mut body = self.mlir_context.block(&arguments);
             let step = body.argument(0)?.as_ref();
+
+            // The array of a split tile starts at the current half, while the left-hand side input is complete.
+            let left_step = match half {
+                Some(half @ 1..) => {
+                    let first = self.index(&mut body, half * contraction / 2)?;
+                    append(&mut body, arith::addi(step, first, location)?)?
+                }
+                _ => step,
+            };
             for (position, sum) in sums.iter_mut().flatten().enumerate() {
                 *sum = body.argument(position + 1)?.as_ref();
             }
@@ -1746,7 +2042,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 for row in scope.thread.rows {
                     let mut pair = Vec::with_capacity(2);
                     for next in 0..2 {
-                        let k = self.fragment_contraction(&mut body, scope.thread.column, step, upper + next)?;
+                        let k = self.fragment_contraction(&mut body, scope.thread.column, left_step, upper + next)?;
                         let index = if left_axis == 0 {
                             self.row_major_index(&mut body, k, height, row)?
                         } else {
@@ -1766,11 +2062,11 @@ impl<'c, 't> Lowering<'c, 't> {
             body.append_operation(scf::r#yield(&results, location)?)?;
 
             let lower = self.index(block, 0)?;
+            let upper = if half.is_some() { self.index(block, contraction / 2)? } else { extent };
             let stride = self.index(block, CONTRACTION)?;
-            let initial = vec![zero; 4 * sums.len()];
             let results = block.append_operation(scf::r#for(
                 lower,
-                extent,
+                upper,
                 stride,
                 &initial,
                 false,
@@ -1859,6 +2155,9 @@ impl<'c, 't> Lowering<'c, 't> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::ops::Range;
+
     #[cfg(feature = "xla")]
     use std::process::abort;
     #[cfg(feature = "xla")]
@@ -1873,16 +2172,18 @@ mod tests {
     use ryft_core::{ArrayElement, ArrayType, DataType, bf16, f16};
     use ryft_kernels::{KernelCompiler, KernelDefinition, KernelSchedule, KernelSetting};
     use ryft_macros::kernel;
-    use ryft_mlir::Context;
+    use ryft_mlir::{Context, Module, OperationRef, Region};
 
     #[cfg(feature = "xla")]
-    use ryft_core::{Array, ConvertElementType};
+    use ryft_core::{Array, ConvertElementType, Reshape};
     #[cfg(feature = "xla")]
     use ryft_xla::{KernelCompilerBinding, Session};
 
-    use crate::kernels::gpu::lowering::tests::{assert_serializes, attention_definitions};
+    use crate::kernels::gpu::lowering::tests::{
+        Site, assert_serializes, attention_definitions, evaluate, integer_constant, producer, thread_sites,
+    };
     use crate::kernels::gpu::operations::GpuOperation;
-    use crate::kernels::gpu::tests::{is_named, operations};
+    use crate::kernels::gpu::tests::{is_named, named_operations, operations};
     use crate::kernels::gpu::{Compiler, Error, Launch, Mma, Options, Target};
 
     #[cfg(feature = "xla")]
@@ -2513,6 +2814,63 @@ mod tests {
         output.store(sum);
     }
 
+    /// Adds products of tiles with gaps in the ring, where the ordinary lowering needs less memory than whole tiles.
+    #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
+    fn gap_products(
+        #[input(data_type = BF16, rank = 2)] left: &Array,
+        #[input(data_type = BF16, rank = 2)] right: &Array,
+        #[input(data_type = U32, rank = 0)] limit: &Array,
+        #[output(data_type = F32, shape = [16, 24])] output: &mut Array,
+    ) {
+        let left_tiles = left.tiles([16, 96]).pad(0.0);
+        let right_tiles = right.tiles([1, 96 * 24]).pad(0.0);
+        let count = limit.load();
+        let mut sum = zeros::<f32>([16, 24]);
+        let mut visit = 0u32;
+        #[bound(6)]
+        #[pipeline(stages = 4)]
+        while visit < count {
+            let keys = right_tiles.load([visit, 0u32]).reshape([96, 24]);
+            sum += left_tiles.load([visit, 1u32]).dot::<f32>(keys);
+            visit += 1u32;
+        }
+        output.store(sum);
+    }
+
+    /// Adds products with tiles that are stored in cells of eight rows and eight contracted elements. In case 1, two
+    /// products read each tile. In case 2, the left-hand side input is the result of another product.
+    #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
+    fn cell_products<const CASE: usize>(
+        #[input(data_type = BF16, rank = 2)] left: &Array,
+        #[input(data_type = BF16, rank = 2)] right: &Array,
+        #[input(data_type = U32, rank = 0)] limit: &Array,
+        #[output(data_type = F32, shape = [32, 32])] output: &mut Array,
+    ) {
+        let cells = right.tiles([1, 32 * 128]).pad(0.0);
+        let queries = left.load();
+        let count = limit.load();
+        let mut sum = zeros::<f32>([32, 32]);
+        let mut visit = 0u32;
+        #[bound(6)]
+        #[pipeline(stages = 2)]
+        while visit < count {
+            let keys = cells.load([visit, 0u32]).reshape([16, 4, 8, 8]).transpose([1, 2, 0, 3]).reshape([32, 128]);
+            #[specialize]
+            if CASE == 2 {
+                let projection = queries.dot::<f32>(full::<bf16>([128, 128], 0.5));
+                sum += (projection as bf16).dot::<f32>(keys.transpose([1, 0]));
+            } else {
+                sum += queries.dot::<f32>(keys.transpose([1, 0]));
+            }
+            #[specialize]
+            if CASE == 1 {
+                sum += queries.dot::<f32>(keys.transpose([1, 0]));
+            }
+            visit += 1u32;
+        }
+        output.store(sum);
+    }
+
     /// Adds products whose left-hand side tiles are contiguous, which both pipelines with sums in registers support.
     #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
     fn common_products(
@@ -2554,6 +2912,27 @@ mod tests {
             &ArrayType::new_static(DataType::F32, [ROWS]),
         )
         .unwrap()
+    }
+
+    /// Returns a definition of [`cell_products`].
+    fn cell_definition<const CASE: usize>() -> KernelDefinition<GpuOperation> {
+        cell_products::definition::<CASE>(
+            &ArrayType::new_static(DataType::BF16, [32, 128]),
+            &ArrayType::new_static(DataType::BF16, [VISITS, 32 * 128]),
+            &ArrayType::scalar(DataType::U32),
+        )
+        .unwrap()
+    }
+
+    /// Returns kernels with a tile that can arrive in halves and the slots that the halves then have. The tile depends
+    /// on a table and has padding in the first kernel, and it is the only tile of the last one.
+    fn split_definitions() -> [(KernelDefinition<GpuOperation>, usize); 4] {
+        [
+            (weighted_definition::<bf16, 16, 128, 48>(), 5),
+            (contraction_definition::<bf16, 1, 0, 32, 128, 48, 2, 1>(), 3),
+            (contraction_definition::<f16, 0, 0, 32, 128, 48, 4, 0>(), 7),
+            (cell_definition::<0>(), 3),
+        ]
     }
 
     /// Returns a definition of [`combinations`].
@@ -2744,6 +3123,230 @@ mod tests {
         Plan::new(&definition.verify().unwrap(), &target, &options, &KernelSchedule::default())
     }
 
+    /// Returns the smallest shared memory size that admits `definition`.
+    fn minimum_bytes(definition: &KernelDefinition<GpuOperation>) -> usize {
+        match fragment_plan(definition, 1024) {
+            Err(Error::SharedMemory { required, .. }) => required,
+            _ => panic!("expected a kernel that needs more shared memory"),
+        }
+    }
+
+    /// Lowers `definition` for compute capability 12.0 with the given shared memory per block.
+    fn fragment_module<'c, 't>(
+        mlir_context: &'c Context<'t>,
+        definition: &KernelDefinition<GpuOperation>,
+        bytes: usize,
+    ) -> Module<'c, 't> {
+        let target = Target::new(12, 0).unwrap().with_maximum_shared_memory_bytes(bytes).unwrap();
+        let options = Options::default().with_mma(Mma::Warp);
+        let kernel = definition.verify().unwrap();
+        Compiler.module(mlir_context, &kernel, &target, &options, &KernelSchedule::default()).unwrap()
+    }
+
+    /// Tile of one iteration, or `None` for an array that the kernel loads before the loop, and the position of an
+    /// element there. The position in such an array starts at its address.
+    type SharedElement = (Option<(AtomId, usize)>, usize);
+
+    /// Runs the copies, the barriers and the products of `module` on the host for a loop with `count` iterations.
+    ///
+    /// The copy thread and two threads of each computation warp take turns. Each of them runs until it has to wait.
+    /// There are four runs. Either the copy thread or the others have priority, and a copy completes either at once or
+    /// only when no thread can continue. The function panics if the threads wait forever, if two barriers share an
+    /// address, if a barrier ends in the middle of a phase or if a product reads a tile before its copy is complete.
+    ///
+    /// Returns the elements that the products of each computation thread read, in order and for both inputs. They must
+    /// be the same in all runs.
+    fn replay_products(
+        definition: &KernelDefinition<GpuOperation>,
+        pipeline: &FragmentPipeline,
+        module: &Module<'_, '_>,
+        count: usize,
+    ) -> Vec<Vec<[Vec<SharedElement>; 2]>> {
+        /// State of a barrier.
+        struct Barrier {
+            /// Arrivals in each phase.
+            arrivals: usize,
+
+            /// Arrivals that the current phase still needs.
+            remaining: usize,
+
+            /// Completed phases.
+            phases: usize,
+        }
+
+        /// Tile in shared memory.
+        struct Tile {
+            /// Addresses of the tile.
+            addresses: Range<usize>,
+
+            /// Value and iteration.
+            source: (AtomId, usize),
+
+            /// Position of the first element within the complete tile.
+            offset: usize,
+
+            /// Barrier of the copy while it is in flight.
+            pending: Option<usize>,
+        }
+
+        /// Counts one arrival at a barrier.
+        fn arrive(barrier: &mut Barrier) {
+            barrier.remaining -= 1;
+            if barrier.remaining == 0 {
+                barrier.remaining = barrier.arrivals;
+                barrier.phases += 1;
+            }
+        }
+
+        /// Completes the oldest copies in flight, which signal one barrier. Returns whether there were any.
+        fn complete(flights: &mut VecDeque<usize>, tiles: &mut [Tile], barriers: &mut HashMap<usize, Barrier>) -> bool {
+            let Some(barrier) = flights.pop_front() else { return false };
+            for tile in tiles.iter_mut().filter(|tile| tile.pending == Some(barrier)) {
+                tile.pending = None;
+            }
+            arrive(barriers.get_mut(&barrier).unwrap());
+            true
+        }
+
+        // The number of iterations is the upper bound of the loop that issues the copies.
+        let launch = named_operations::<1>(module, "gpu.launch")[0];
+        let body = launch.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+        let sequence = body.operations().unwrap().map(Result::unwrap).collect::<Vec<OperationRef<'_, '_, '_>>>();
+        let first = operations(module)
+            .into_iter()
+            .find(|operation| is_named(operation, "nvvm.mbarrier.arrive.expect_tx"));
+        let limit = first.unwrap().parent_operation().unwrap().unwrap().operand_value(1).unwrap();
+        let initial = operations(module).into_iter().find(|operation| is_named(operation, "nvvm.mbarrier.init"));
+        let barriers = evaluate(initial.unwrap().operand_value(0).unwrap(), Vec::new());
+
+        let copier = 32 * pipeline.warps();
+        let mut threads = (0..copier).step_by(32).flat_map(|leader| [leader, leader + 13]).collect::<Vec<_>>();
+        threads.push(copier);
+        let slots = (0..64).collect::<Vec<_>>();
+        let sites = threads
+            .iter()
+            .map(|&thread| thread_sites(body, &sequence, 0, thread, barriers, &slots, Some((limit, count))));
+        let sites = sites.collect::<Vec<_>>();
+
+        // Copies of each iteration in the order of their issue.
+        let program = definition.body();
+        let entry = program.entry_region_ref();
+        let region = program.region_ref(entry.instructions()[pipeline.id.index()].regions()[1]).unwrap();
+        let halves = pipeline.split.iter().flat_map(|split| &split.copies);
+        let rings = iter::once(&pipeline.copies).chain(halves).collect::<Vec<_>>();
+
+        let runs = [[true, true], [true, false], [false, true], [false, false]].map(|[copies_first, delayed]| {
+            let mut state = HashMap::<usize, Barrier>::new();
+            let mut tiles = Vec::<Tile>::new();
+            let mut flights = VecDeque::new();
+            let mut issued = 0;
+            let mut positions = vec![0; threads.len()];
+            let mut products = vec![Vec::new(); threads.len() - 1];
+            let mut order = (0..threads.len()).collect::<Vec<_>>();
+            if copies_first {
+                order.reverse();
+            }
+            loop {
+                let mut waiting = true;
+                for &thread in &order {
+                    while let Some(site) = sites[thread].get(positions[thread]) {
+                        match site {
+                            Site::Initialize { barrier: [_, barrier], arrivals } => {
+                                let value = Barrier { arrivals: *arrivals, remaining: *arrivals, phases: 0 };
+                                assert!(state.insert(*barrier, value).is_none(), "two barriers have the same address");
+                            }
+                            Site::Wait { barrier: [_, barrier], parity, .. } => {
+                                if state[barrier].phases % 2 == *parity {
+                                    break;
+                                }
+                            }
+                            Site::Arrive { barrier: [_, barrier], .. } => arrive(state.get_mut(barrier).unwrap()),
+                            Site::Expect { barrier: [_, barrier], bytes } => {
+                                let (iteration, ring) = (issued / rings.len(), issued % rings.len());
+                                let mut transferred = 0;
+                                for (index, load) in rings[ring].loads().iter().enumerate() {
+                                    let Site::Copy { barrier: [_, signal], destination } =
+                                        sites[thread][positions[thread] + 1 + index]
+                                    else {
+                                        panic!("expected a copy of each tile")
+                                    };
+                                    assert_eq!(signal, *barrier);
+                                    let addresses = destination..destination + load.bytes();
+                                    tiles.retain(|tile| {
+                                        tile.addresses.end <= addresses.start || addresses.end <= tile.addresses.start
+                                    });
+                                    let atom = load.output().atom();
+                                    let elements = array_type(region, atom).element_count().unwrap().unwrap();
+                                    tiles.push(Tile {
+                                        addresses,
+                                        source: (atom, iteration),
+                                        offset: if ring == 2 { elements / 2 } else { 0 },
+                                        pending: Some(*barrier),
+                                    });
+                                    transferred += load.bytes();
+                                }
+                                assert_eq!(transferred, *bytes);
+                                assert!(
+                                    !flights.contains(barrier),
+                                    "the previous copies to the slot are still in flight"
+                                );
+                                issued += 1;
+                                flights.push_back(*barrier);
+                            }
+                            Site::WarpProduct { inputs } => {
+                                let read = |&[address, index]: &[usize; 2]| match tiles
+                                    .iter()
+                                    .find(|tile| tile.addresses.contains(&address))
+                                {
+                                    Some(tile) => {
+                                        assert_eq!((tile.addresses.start, tile.pending), (address, None));
+                                        (Some(tile.source), tile.offset + index)
+                                    }
+                                    None => (None, address + index),
+                                };
+                                let inputs = inputs.each_ref().map(|loads| loads.iter().map(read).collect());
+                                products[thread].push(inputs);
+                            }
+                            Site::Retire { barrier: [_, barrier] } => {
+                                let barrier = state.remove(barrier).unwrap();
+                                assert_eq!(barrier.remaining, barrier.arrivals);
+                            }
+                            // All threads have to reach the barrier of the block.
+                            Site::Other(name) if name == "gpu.barrier" => {
+                                let passed = |thread: usize, end: usize| {
+                                    let sites = sites[thread][..end].iter();
+                                    sites.filter(|other| *other == site).count()
+                                };
+                                let own = passed(thread, positions[thread]);
+                                let reached = (0..threads.len()).all(|other| {
+                                    let next = sites[other].get(positions[other]) == Some(site);
+                                    passed(other, positions[other]) + usize::from(next) > own
+                                });
+                                if !reached {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        positions[thread] += 1;
+                        waiting = false;
+                        if !delayed {
+                            complete(&mut flights, &mut tiles, &mut state);
+                        }
+                    }
+                }
+                if waiting && !complete(&mut flights, &mut tiles, &mut state) {
+                    break;
+                }
+            }
+            let ends = sites.iter().map(Vec::len).collect::<Vec<_>>();
+            assert_eq!(positions, ends, "the threads wait forever");
+            products
+        });
+        assert!(runs.iter().all(|products| *products == runs[0]));
+        runs.into_iter().next().unwrap()
+    }
+
     #[test]
     fn test_fragment_layout_elements() {
         let matrix = FragmentLayout::Matrix { columns: 32, split: true };
@@ -2845,6 +3448,108 @@ mod tests {
             };
             assert_eq!((required, maximum), (complete, complete - 1));
         }
+    }
+
+    #[test]
+    fn test_split_contraction() {
+        // The right-hand side tile is the last load of the loop body.
+        let position = |definition: KernelDefinition<GpuOperation>| {
+            let program = definition.body();
+            let mut instructions = program.entry_region_ref().instructions().iter();
+            let region = instructions.find_map(|instruction| instruction.regions().get(1)).unwrap();
+            let body = program.region_ref(*region).unwrap();
+            let mut instructions = body.instructions().iter();
+            let load = instructions.rfind(|load| matches!(load.operation(), KernelOperation::TileLoad(_))).unwrap();
+            let product = (0..body.instructions().len()).find(|&index| contraction(body, index).is_some());
+            split_contraction(body, load.outputs()[0]).map(|position| Some(position) == product)
+        };
+        for (definition, _) in split_definitions() {
+            assert_eq!(position(definition), Some(true));
+        }
+
+        // The contracted elements of a column must not alternate with those of other columns, and nothing else can
+        // read the tile.
+        assert_eq!(position(contraction_definition::<bf16, 1, 1, 32, 128, 48, 2, 1>()), None);
+        assert_eq!(position(cell_definition::<1>()), None);
+    }
+
+    #[test]
+    fn test_plan_fragments_split_copies() {
+        for (definition, slots) in split_definitions() {
+            // Whole tiles have priority, no matter how little shared memory remains.
+            let plan = fragment_plan(&definition, 99 * 1024).unwrap();
+            let complete = plan.shared_memory.bytes;
+            let plan = fragment_plan(&definition, complete).unwrap();
+            let pipeline = plan.entry.fragments().unwrap();
+            assert!(pipeline.split.is_none());
+            let (stages, registers) = (pipeline.copies.stages(), pipeline.registers);
+            let slot = pipeline.copies.slot_bytes();
+
+            // Otherwise, the ring has room for one half less. The stages of all other tiles stay the same.
+            let plan = fragment_plan(&definition, minimum_bytes(&definition)).unwrap();
+            let pipeline = plan.entry.fragments().unwrap();
+            let [first, second] = &pipeline.split.as_ref().unwrap().copies;
+            assert_eq!([first.stages(), second.stages()], [slots, slots]);
+            assert_eq!((pipeline.copies.stages(), 2 * stages - 1), (stages, slots));
+            assert_eq!(first.total_bytes(), second.total_bytes());
+            assert!(pipeline.copies.slot_bytes() + 2 * first.total_bytes() <= slot);
+            assert!(pipeline.registers > registers);
+            assert!(plan.shared_memory.bytes < complete);
+
+            // The report names the halves, because fewer complete tiles than stages are in flight.
+            let description = pipeline.description();
+            let expected = format!("{stages} stages with the halves of one tile in {slots} slots");
+            assert!(description.contains(&expected), "{description}");
+        }
+
+        // Without halves that the product can read one after the other, the kernel needs the whole tiles.
+        for definition in [contraction_definition::<bf16, 1, 1, 32, 128, 48, 2, 1>(), cell_definition::<1>()] {
+            let complete = fragment_plan(&definition, 99 * 1024).unwrap().shared_memory.bytes;
+            let plan = fragment_plan(&definition, complete - 1).ok();
+            assert!(plan.is_none_or(|plan| plan.entry.fragments().is_none()));
+        }
+
+        // A product that keeps its left-hand side input in registers reads the complete right-hand side tile for it.
+        let definition = cell_definition::<2>();
+        let plan = fragment_plan(&definition, 99 * 1024).unwrap();
+        assert!(plan.entry.fragments().is_some());
+        assert_eq!(minimum_bytes(&definition), plan.shared_memory.bytes);
+
+        // The sums are live together with the results of the previous iteration. Here they exceed the 255 registers of
+        // a thread, although the halves would fit into the shared memory.
+        let definition = contraction_definition::<bf16, 1, 0, 16, 224, 104, 2, 1>();
+        let Err(error) = fragment_plan(&definition, 99 * 1024) else { panic!("expected an error") };
+        assert_eq!(error.to_string(), "Mosaic GPU requires 114248 shared memory bytes, exceeding the limit 101376");
+    }
+
+    #[test]
+    fn test_plan_fragments_split_copies_order() {
+        // The ordinary lowering needs less memory than whole tiles, so the halves only matter below its requirement.
+        let definition = gap_products::definition(
+            &ArrayType::new_static(DataType::BF16, [VISITS * 16, 192]),
+            &ArrayType::new_static(DataType::BF16, [VISITS, 96 * 24]),
+            &ArrayType::scalar(DataType::U32),
+        )
+        .unwrap();
+        for (limit, bytes, split) in [
+            (99 * 1024, 32_872, Some(false)),
+            (32_872, 32_872, Some(false)),
+            (32_871, 32_272, None),
+            (32_272, 32_272, None),
+            (32_271, 28_672, Some(true)),
+            (28_672, 28_672, Some(true)),
+        ] {
+            let plan = fragment_plan(&definition, limit).unwrap();
+            assert_eq!(plan.shared_memory.bytes, bytes, "{limit}");
+            assert_eq!(plan.entry.fragments().map(|pipeline| pipeline.split.is_some()), split, "{limit}");
+        }
+
+        // If nothing fits, the error has the requirement of the halves, which is the smallest one.
+        assert_eq!(minimum_bytes(&definition), 28_672);
+        let [_, _, (_, definition), ..] = attention_definitions::<32, 32, 2, 4>();
+        let error = fragment_plan(&definition, 86_511).err().map(|error| error.to_string());
+        let expected = "Mosaic GPU requires 86512 shared memory bytes, exceeding the limit 86511";
+        assert_eq!(error.as_deref(), Some(expected));
     }
 
     #[test]
@@ -3053,14 +3758,14 @@ mod tests {
         assert_eq!(bytes(attention_definitions::<16, 32, 2, 4>()), [75_920, 82_408, 84_200, 70_056, 20_840]);
         assert_eq!(bytes(attention_definitions::<16, 16, 3, 4>()), [60_576, 66_056, 50_408, 35_240, 18_792]);
 
-        // Larger tiles leave too little memory for two stages of one kernel, with either lowering.
-        let [attention, weights, (_, cotangents), ..] = attention_definitions::<32, 32, 2, 4>();
-        for ((_, definition), expected) in [(attention, 84_176), (weights, 98_920)] {
-            assert_eq!(fragment_plan(&definition, 99 * 1024).unwrap().shared_memory.bytes, expected);
-        }
-        let error = fragment_plan(&cotangents, 99 * 1024).err().map(|error| error.to_string());
-        let expected = "Mosaic GPU requires 102760 shared memory bytes, exceeding the limit 101376";
-        assert_eq!(error.as_deref(), Some(expected));
+        // Larger tiles leave too little memory for two whole stages of the third kernel, which needs 102,760 bytes. Its
+        // values arrive in halves.
+        let definitions = attention_definitions::<32, 32, 2, 4>();
+        let split = definitions.each_ref().map(|(_, definition)| {
+            fragment_plan(definition, 99 * 1024).unwrap().entry.fragments().unwrap().split.is_some()
+        });
+        assert_eq!(split, [false, false, true, false, false]);
+        assert_eq!(bytes(definitions), [84_176, 98_920, 86_512, 74_408, 41_576]);
     }
 
     #[test]
@@ -3188,6 +3893,75 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_lowering_fragment_pipeline_split_copies() {
+        let definition = cell_definition::<0>();
+        let context = Context::new();
+        let module = fragment_module(&context, &definition, minimum_bytes(&definition));
+        assert_eq!(module.verify(), Ok(true));
+
+        let operations = operations(&module);
+        let positions = |name: &str| {
+            let operations = operations.iter().enumerate();
+            operations
+                .filter(|(_, operation)| is_named(operation, name))
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>()
+        };
+
+        // The two slots of an iteration and the three slots for halves have an input and a release barrier each.
+        assert_eq!(positions("nvvm.mbarrier.init").len(), 2 * (2 + 3));
+        assert_eq!(positions("nvvm.mbarrier.inval").len(), 2 * (2 + 3));
+
+        // Every half has its own copy, its own loop over the contraction with all fragments of the warp, and its own
+        // release. The second loop starts after the release of the first half.
+        let copies = positions("nvvm.cp.async.bulk.shared.cluster.global");
+        let products = positions("llvm.nvvm.mma.m16n8k16.row.col.bf16");
+        let releases = positions("llvm.nvvm.mbarrier.arrive.shared");
+        let meetings = positions("nvvm.bar.warp.sync");
+        assert_eq!([copies.len(), releases.len(), meetings.len()], [2, 3, 3]);
+        let fragments = products.len() / 2;
+        assert!(products[fragments - 1] < meetings[0] && meetings[0] < releases[0]);
+        assert!(releases[0] < products[fragments] && products[2 * fragments - 1] < meetings[1]);
+        assert!(meetings[1] < releases[1] && releases[1] < meetings[2] && meetings[2] < releases[2]);
+        assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_lowering_fragment_pipeline_split_copies_products() {
+        for (definition, _) in split_definitions() {
+            let limits = [99 * 1024, minimum_bytes(&definition)];
+            let plans = limits.map(|bytes| fragment_plan(&definition, bytes).unwrap());
+            let pipelines = plans.each_ref().map(|plan| plan.entry.fragments().unwrap());
+            assert_eq!(pipelines.map(|pipeline| pipeline.split.is_some()), [false, true]);
+            let context = Context::new();
+            let [whole, split] = limits.map(|bytes| fragment_module(&context, &definition, bytes));
+
+            // Both modules must multiply the same elements in the same order, no matter when threads and copies run.
+            for count in [0, 1, 2, 3, 6] {
+                let expected = replay_products(&definition, pipelines[0], &whole, count);
+                assert_eq!(expected.iter().all(|products| products.is_empty()), count == 0);
+                assert!(replay_products(&definition, pipelines[1], &split, count) == expected, "{count} iterations");
+            }
+
+            // The first loop over the contraction starts at zero and the second one continues with its sums.
+            let mut loops = Vec::new();
+            for operation in operations(&split) {
+                let name = operation.string_attribute("intrin");
+                if name.is_ok_and(|name| name.string().as_str().unwrap().starts_with("llvm.nvvm.mma.m16n8k16")) {
+                    loops.push(operation.parent_operation().unwrap().unwrap());
+                }
+            }
+            loops.dedup();
+            let [first, second] = loops[..] else { panic!("expected a loop for each half") };
+            for index in 0..first.result_count() {
+                let initial = producer(first.operand_value(3 + index).unwrap());
+                assert_eq!(integer_constant(initial.operand_value(0).unwrap()), 0);
+                assert_eq!(second.operand_value(3 + index).unwrap(), first.result(index).unwrap().as_ref());
+            }
+        }
+    }
+
     /// Returns a compiler binding for the first GPU of `session` with the given shared memory per block.
     #[cfg(feature = "xla")]
     fn fragment_binding(session: &Session, options: Options, bytes: usize) -> KernelCompilerBinding {
@@ -3300,6 +4074,45 @@ mod tests {
         check_fragment_pipelines::<f16>(&session);
         check_contractions::<bf16>(&session);
         check_contractions::<f16>(&session);
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a GPU with compute capability 12.0 or 12.1 and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_lowering_fragment_pipeline_split_copies_gpu() {
+        let session = gpu_session();
+        for (definition, _) in split_definitions() {
+            let [complete, smaller] = [99 * 1024, minimum_bytes(&definition)];
+            assert!(fragment_plan(&definition, complete).unwrap().entry.fragments().unwrap().split.is_none());
+            assert!(fragment_plan(&definition, smaller).unwrap().entry.fragments().unwrap().split.is_some());
+
+            // The products of small integers are exact, so the host must have the same results. Sums of the other
+            // numbers depend on the order of the additions, which must not change with the copies.
+            for (scale, offset) in [(1.0, 3.0), (0.37, 1.1)] {
+                for count in [0u32, 1, 2, 5, 6] {
+                    let inputs = definition.operation().input_types().into_iter().map(|r#type| {
+                        let ArrayIrType::Array(r#type) = r#type else { panic!("expected an array") };
+                        let shape = r#type.static_dimensions().unwrap();
+                        if r#type.data_type() == DataType::U32 {
+                            // The tables select tiles, one of them past the end. A scalar limits the iterations.
+                            let elements = if shape.is_empty() { vec![count] } else { vec![4, 0, 17, 5, 5, 2] };
+                            return Array::from_elements(r#type, &elements).unwrap();
+                        }
+                        let value = |index| ((index * 5 + index / 29) % 7) as f32 * scale - offset;
+                        let values = Array::vector((0..shape.iter().product()).map(value).collect()).unwrap();
+                        values.reshape(shape).unwrap().convert_element_type(r#type.data_type()).unwrap()
+                    });
+                    let inputs = inputs.collect::<Vec<_>>();
+                    let binding = |bytes| fragment_binding(&session, Options::default().with_mma(Mma::Warp), bytes);
+                    if scale == 1.0 {
+                        check_gpu_kernel(&session, &definition, binding(smaller), &inputs, 0.0);
+                    }
+                    let whole = run_gpu_kernel_outputs(&session, &definition, binding(complete), &inputs);
+                    let halves = run_gpu_kernel_outputs(&session, &definition, binding(smaller), &inputs);
+                    assert!(whole == halves);
+                }
+            }
+        }
     }
 
     #[cfg(feature = "xla")]

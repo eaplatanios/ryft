@@ -48,6 +48,7 @@
 //! `ptxas` then reports warning C7512 if it serializes the products. [`RegisterPipeline::estimate`] predicts the
 //! registers of a thread, and the compiler report compares them with the limit. The prediction can be too low or too
 //! high, so only the output of `ptxas` shows whether a kernel spills.
+//! [`Compiler::report_assembly`](crate::kernels::gpu::Compiler::report_assembly) adds that output to the report.
 //!
 //! Unlike the `mma.sync` pipeline, which can divide the columns among more warps or leave the loop to the ordinary
 //! lowering, this one still applies if the estimate exceeds the limit. The kernel determines the rows of its tiles, the

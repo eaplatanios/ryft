@@ -589,10 +589,23 @@ Request at least two stages with `#[pipeline(stages = 2)]` or `KernelSchedule::w
 products of a loop with the copies of its next tiles. On compute capabilities 12.0 and 12.1, the compiler then keeps all
 products and sums in registers and adds one warp that only copies. Each remaining warp owns 16 rows. If the products are
 wide, several groups of warps divide their columns. The compiler never reduces the requested number of stages to fit a
-budget. If the tiles need too much shared memory or the products need too many registers, the loop keeps the ordinary
-lowering and `schedule_fallback` in `Compiler::report` gives the reason. Compilation only fails if the ordinary lowering
-does not fit either. In that case, request fewer stages or use smaller tiles, because every stage holds all tiles of an
-iteration. The register count is an estimate, so check the output of `ptxas` for spills.
+budget, and it never selects smaller tiles than the kernel does. It uses the first of the following schedules that fits:
+
+1. All tiles arrive whole and the products stay in registers.
+2. The loop keeps the ordinary lowering. `schedule_fallback` in `Compiler::report` then gives the shared memory or the
+   registers that the first schedule lacks.
+3. The products stay in registers and the largest tile arrives in two halves along the contraction.
+
+Compilation fails if none of them fits. In that case, request fewer stages or use smaller tiles, because every stage
+holds all tiles of an iteration. The register count is an estimate, so [measure the registers](#measuring-registers) of
+the assembled kernel.
+
+With the third schedule, the product reads one half after the other and continues with the same sums, so the results are
+identical to those of the first one. The halves have one slot less than all stages would need, and `product_order` in
+the report gives their number. This requires a tile that stores the first half of the contraction before the second one
+and that only the right-hand side input of a single product reads. With two stages and tiles of 32 by 32, the cotangents
+of the scores in prompt tree attention need 86,512 instead of 102,760 bytes, and the ordinary lowering does not fit
+either. On a DGX Spark, the kernel took 24% to 38% less time than with tiles of 32 by 16 or 16 by 32.
 
 Every thread must be able to compute its elements from its own products. Use pointwise operations, reductions of
 complete rows and products as left inputs of other products. For example, a loop cannot transpose a product or reduce
@@ -616,9 +629,25 @@ Prefer 64 rows in this schedule. Its thread count leaves at most 255 registers p
 registers to memory and can serialize the WGMMA instructions, which it reports as warning C7512. `product_registers`
 in the report compares the estimated registers per thread with the limit and warns if the estimate is close to it or
 exceeds it. The estimate was up to about 14 registers too low and 40 too high in measurements, so a kernel within the
-limit can still spill. The compiler keeps the schedule in every case and does not run `ptxas`. Check the output of
-`ptxas -v` for every product of 128 rows, and for 64 rows if the report warns. The schedule has only been compiled so
-far, not run on a device. None of the kernels with 64 rows that were assembled for compute capability `9.0` spilled.
+limit can still spill. The compiler keeps the schedule in every case and does not run `ptxas`.
+[Measure the registers](#measuring-registers) of every product of 128 rows, and of 64 rows if the report warns. The
+schedule has only been compiled so far, not run on a device. None of the kernels with 64 rows that were assembled for
+compute capability `9.0` spilled.
+
+### Measuring Registers
+
+The compiler produces a Mosaic module, and the CUDA plugin assembles it later. The registers in the compiler report are
+therefore estimates. To measure them, set the environment variable `MOSAIC_GPU_DUMP_TO` to an existing directory before
+the process starts. No other variable is necessary. The plugin then writes the log of its assembler to a file that ends
+in `.ptxas`. If the directory does not exist, the log goes to the standard output instead.
+
+Pass the report and the content of that file to `Compiler::report_assembly`. The result has the measured registers and
+spills under `assembled_registers`, next to the estimates. Its `require_applied("assembled_registers")` fails if the
+kernel spills or if nothing was measured. A log without readable registers and spills is an error. This works for every
+kernel and every `Mma` family.
+
+All kernels have the same function name in these logs, so use one directory per kernel. The result depends on the
+version of the assembler, so measure again after an upgrade of the plugin.
 
 ### Selecting Tensor Memory for Portable Products
 

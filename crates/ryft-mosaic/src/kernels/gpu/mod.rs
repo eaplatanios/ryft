@@ -165,8 +165,8 @@
 //! `wgmma` under `product_pipeline`. Otherwise, the same entry names the first unmet requirement. With 288 threads,
 //! each thread has at most 168 registers, so wide products of 128 rows can spill and run one after another. The report
 //! compares an estimate of the registers with this limit under `product_registers`. The estimate can be too low, so
-//! check the output of `ptxas -v` for every product of 128 rows. Prefer 64 rows. This schedule has only been compiled,
-//! not run on a device.
+//! [measure](Compiler::report_assembly) every product of 128 rows. Prefer 64 rows. This schedule has only been
+//! compiled, not run on a device.
 //!
 //! In a block or a cluster of two blocks with 192 threads each, the three groups of warps can run through
 //! the programs on their own, so the products and copies of one program overlap the stores of the preceding one.
@@ -1774,6 +1774,59 @@ impl Compiler {
             .collect()
     }
 
+    /// Adds the registers and spills that the assembler measured for a kernel to its [report](KernelCompiler::report).
+    ///
+    /// This compiler stops at a Mosaic module and cannot measure registers itself. The CUDA plugin lowers the module to
+    /// PTX and assembles it later. If the environment variable `MOSAIC_GPU_DUMP_TO` names an existing directory when
+    /// the process starts, the plugin writes the log of the assembler to a file that ends in `.ptxas`. No other
+    /// variable is necessary. If the directory does not exist, the log goes to the standard output. The output of
+    /// `ptxas -v` for the dumped PTX has the same format. Spills depend on the version of the assembler.
+    ///
+    /// The result has the measurement under `assembled_registers` and keeps the estimates of the compiler. The setting
+    /// is [`KernelSetting::Applied`] without spills and [`KernelSetting::Emulated`] with spills. Therefore,
+    /// [`KernelCompilerReport::require_applied`] rejects a kernel that spills or was never measured.
+    ///
+    /// Every Mosaic kernel has the same function name, so this function cannot check that `log` belongs to the kernel
+    /// of `report`. Use a separate directory for each kernel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] if `log` does not describe the registers of exactly one kernel, or if it has no spill
+    /// counts or a line about spills in an unknown format. An incomplete log therefore never looks like a kernel
+    /// without spills.
+    pub fn report_assembly(&self, report: KernelCompilerReport, log: &str) -> Result<KernelCompilerReport, Error> {
+        // Extracts the number before `unit` from a line with comma-separated properties.
+        let property = |line: &str, unit: &str| {
+            line.split(", ").find_map(|part| part.trim().strip_suffix(unit)?.trim_end().parse::<usize>().ok())
+        };
+
+        let mut registers = log.lines().filter_map(|line| Some(property(line.split_once(": Used ")?.1, "registers")));
+        let (Some(Some(registers)), None) = (registers.next(), registers.next()) else {
+            return Err(Error::Invalid {
+                message: "the assembler log must have the register usage of exactly one kernel".into(),
+            });
+        };
+
+        // The properties of the function always have the counts. A warning repeats them if the kernel spills.
+        let spills = log.lines().filter(|line| line.contains("spill"));
+        let spills = spills.map(|line| property(line, "bytes spill stores").zip(property(line, "bytes spill loads")));
+        let Some((stores, loads)) = spills.collect::<Option<Vec<_>>>().and_then(|spills| spills.into_iter().max())
+        else {
+            return Err(Error::Invalid { message: "the assembler log must have readable spill counts".into() });
+        };
+
+        let measured = format!("{registers} per thread measured by the assembler");
+        let setting = if stores == 0 && loads == 0 {
+            KernelSetting::Applied(format!("{measured}, no spills"))
+        } else {
+            KernelSetting::Emulated {
+                requested: "no spills".into(),
+                effective: format!("{measured}, {stores} bytes of spill stores and {loads} bytes of spill loads"),
+            }
+        };
+        Ok(report.with_setting("assembled_registers", setting))
+    }
+
     /// Returns `options` once for each matrix family that it permits, without checking admission. The result is empty
     /// if the kernel has no portable product.
     pub(crate) fn matrix_options<Extension: GpuExtension>(
@@ -2522,6 +2575,7 @@ impl KernelCompilerConfiguration for Compiler {
                 || name == "thread_roles"
                 || name == "product_participants"
                 || name == "product_registers"
+                || name == "assembled_registers"
                 || matches!(
                     name.as_str(),
                     "pipeline_stages"
@@ -2943,6 +2997,7 @@ pub(crate) mod tests {
     #[cfg(feature = "xla")]
     use std::path::PathBuf;
 
+    use indoc::indoc;
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
@@ -4904,6 +4959,97 @@ pub(crate) mod tests {
             report.settings()["pipeline_stages"],
             KernelSetting::Rejected { requested: "3".into(), reason: reason.into() },
         );
+    }
+
+    #[test]
+    fn test_compiler_report_assembly() {
+        let estimate = KernelSetting::Applied("162 per thread estimated".into());
+        let report = KernelCompilerReport::default().with_setting("product_registers", estimate.clone());
+        let measure = |log: &str| Compiler.report_assembly(report.clone(), log);
+
+        // The CUDA plugin wrote this log with `ptxas` 13.0.88 for a product pipeline of 128 rows on compute capability
+        // 9.0. The warning repeats the spills, which must count once.
+        let spilled = indoc! {"
+            ptxas warning : Registers are spilled to local memory in function 'ryft_kernel_mosaic_gpu_kernel', 24 \
+            bytes spill stores, 24 bytes spill loads
+            ptxas info    : 0 bytes gmem
+            ptxas info    : Compiling entry function 'ryft_kernel_mosaic_gpu_kernel' for 'sm_90a'
+            ptxas info    : Function properties for ryft_kernel_mosaic_gpu_kernel
+                24 bytes stack frame, 24 bytes spill stores, 24 bytes spill loads
+            ptxas info    : Used 168 registers, used 16 barriers, 24 bytes cumulative stack size
+            ptxas info    : Compile time = 41.176 ms
+        "};
+        let measured = measure(spilled).unwrap();
+        assert_eq!(measured.settings()["product_registers"], estimate);
+        assert_eq!(
+            measured.settings()["assembled_registers"],
+            KernelSetting::Emulated {
+                requested: "no spills".into(),
+                effective: "168 per thread measured by the assembler, 24 bytes of spill stores and 24 bytes of spill \
+                            loads"
+                    .into(),
+            },
+        );
+        assert_eq!(
+            measured.require_applied("assembled_registers").unwrap_err().to_string(),
+            "kernel requires `assembled_registers` but the compiler used 168 per thread measured by the assembler, 24 \
+             bytes of spill stores and 24 bytes of spill loads",
+        );
+
+        // A stack frame alone is not a spill.
+        let used = "ptxas info    : Used 77 registers, used 3 barriers";
+        let measured =
+            measure(&format!("    8 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n{used}")).unwrap();
+        assert_eq!(
+            measured.settings()["assembled_registers"],
+            KernelSetting::Applied("77 per thread measured by the assembler, no spills".into()),
+        );
+        assert_eq!(measured.require_applied("assembled_registers"), Ok(()));
+
+        // Loads alone are spills as well, because the kernel can read a spilled constant more often than it writes it.
+        let measured = measure(&format!("    0 bytes stack frame, 0 bytes spill stores, 8 bytes spill loads\n{used}"));
+        assert_eq!(
+            measured.unwrap().require_applied("assembled_registers").unwrap_err().to_string(),
+            "kernel requires `assembled_registers` but the compiler used 77 per thread measured by the assembler, 0 \
+             bytes of spill stores and 8 bytes of spill loads",
+        );
+
+        // An incomplete log or an unknown format must not look like a kernel without spills.
+        for spills in [
+            "",
+            "    24 bytes stack frame, 24 bytes register spill writes, 24 bytes register spill reads",
+            "    1,024 bytes stack frame, 1,024 bytes spill stores, many bytes spill loads",
+            "    24 bytes stack frame, 24 bytes spill stores",
+            "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n24 bytes of spills",
+        ] {
+            assert_eq!(
+                measure(&format!("{spills}\n{used}")).unwrap_err().to_string(),
+                "invalid Mosaic GPU configuration: the assembler log must have readable spill counts",
+            );
+        }
+
+        // A missing measurement and the log of several kernels are errors as well.
+        let unreadable = format!("{spilled}ptxas info    : Used many registers");
+        for log in ["", "ptxas info    : Used many registers", &unreadable, &format!("{spilled}{spilled}")] {
+            assert_eq!(
+                measure(log).unwrap_err().to_string(),
+                "invalid Mosaic GPU configuration: the assembler log must have the register usage of exactly one \
+                 kernel",
+            );
+        }
+        assert_eq!(
+            report.require_applied("assembled_registers").unwrap_err().to_string(),
+            "kernel requires `assembled_registers` but the compiler did not report it",
+        );
+
+        // The measurement describes the same code, so it must not change the identity of the kernel.
+        let target = Target::new(12, 0).unwrap();
+        let options = Options::default();
+        let key = Compiler.code_generation_key(&target, &options, &report).unwrap();
+        for log in [spilled, &spilled.replace("24 bytes", "0 bytes")] {
+            let measured = measure(log).unwrap();
+            assert_eq!(Compiler.code_generation_key(&target, &options, &measured).unwrap(), key);
+        }
     }
 
     #[test]

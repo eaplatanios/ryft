@@ -133,6 +133,9 @@ struct Candidate<'a> {
     /// Initial value of [`Plan::stores_arrays`].
     stores_arrays: bool,
 
+    /// Whether a pipeline of `mma.sync` products can copy its largest tile in two halves if whole tiles do not fit.
+    halves: bool,
+
     /// Producers in the original loop body, indexed only if the two-block recognizer reaches that loop.
     producers: &'a OnceCell<KernelProducers>,
 
@@ -180,6 +183,9 @@ impl Plan {
     /// already follows from the worker limit, including when the launch is pinned. If a single block with
     /// [`SPECIALIZED_THREADS`] threads cannot run a stream, it is planned again without one, and the plan keeps the
     /// reason for the report.
+    ///
+    /// If all of these candidates fail, the ordinary launch is tried once more for [`Mma::Warp`]. The pipeline of its
+    /// products can then copy the largest tile in two halves.
     ///
     /// A candidate with WGMMA products that exceeds the shared memory budget is planned a second time with
     /// [`Self::stores_arrays`].
@@ -434,7 +440,7 @@ impl Plan {
 
         let entry = body.entry_region_ref();
         let producers = OnceCell::new();
-        let attempt = |launch, product: Option<ProductSchedule>, failure| {
+        let attempt = |launch, product: Option<ProductSchedule>, failure, halves| {
             // A product schedule has its own pipeline, so only an ordinary attempt can run a stream.
             let stream = product.is_none() && ProductStream::applies(launch) && launch.blocks_per_cluster() == 1;
             let mut candidate = Candidate {
@@ -443,6 +449,7 @@ impl Plan {
                 stream,
                 tried_smaller_group: false,
                 stores_arrays: false,
+                halves,
                 producers: &producers,
                 paired_atomics: &paired_atomics,
                 failure,
@@ -617,7 +624,7 @@ impl Plan {
                 });
             }
 
-            let mut plan = attempt(launch, product, None).0?;
+            let mut plan = attempt(launch, product, None, false).0?;
             if product.is_none() {
                 plan.apply_warp_layout(layout);
             }
@@ -660,7 +667,7 @@ impl Plan {
                         ),
                     });
                 }
-                return attempt(launch, Some(*product), None).0;
+                return attempt(launch, Some(*product), None, false).0;
             }
             LoopSchedule::Auto if products != 0 && !options.has_peers() => {
                 for product in
@@ -675,7 +682,7 @@ impl Plan {
                         continue;
                     }
 
-                    let (result, failure) = attempt(launch, Some(product), None);
+                    let (result, failure) = attempt(launch, Some(product), None, false);
                     match result {
                         Ok(mut plan) => {
                             plan.add_rejected_schedules(skipped);
@@ -698,7 +705,7 @@ impl Plan {
 
         // The report names the instruction that ruled out the first schedule separately, if there is one.
         let reported = usize::from(fallback.is_some());
-        let result = attempt(ordinary, None, fallback).0;
+        let mut result = attempt(ordinary, None, fallback, false).0;
 
         // More warps can preclude a one-warp instruction or a required copy pipeline. Splitting an accumulator
         // across two blocks can reduce its column requirements. Preserve the first diagnostic if both layouts fail.
@@ -709,7 +716,7 @@ impl Plan {
             && let Some(launch) = alternative
             && (launch.blocks_per_cluster() == 1 || fits_cluster)
         {
-            match attempt(launch, None, fallback).0 {
+            match attempt(launch, None, fallback, false).0 {
                 Ok(mut plan) => {
                     let reason = if launch.blocks_per_cluster() == 2 {
                         format!("one block: {error}")
@@ -722,6 +729,17 @@ impl Plan {
                 }
                 Err(second) if !second.can_try_another_launch() => return Err(second),
                 Err(second) => skipped.push(format!("{}: {second}", describe_launch(launch))),
+            }
+        }
+
+        // Smaller copies change the schedule, so they come last. Every kernel that fits without them keeps its plan.
+        if let Err(error) = &result
+            && error.can_try_another_launch()
+            && options.mma() == Some(Mma::Warp)
+        {
+            result = attempt(ordinary, None, fallback, true).0;
+            if result.is_ok() {
+                return result;
             }
         }
 
@@ -1272,7 +1290,7 @@ impl Plan {
         {
             plan.plan_register_pipeline(kernel, maximum, options)?;
         } else if candidate.product.is_none() {
-            candidate.exceeded = plan.plan_fragments(kernel, target, options, maximum)?;
+            candidate.exceeded = plan.plan_fragments(kernel, target, options, maximum, candidate.halves)?;
             if let Some(error) = &candidate.exceeded {
                 plan.add_rejected_schedules(&[format!("Fragments: {error}")]);
             }

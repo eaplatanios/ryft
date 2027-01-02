@@ -17,16 +17,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added `F16` inputs to portable `Mma::Warp` products and `GpuOperation::WarpMma`.
 - Loops of `Mma::Warp` products with at least two pipeline stages can now keep their products and sums in registers on
   compute capabilities 12.0 and 12.1, while an additional warp copies the tiles of the next iterations. The five kernels
-  of prompt tree attention fit into the 99 KiB of these targets with two stages and tiles of 32 by 16 or 16 by 32.
-  Loops that do not qualify or do not fit keep the previous schedule.
+  of prompt tree attention fit into the 99 KiB of these targets with two stages and tiles of 32 by 32, 32 by 16, or 16
+  by 32. Loops that do not qualify or do not fit keep the previous schedule. If that does not fit either, the largest
+  tile can arrive in two halves along the contraction.
 - `Mma::Wgmma` now accepts portable products with any positive multiple of 64 rows. Each 64 rows take their own sequence
   of WGMMA instructions. This path has only been compiled, not run on a device.
 - A kernel with `Mma::Wgmma` whose only loop projects tiles, updates a running sum or does both can now keep the sum in
   registers. A separate warp copies the tiles of later iterations into shared memory, and the products read them there
   without repacking. The compiler selects this schedule with two or more pipeline stages for 64 or 128 rows and reports
   `wgmma` under `product_pipeline`. `product_registers` compares the estimated registers per thread with the limit,
-  which wide products of 128 rows can exceed. The estimate is not exact, so check `ptxas -v` for 128 rows. The schedule
-  has only been compiled, not run on a device.
+  which wide products of 128 rows can exceed. The estimate is not exact, so measure the registers for 128 rows. The
+  schedule has only been compiled, not run on a device.
+- Added `Compiler::report_assembly`, which reads the log of the assembler and adds the measured registers and spills of
+  a kernel to its report under `assembled_registers`.
 - Added `Compiler::native_regions` to propose the matrix families of one or more tile variants of a kernel to
   `KernelTuner::prepare_contract`. The selection report gives the reason for each rejected combination.
 

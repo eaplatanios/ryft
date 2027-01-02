@@ -844,12 +844,59 @@ impl Pipeline {
         *total -= previous - load.bytes();
         Some(())
     }
+
+    /// Moves the tile that produces `value` to two pipelines of its own, which copy its first and its second half in
+    /// row-major order.
+    ///
+    /// Both pipelines share one ring of `stages` slots, each of which holds a half. They look up the indices of the
+    /// tile again, so their slots do not depend on those of the remaining tiles. Returns `None` without a change if
+    /// the tile has no contiguous halves that a bulk copy can transfer.
+    pub(super) fn split_tile(&mut self, value: ValueId, stages: usize) -> Option<[Self; 2]> {
+        let position = self.loads.iter().position(|load| load.output == value)?;
+        let load = &self.loads[position];
+        let mut dimensions = load.tile.static_dimensions()?;
+        let axis = dimensions.iter().position(|&extent| extent != 1)?;
+        let total = self.bulk_bytes?;
+        if load.matrix.is_some()
+            || load.shared
+            || load.channel_stride != 0
+            || !dimensions[axis].is_multiple_of(2)
+            || !load.bytes().is_multiple_of(32)
+        {
+            return None;
+        }
+
+        let load = self.loads.remove(position);
+        self.bulk_bytes = Some(total - load.bytes());
+        dimensions[axis] /= 2;
+
+        Some([0, dimensions[axis]].map(|offset| {
+            let mut half = load.clone();
+            half.tile = ArrayType::new_static(load.tile.data_type(), dimensions.clone());
+            half.starts[axis].offset += offset;
+            half.starts[axis].maximum += offset;
+            Self {
+                counter: self.counter,
+                range: self.range.clone(),
+                runtime_start: self.runtime_start,
+                paired_blocks: self.paired_blocks,
+                limit: self.limit,
+                stages,
+                barrier_offset: self.barrier_offset,
+                tables: self.tables.clone(),
+                bulk_bytes: Some(half.bytes()),
+                loads: vec![half],
+                stores: Vec::new(),
+            }
+        }))
+    }
 }
 
 /// One tile load that runs ahead. It reads an aligned tile that does not change before the iteration that consumes it.
 ///
 /// `plan_copies` builds it. The [`Lowering`] functions recompute its address from [`Self::starts`] for a future
 /// counter.
+#[derive(Clone)]
 pub(super) struct PipelineLoad {
     /// Load instruction in the body.
     instruction: InstructionId,
@@ -2324,6 +2371,7 @@ impl PipelineStore {
 }
 
 /// A read-only parameter that supplies one scalar index per iteration for the coordinates of other tiles.
+#[derive(Clone)]
 struct IndexTable {
     /// Load instruction in the body.
     instruction: InstructionId,
@@ -3734,6 +3782,65 @@ mod tests {
         assert!(pipeline(223, 32, 1, false).is_none());
         assert!(pipeline(224, 32, 2, false).is_none());
         assert!(pipeline(224, 32, 1, true).is_none());
+    }
+
+    #[test]
+    fn test_pipeline_split_tile() {
+        let parameters = [
+            ArrayType::new_static(DataType::U32, [2]),
+            ArrayType::new_static(DataType::BF16, [4, 256]),
+            ArrayType::new_static(DataType::BF16, [8, 256]),
+        ]
+        .into_iter()
+        .map(|array| KernelParameter::whole_array(array, KernelParameterAccess::ReadOnly).unwrap())
+        .collect();
+        let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            context.for_loop(0..2, None, references.clone(), |index, state| {
+                let body = index.context();
+                let row = body.tile_load(&state[0], [1], std::slice::from_ref(&index), Some(0u32))?.reshape([])?;
+                body.tile_load(&state[1], [1, 256], &[row, body.scalar::<u32>(0)?], Some(0f32))?;
+                body.tile_load(&state[2], [8, 256], &[body.scalar::<u32>(0)?, body.scalar::<u32>(0)?], Some(0f32))?;
+                Ok(state)
+            })?;
+            Ok(())
+        })
+        .unwrap();
+        let kernel = definition.verify().unwrap();
+        let entry = definition.body().entry_region_ref();
+        let value = |shape: [usize; 2]| {
+            let mut instructions = entry.instructions_in_closure();
+            let load = instructions.find(
+                |(_, op)| matches!(op.operation(), KernelOperation::TileLoad(load) if load.block_shape() == shape),
+            );
+            let (id, load) = load.unwrap();
+            ValueId::new(id.region(), load.outputs()[0])
+        };
+        let (tile, matrix) = (value([1, 256]), value([8, 256]));
+        let starts = capture_starts(entry, None);
+        let mut pipeline = plan_product_loop(&kernel, loop_id(&definition), 2, &starts, &[matrix], false).unwrap();
+        assert_eq!(pipeline.total_bytes(), 512 + 4096);
+
+        // The halves of a swizzled matrix are not contiguous.
+        assert!(pipeline.split_tile(matrix, 3).is_none());
+        assert_eq!(pipeline.total_bytes(), 512 + 4096);
+
+        // Both halves look up the same row. The second one starts in the middle of the only axis with several elements.
+        let halves = pipeline.split_tile(tile, 3).unwrap();
+        for (half, offset) in halves.iter().zip([0, 128]) {
+            let [load] = half.loads() else { panic!("expected one tile") };
+            assert_eq!(load.tile, ArrayType::new_static(DataType::BF16, [1, 128]));
+            assert_eq!((load.output, load.starts[1].offset, load.starts[1].maximum), (tile, offset, offset));
+            assert_eq!(load.padding, Some(0));
+            assert_eq!((half.stages(), half.total_bytes(), half.slot_bytes()), (3, 256, 272));
+            assert_eq!(half.tables().count(), 1);
+        }
+
+        // The pipeline keeps its stages and everything else.
+        assert_eq!((pipeline.stages(), pipeline.total_bytes(), pipeline.tables().count()), (2, 4096, 1));
+        assert_eq!(pipeline.loads().len(), 1);
+        assert!(pipeline.split_tile(tile, 3).is_none());
     }
 
     #[test]
