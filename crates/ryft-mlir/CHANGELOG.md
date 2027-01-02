@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.7] - 2027-01-02
+
+### Changed
+
+- Updated the dependency on `ryft-xla-sys` to 0.0.7.
+
 ## [0.0.6] - 2027-01-01
 
 ### Changed

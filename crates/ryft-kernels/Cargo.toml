@@ -1,6 +1,6 @@
 [package]
 name = "ryft-kernels"
-version = "0.0.4"
+version = "0.0.5"
 readme = "README.md"
 documentation = "https://docs.rs/ryft-kernels"
 description = "Portable kernel authoring, verification, and interpretation for Ryft."

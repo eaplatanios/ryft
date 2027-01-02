@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.4] - 2027-01-02
+
 ### Added
 
 - Added `Checkpointer::save_checkpointables_async_with`, which prepares named values for a background save only after

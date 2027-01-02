@@ -1,6 +1,6 @@
 [package]
 name = "ryft-sequences"
-version = "0.0.2"
+version = "0.0.3"
 readme = "README.md"
 documentation = "https://docs.rs/ryft-sequences"
 description = "Sequence processors like tokenizers and renderers for Ryft."
