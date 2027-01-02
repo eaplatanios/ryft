@@ -4,9 +4,9 @@ use ryft_core::{
     Abs, Add, And, ArrayType, BlockGlobalScale, BlockQuantize, BlockQuantizedValue, BlockQuantizer, BlockScaleFormat,
     BlockScaleRule, BlockScaledDotConfiguration, Broadcast, Compare, ComparisonDirection, Concatenate,
     ConvertElementType, CustomCall, CustomCallOperation, DataType, Div, DotDimensionNumbers, Fill, Iota, Maximum,
-    Minimum, Mul, Pad, ProgramError, ProjectedValue, RandomAlgorithm, RandomState, Reduce, ReductionKind,
-    ReferenceRead, ReferenceWrite, Reshape, Select, Sharding, Shift, Slice, Transpose, TypeError, Typed, Value,
-    ValueProjection, Xor,
+    Minimum, Mul, Pad, ProgramError, ProjectedValue, RandomAlgorithm, RandomState, Reduce, ReducePrecision,
+    ReductionKind, ReferenceRead, ReferenceWrite, Reshape, Select, Sharding, Shift, Slice, Transpose, TypeError, Typed,
+    Value, ValueProjection, Xor,
 };
 use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess, KernelTracer};
 
@@ -29,9 +29,10 @@ const COMBINED_PAIR_SHARED_MEMORY_BYTES: u32 = 232_128;
 /// per matrix after determining its global scale. For training with the signed Hadamard transform, the reduction and
 /// packing kernels each read the original `BF16` input and compute the transform in registers. They produce both packed
 /// orientations without storing a widened matrix. Each matrix uses 16-element row or column blocks, or square weight
-/// tiles with nearest rounding. Other formats, shapes, placements and random algorithms use the portable
-/// implementation unless the request requires native stochastic rounding. In that case the quantizer returns
-/// an error to preserve the selected numerical policy.
+/// tiles with nearest rounding. [`Nvfp4Recipe::TransformerEngine`] derives the scales of weight tiles from the maximum
+/// of the matrix instead of its global scale. Other formats, shapes, placements and random algorithms use the portable
+/// implementation unless the request requires native stochastic rounding. In that case the quantizer returns an error
+/// to preserve the selected numerical policy.
 ///
 /// Compile [`Self::SOURCE`] to PTX with `nvcc -std=c++17 --ptx -arch=sm_100a --ftz=false` and provide the resulting
 /// image to [`Self::new`]. Use the quantizer with [`BlockScaledDotConfiguration::with_quantizer`] on a session with the
@@ -137,13 +138,22 @@ pub enum Nvfp4Recipe {
     /// request of [`BlockQuantizer::quantize_with_hadamard`]. Like [`Self::Native`], it rounds stochastically only
     /// together with the transform.
     ///
-    /// Weights and any other matrix that is not packed together with its transform keep the nearest codes of the
-    /// other recipes, for example the square tiles of weights. `TransformerEngineQuantizer` remains the way to
-    /// reproduce the library's weight bytes.
+    /// Weights pack in square tiles of 16 × 16 elements with the same arithmetic and one block scale per tile, which
+    /// both orientations share. The matrix is rounded to `bf16` first, and [`BlockQuantizer::rhs_precision`] declares
+    /// that precision, so its current maximum describes the values that the recipe packs. A provided global scale
+    /// stands for the maximum 2688 times larger. [`BlockQuantizer::quantize_with_transpose`] and tiled requests of
+    /// [`BlockQuantizer::quantize`] accept replicated `bf16` and `f32` matrices whose rows and columns are multiples of
+    /// 16 and return an error otherwise. Other matrices that are not packed together with their transform keep the
+    /// nearest codes of the other recipes.
     TransformerEngine,
 }
 
 impl BlockQuantizer<Tracer> for Nvfp4Quantizer {
+    fn rhs_precision(&self, format: BlockScaleFormat) -> Option<DataType> {
+        // The combined-scale recipe packs `bf16` weights, so their maximum is measured on the values that it packs.
+        (self.recipe == Nvfp4Recipe::TransformerEngine && format == BlockScaleFormat::nvfp4()).then_some(DataType::BF16)
+    }
+
     fn quantize(
         &self,
         input: &Tracer,
@@ -158,6 +168,12 @@ impl BlockQuantizer<Tracer> for Nvfp4Quantizer {
                 self.recipe,
             ))
             .into());
+        }
+
+        if self.recipe == Nvfp4Recipe::TransformerEngine && block_axes == [1, 2] {
+            let [bytes, scales]: [Tracer; 2] =
+                self.combined_tiles(input, format, global_scale, Layout::Tiles)?.try_into().unwrap();
+            return Ok(Some((bytes, scales)));
         }
 
         let Some(global_scale) = global_scale else { return Ok(None) };
@@ -284,6 +300,12 @@ impl BlockQuantizer<Tracer> for Nvfp4Quantizer {
         format: BlockScaleFormat,
         global_scale: BlockGlobalScale<'_, Tracer>,
     ) -> Result<Option<(Tracer, Tracer, Tracer)>, ProgramError> {
+        if self.recipe == Nvfp4Recipe::TransformerEngine {
+            let [bytes, scales, transposed]: [Tracer; 3] =
+                self.combined_tiles(input, format, Some(global_scale), Layout::TransposedTiles)?.try_into().unwrap();
+            return Ok(Some((bytes, scales, transposed)));
+        }
+
         if format != BlockScaleFormat::nvfp4() {
             return Ok(None);
         }
@@ -312,6 +334,59 @@ impl BlockQuantizer<Tracer> for Nvfp4Quantizer {
             return Ok(None);
         }
         scaled_matmul(lhs, rhs, dimensions, accumulation_type, data_type)
+    }
+}
+
+impl Nvfp4Quantizer {
+    /// Packs `input` in square tiles with [`Nvfp4Recipe::TransformerEngine`], with the transpose of the tiles for
+    /// [`Layout::TransposedTiles`]. The matrix is rounded to `bf16` first. Its maximum magnitude is the measured one
+    /// of [`BlockGlobalScale::Current`], or the scale of [`BlockGlobalScale::Provided`] times 2688, the product of the
+    /// largest E4M3 and E2M1 magnitudes. Returns the codes, the tile scales and, for the transpose, its codes.
+    fn combined_tiles(
+        &self,
+        input: &Tracer,
+        format: BlockScaleFormat,
+        global_scale: Option<BlockGlobalScale<'_, Tracer>>,
+        layout: Layout,
+    ) -> Result<Vec<Tracer>, ProgramError> {
+        let error = || {
+            ProgramError::from(TypeError::invalid(
+                "`Nvfp4Recipe::TransformerEngine` packs square tiles only of `nvfp4` blocks of a replicated `bf16` or \
+                 `f32` matrix whose rows and columns are multiples of 16, with an `f32` global scale",
+            ))
+        };
+
+        let data_type = input.r#type().data_type();
+        let Some(global_scale) = global_scale
+            .filter(|_| format == BlockScaleFormat::nvfp4() && matches!(data_type, DataType::BF16 | DataType::F32))
+        else {
+            return Err(error());
+        };
+
+        // XLA removes a conversion to `bf16` and back, so `f32` values are rounded with `reduce_precision` instead.
+        let input = match data_type {
+            DataType::BF16 => input.convert_element_type(DataType::F32)?,
+            _ => input.reduce_precision(8, 7)?,
+        };
+
+        let maximum = match global_scale {
+            BlockGlobalScale::Provided(scale) => {
+                scale.mul(&input.domain().fill(&ArrayType::scalar(DataType::F32), 6.0f64 * 448.0)?)?
+            }
+            BlockGlobalScale::Current { maximum, .. } => maximum.clone(),
+        };
+
+        let types = vec![input.r#type().into_owned(), maximum.r#type().into_owned()];
+        let Some(pack) = Pack::new(types, layout, self.recipe)? else { return Err(error()) };
+        let outputs = Tracer::custom_call(&pack.custom_call(&self.ptx)?, [&input, &maximum])?;
+
+        let mut results =
+            vec![pack.elements(&outputs[0], false)?, outputs[1].bitcast_element_type(DataType::F8E4M3FN)?];
+        if let Some(transposed) = outputs.get(2) {
+            results.push(pack.elements(transposed, true)?);
+        }
+
+        Ok(results)
     }
 }
 
@@ -433,7 +508,7 @@ impl Layout {
                 let state = stochastic.then(|| read(types.len() - 1)).transpose()?;
                 for (index, (value, axis)) in [(&input, 2), (&transformed, 1)].into_iter().enumerate() {
                     let bits = state.as_ref().map(|state| combined_draws(state, rows, columns, axis)).transpose()?;
-                    let (elements, scales) = encode_combined(value, &read(1 + index)?, axis, bits.as_ref())?;
+                    let (elements, scales) = encode_combined(value, &read(1 + index)?, &[axis], bits.as_ref())?;
 
                     // The transformed matrix is stored transposed.
                     let (elements, scales, rows, columns) = if index == 0 {
@@ -500,6 +575,22 @@ impl Layout {
                     outputs[2 * index + 1].write(&stored(&scales)?.into_value())?;
                 }
 
+                return Ok(());
+            }
+
+            if matches!(self, Self::Tiles | Self::TransposedTiles) && recipe == Nvfp4Recipe::TransformerEngine {
+                // The second input is the maximum magnitude of the matrix, and both orientations share the tile scales.
+                let (elements, scales) = encode_combined(&input, &read(1)?, &[1, 2], None)?;
+                let bytes = elements.reshape([1, rows, columns / 2, 2])?.bitcast_element_type(DataType::U8)?;
+                outputs[0].write(&bytes.into_value())?;
+                outputs[1].write(&scales.bitcast_element_type(DataType::U8)?.into_value())?;
+                if self == Self::TransposedTiles {
+                    let bytes = elements
+                        .transpose([0, 2, 1])?
+                        .reshape([1, columns, rows / 2, 2])?
+                        .bitcast_element_type(DataType::U8)?;
+                    outputs[2].write(&bytes.into_value())?;
+                }
                 return Ok(());
             }
 
@@ -644,6 +735,8 @@ impl Pack {
             (Layout::Rows, true, Nvfp4Recipe::Portable) => "ryft_nvfp4_rows_stochastic",
             (Layout::Columns, false, _) => "ryft_nvfp4_columns",
             (Layout::Columns, true, Nvfp4Recipe::Portable) => "ryft_nvfp4_columns_stochastic",
+            (Layout::Tiles, false, Nvfp4Recipe::TransformerEngine) => "ryft_nvfp4_tiles_combined",
+            (Layout::TransposedTiles, false, Nvfp4Recipe::TransformerEngine) => "ryft_nvfp4_tiles_transposed_combined",
             (Layout::Tiles, false, _) => "ryft_nvfp4_tiles",
             (Layout::TransposedTiles, false, _) => "ryft_nvfp4_tiles_transposed",
             (Layout::Maxima, false, _) => "ryft_nvfp4_maxima",
@@ -917,14 +1010,15 @@ fn tensor_core_transform(
 }
 
 /// Traces the rounding of [`Nvfp4Recipe::TransformerEngine`] for one orientation of a matrix. `value` is the `f32`
-/// matrix in `[1, rows, columns]` order, whose blocks of 16 elements run along `axis`, and `maximum` is the maximum
-/// magnitude of the matrix. Without `bits` the codes are the nearest ones. Otherwise, they round stochastically, and
-/// every word of `bits` serves four consecutive elements along `axis`. Returns the codes and the block scales. Every
-/// step is a single rounded `f32` operation, as in the kernel.
+/// matrix in `[1, rows, columns]` order, whose blocks span 16 elements along each of `axes`, and `maximum` is the
+/// maximum magnitude of the matrix. Blocks along both axes are the square tiles of weights. Without `bits` the codes
+/// are the nearest ones. Otherwise, they round stochastically, and every word of `bits` serves four consecutive
+/// elements along the single axis of the blocks. Returns the codes and the block scales. Every step is a single
+/// rounded `f32` operation, as in the kernel.
 fn encode_combined(
     value: &ProjectedValue<ArrayType, KernelTracer>,
     maximum: &ProjectedValue<ArrayType, KernelTracer>,
-    axis: usize,
+    axes: &[usize],
     bits: Option<&ProjectedValue<ArrayType, KernelTracer>>,
 ) -> Result<(ProjectedValue<ArrayType, KernelTracer>, ProjectedValue<ArrayType, KernelTracer>), ProgramError> {
     let domain = value.domain();
@@ -943,12 +1037,22 @@ fn encode_combined(
     let multiplier = encoding.mul(&constant(1.0 / 6.0)?)?;
     let global = one.div(&encoding)?;
 
-    let mut blocked = shape.clone();
-    blocked[axis] /= 16;
-    blocked.insert(axis + 1, 16);
-    let peaks = value.abs()?.reshape(blocked.clone())?.reduce(&[axis + 1], ReductionKind::Max)?;
-    let mut scales_shape = shape.clone();
-    scales_shape[axis] /= 16;
+    // Each blocked axis splits into its blocks and the 16 elements of a block.
+    let (mut blocked, mut expanded, mut scales_shape, mut within) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (index, &extent) in shape.iter().enumerate() {
+        if axes.contains(&index) {
+            blocked.extend([extent / 16, 16]);
+            expanded.extend([extent / 16, 1]);
+            scales_shape.push(extent / 16);
+            within.push(blocked.len() - 1);
+        } else {
+            blocked.push(extent);
+            expanded.push(extent);
+            scales_shape.push(extent);
+        }
+    }
+
+    let peaks = value.abs()?.reshape(blocked.clone())?.reduce(&within, ReductionKind::Max)?;
     let scales = peaks
         .mul(&broadcast(&multiplier, &scales_shape)?)?
         .minimum(&domain.fill(&peaks.r#type(), 448.0f64)?)?
@@ -960,13 +1064,11 @@ fn encode_combined(
         .fill(&product.r#type(), 1.0f64)?
         .div(&product)?
         .minimum(&domain.fill(&product.r#type(), f64::from(f32::MAX))?)?;
-    let mut expanded = scales_shape.clone();
-    expanded.insert(axis + 1, 1);
     let factors = factors.reshape(expanded)?.broadcast_to(blocked)?.reshape(shape.clone())?;
     let ty = value.r#type().into_owned();
     let scaled = value.mul(&factors)?;
     let codes = match bits {
-        Some(bits) => round_with_samples(&scaled, bits, axis)?,
+        Some(bits) => round_with_samples(&scaled, bits, axes[0])?,
         None => scaled
             .maximum(&domain.fill(&ty, -6.0f64)?)?
             .minimum(&domain.fill(&ty, 6.0f64)?)?
@@ -1602,6 +1704,87 @@ mod tests {
     }
 
     #[test]
+    fn test_nvfp4_quantizer_with_transformer_engine_recipe_weights() -> Result<(), XlaError> {
+        let quantizer = Nvfp4Quantizer::new(Vec::new());
+        assert_eq!(quantizer.rhs_precision(BlockScaleFormat::nvfp4()), None);
+        let quantizer = quantizer.with_recipe(Nvfp4Recipe::TransformerEngine);
+        assert_eq!(quantizer.rhs_precision(BlockScaleFormat::nvfp4()), Some(DataType::BF16));
+        assert_eq!(quantizer.rhs_precision(BlockScaleFormat::mxfp4()), None);
+
+        let session = Session::builder().client(Platform::Cpu.client(None)?).build()?;
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("a", 2, MeshAxisType::Manual)?])?;
+        let partitioned = Sharding::new(
+            mesh,
+            vec![ShardingDimension::Replicated, ShardingDimension::Replicated, ShardingDimension::sharded(["a"])],
+        )?;
+        let weights = ArrayType::new_static(DataType::F32, [1, 128, 256]);
+        let types = [
+            weights.clone(),
+            ArrayType::new_static(DataType::BF16, [1, 128, 256]),
+            ArrayType::new_static(DataType::F32, [1, 128, 136]),
+            weights.with_sharding(partitioned)?,
+            ArrayType::new_static(DataType::F16, [1, 128, 256]),
+            ArrayType::scalar(DataType::F32),
+            RandomAlgorithm::ThreeFry.state_type(),
+        ];
+        StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
+            |_, _, arguments| {
+                let function = composite(move |arguments: Vec<Tracer>| {
+                    let [weights, matrix, partial, partitioned, half, scale, state]: [Tracer; 7] =
+                        arguments.try_into().unwrap();
+                    // Staging only requires a PTX image that is not empty.
+                    let ptx = b"// PTX".to_vec();
+                    let quantizer = Nvfp4Quantizer::new(ptx).with_recipe(Nvfp4Recipe::TransformerEngine);
+                    let format = BlockScaleFormat::nvfp4();
+                    let current = || BlockGlobalScale::Current { scale: &scale, maximum: &scale };
+
+                    // `f32` and `bf16` weights pack with either kind of global scale.
+                    let (elements, _, transposed) =
+                        quantizer.quantize_with_transpose(&weights, format, current())?.unwrap();
+                    assert_eq!(transposed.r#type().static_dimensions(), Some(vec![1, 256, 128]));
+                    let (_, scales) = quantizer
+                        .quantize(&matrix, format, &[1, 2], Some(BlockGlobalScale::Provided(&scale)), None)?
+                        .unwrap();
+                    assert_eq!(scales.r#type().static_dimensions(), Some(vec![1, 8, 16]));
+
+                    // Every other request of square tiles returns an error instead of using another recipe.
+                    let error = Err(TypeError::invalid(
+                        "`Nvfp4Recipe::TransformerEngine` packs square tiles only of `nvfp4` blocks of a replicated \
+                         `bf16` or `f32` matrix whose rows and columns are multiples of 16, with an `f32` global scale",
+                    )
+                    .into());
+                    for (input, format) in [
+                        (&partial, format),
+                        (&partitioned, format),
+                        (&half, format),
+                        (&weights, BlockScaleFormat::mxfp4()),
+                    ] {
+                        assert_eq!(quantizer.quantize_with_transpose(input, format, current()).map(|_| ()), error);
+                    }
+                    assert_eq!(quantizer.quantize(&weights, format, &[1, 2], None, None).map(|_| ()), error);
+                    assert_eq!(
+                        quantizer
+                            .quantize(&weights, format, &[1, 2], Some(current()), Some(&RandomState::new(state)))
+                            .map(|_| ()),
+                        Err(TypeError::invalid(
+                            "`Nvfp4Recipe::TransformerEngine` rounds stochastically only together with the Hadamard \
+                             transform",
+                        )
+                        .into()),
+                    );
+                    Ok(vec![elements])
+                });
+                let outputs = function.call(arguments.project_parameters::<ArrayType>()?)?;
+                Ok(outputs.into_iter().map(|output| output.into_value()).collect())
+            },
+            vec![],
+            types.into_iter().map(Type::from).collect(),
+            CompilationOptions::new(session.mesh([])?),
+        )?;
+        Ok(())
+    }
+
+    #[test]
     fn test_nvfp4_quantizer_fallback() {
         let matrix = ArrayType::new_static(DataType::F32, [1, 16, 32]);
         let scale = ArrayType::scalar(DataType::F32);
@@ -1793,6 +1976,145 @@ mod tests {
                 let mut inputs = inputs.clone();
                 inputs.push(Array::from_elements(RandomAlgorithm::ThreeFry.state_type(), &words).unwrap());
                 check_pack_launch(&session, &pack.definition, pack.custom_call(&ptx).unwrap(), inputs)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda-13")]
+    #[test]
+    fn test_pack_launch_with_transformer_engine_recipe_tiles() -> Result<(), XlaError> {
+        let Some((session, ptx)) = packing_session(Nvfp4Quantizer::SOURCE)? else { return Ok(()) };
+        let recipe = Nvfp4Recipe::TransformerEngine;
+
+        // Each input is packed with its own maximum and with a maximum 100 times smaller, which saturates the scales of
+        // the largest tiles. The zero matrix has a zero maximum.
+        let shapes = [(128, 128), (1152, 256), (256, 5376)];
+        let mut inputs = shapes.map(|(rows, columns)| combined_input(rows, columns)).to_vec();
+        inputs.extend(shapes.map(|(rows, columns)| spread_input(rows, columns)));
+        inputs.push(Array::from_elements(ArrayType::new_static(DataType::F32, [1, 128, 256]), &[0.0f32; 128 * 256])?);
+        for input in inputs {
+            let input = input.convert_element_type(DataType::F32)?;
+            let maximum = input.elements::<f32>()?.into_iter().fold(0.0f32, |maximum, value| maximum.max(value.abs()));
+            for maximum in [maximum, maximum / 100.0] {
+                let inputs = vec![input.clone(), Array::scalar(maximum)?];
+                let types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
+                for layout in [Layout::Tiles, Layout::TransposedTiles] {
+                    let pack = Pack::new(types.clone(), layout, recipe).unwrap().unwrap();
+                    check_pack_launch(&session, &pack.definition, pack.custom_call(&ptx).unwrap(), inputs.clone())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "cuda-13", feature = "transformer-engine"))]
+    #[test]
+    fn test_nvfp4_weights_with_transformer_engine_library() -> Result<(), XlaError> {
+        /// Returns the bytes of the square tiles of `weights` with the transpose and `Current` scales, followed by
+        /// those without the transpose and with the scale `provided`.
+        fn pack(
+            quantizer: &impl BlockQuantizer<Tracer>,
+            weights: &Tracer,
+            maximum: &Tracer,
+            scale: &Tracer,
+            provided: &Tracer,
+        ) -> Result<Vec<Tracer>, ProgramError> {
+            let format = BlockScaleFormat::nvfp4();
+            let bytes = |value: &Tracer| {
+                let shape = value.r#type().static_dimensions().unwrap();
+                value.reshape([1, shape[1], shape[2] / 2, 2])?.bitcast_element_type(DataType::U8)
+            };
+            let current = BlockGlobalScale::Current { scale, maximum };
+            let (elements, scales, transposed) = quantizer.quantize_with_transpose(weights, format, current)?.unwrap();
+            let mut outputs = vec![bytes(&elements)?, scales.bitcast_element_type(DataType::U8)?, bytes(&transposed)?];
+            let provided = Some(BlockGlobalScale::Provided(provided));
+            let (elements, scales) = quantizer.quantize(weights, format, &[1, 2], provided, None)?.unwrap();
+            outputs.extend([bytes(&elements)?, scales.bitcast_element_type(DataType::U8)?]);
+            Ok(outputs)
+        }
+
+        let Ok(library) = env::var("RYFT_TEST_TRANSFORMER_ENGINE_LIBRARY") else { return Ok(()) };
+        let Some((_, ptx)) = packing_session(Nvfp4Quantizer::SOURCE)? else { return Ok(()) };
+        let Some((_, client)) = cuda_client()? else { return Ok(()) };
+
+        // SAFETY: The environment names a trusted library, and this test submits only its own programs.
+        let extensions = unsafe {
+            RuntimeExtensions::new()
+                .with_provider(transformer_engine_runtime_provider(&library))?
+                .with_provider(runtime_provider())?
+        };
+        let session = Session::builder().client(client).runtime_extensions(extensions).build()?;
+
+        // Pseudorandom `f32` weights at the weight shapes of the benchmark and two smaller ones, and at the smaller
+        // shapes also `bf16` values whose exponents spread over up to 40 binades. Both quantizers pack each matrix in
+        // square tiles with and without the transpose, with its measured maximum and with a provided scale that
+        // saturates some tiles.
+        for (rows, columns) in [(128, 128), (1152, 384), (5376, 21504), (21504, 5376)] {
+            let mut state = 0x2545_f491u32;
+            let values = (0..rows * columns)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    ((state % 20_001) as f32 / 1000.0 - 10.0) * 0.003
+                })
+                .collect::<Vec<_>>();
+            let uniform = Array::from_elements(ArrayType::new_static(DataType::F32, [1, rows, columns]), &values)?;
+            let spread = (rows * columns <= 1152 * 384).then(|| spread_input(rows, columns));
+            for input in [Some(uniform), spread].into_iter().flatten() {
+                let matrix = input.r#type().into_owned();
+                let maximum = input
+                    .convert_element_type(DataType::BF16)?
+                    .convert_element_type(DataType::F32)?
+                    .elements::<f32>()?
+                    .into_iter()
+                    .fold(0.0f32, |maximum, value| maximum.max(value.abs()));
+                let scalar = ArrayType::scalar(DataType::F32);
+                let ptx = ptx.clone();
+                let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
+                    move |_, _, arguments| {
+                        let arguments = arguments.project_parameters::<ArrayType>()?;
+                        let ptx = ptx.clone();
+                        let function = composite(move |arguments: Vec<Tracer>| {
+                            let [weights, maximum, scale, provided]: [Tracer; 4] = arguments.try_into().unwrap();
+                            let ours = Nvfp4Quantizer::new(ptx.clone()).with_recipe(Nvfp4Recipe::TransformerEngine);
+                            let mut outputs = pack(&ours, &weights, &maximum, &scale, &provided)?;
+                            outputs.extend(pack(
+                                &TransformerEngineQuantizer::new(),
+                                &weights,
+                                &maximum,
+                                &scale,
+                                &provided,
+                            )?);
+                            Ok(outputs)
+                        });
+                        Ok(function.call(arguments)?.into_iter().map(|output| output.into_value()).collect())
+                    },
+                    vec![],
+                    [matrix.clone(), scalar.clone(), scalar.clone(), scalar.clone()].map(Type::from).to_vec(),
+                    CompilationOptions::new(session.mesh([])?),
+                )
+                .unwrap();
+                let executable = staged.lower(&session)?.compile(&session)?.into_executable();
+                let arguments = [
+                    input.clone(),
+                    Array::scalar(maximum)?,
+                    Array::scalar(maximum / 2688.0)?,
+                    Array::scalar(maximum / 2688.0 * 0.37)?,
+                ]
+                .into_iter()
+                .map(|argument| {
+                    let ty = argument.r#type().into_owned();
+                    Ok(XlaValue::Array(XlaArray::from_host_buffer(&session, ty, None, None, argument.storage_bytes())?))
+                })
+                .collect::<Result<Vec<_>, XlaError>>()?;
+                let outputs = executable
+                    .execute(&session, arguments)?
+                    .iter()
+                    .map(|output| output.as_array().unwrap().copy_to_host())
+                    .collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(outputs[..5], outputs[5..]);
             }
         }
         Ok(())

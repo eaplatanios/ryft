@@ -475,9 +475,12 @@ of the tile and of its transform. The second packs both orientations with tensor
 512 threads and most of the shared memory of a multiprocessor. The recipe contracts with cuBLASLt like the native
 recipe. It requires whole matrices whose dimensions are multiples of 128 and returns an error otherwise. For stochastic
 rounding, the two words of the state supply the seed and offset of the library's Philox generator, as for the
-Transformer Engine quantizer, and each block of 16 elements reads one Philox output at the position where the
-library draws it. Weights keep the nearest tile codes of the other recipes. For the library's weight bytes,
-use the [Transformer Engine quantizer](#nvfp4-quantization-with-transformer-engine).
+Transformer Engine quantizer, and each block of 16 elements reads one Philox output at the position where the library
+draws it. The recipe also packs weights in square tiles of 16 × 16 elements with the library's tile arithmetic, one
+block scale per tile and the same codes in both orientations. It rounds `f32` weights to `bf16` first and declares that
+precision, like the [Transformer Engine quantizer](#nvfp4-quantization-with-transformer-engine), so a projection that
+uses the recipe makes no library call. Blocks along the rows or columns of a matrix without its transform keep the
+nearest codes of the other recipes.
 
 The local weight encoder writes both orientations of each square tile and keeps a single scale per tile. With
 `parallel_block_scaled_dot`, devices agree on the global maximum before packing their local tiles. They gather
@@ -534,11 +537,12 @@ device matrices whose dimensions are multiples of 128. With `parallel_block_scal
 satisfy that requirement. Otherwise gather the weights before the product.
 
 The codes and block scales are those of the library and can differ from the portable and native recipes of
-`Nvfp4Quantizer`, and `Nvfp4Recipe::TransformerEngine` reproduces them for activations. For stochastic rounding, the two
-words of the state supply the seed and offset of the library's Philox generator. When calling the quantizer directly,
-the state may vary only on manual axes on which the matrix varies. Equal states replay equal codes within this recipe.
-The quantizer returns an error when the library cannot serve a request. Removing `with_quantizer` returns the projection
-to the portable implementation, and building without the feature removes the bridge.
+`Nvfp4Quantizer`, and `Nvfp4Recipe::TransformerEngine` reproduces them for activations, gradients and weights. For
+stochastic rounding, the two words of the state supply the seed and offset of the library's Philox generator. When
+calling the quantizer directly, the state may vary only on manual axes on which the matrix varies. Equal states replay
+equal codes within this recipe. The quantizer returns an error when the library cannot serve a request. Removing
+`with_quantizer` returns the projection to the portable implementation, and building without the feature removes the
+bridge.
 
 ## cuTile Compilation
 

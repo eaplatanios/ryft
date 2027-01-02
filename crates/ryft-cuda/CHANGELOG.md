@@ -15,7 +15,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the library. A tile maxima kernel reads the input once through tensor maps, and a paired packer computes the transform
   with tensor core products and stores 32 bytes per instruction. Stochastic rounding reads the state as the seed and
   offset of the library's Philox generator. The recipe contracts with cuBLASLt and returns an error for requests that
-  it cannot serve. Weights keep the tile codes of the other recipes.
+  it cannot serve. Weights are packed in square tiles with the library's tile arithmetic after rounding to `bf16`, and
+  the quantizer declares `bf16` as their precision.
 
 ### Changed
 

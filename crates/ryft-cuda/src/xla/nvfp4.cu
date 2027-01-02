@@ -1,7 +1,8 @@
 // Standard NVFP4 encoding of contiguous [1, M, N] matrices, with M and N positive multiples of 16.
 // Launch (ceil(N / 128), M / 16, 1) blocks of 256 threads for packing one orientation and 128 for
 // partial maxima and for packing both orientations. Each lane that packs one orientation encodes
-// four columns of two adjacent rows, low coordinate first.
+// four columns of two adjacent rows, low coordinate first. The square tiles of the combined-scale
+// recipe use the same launch.
 // The entry points of the combined-scale recipe at the end of the file describe their own launches.
 
 namespace {
@@ -158,18 +159,65 @@ __device__ __forceinline__ void store_transposed(
     reinterpret_cast<unsigned*>(elements)[word] = packed;
 }
 
-template<Blocks Layout, bool Stochastic>
+// Returns the factor by which the combined-scale recipe multiplies the elements of a square tile whose
+// maximum magnitude is `peak`, in a matrix whose maximum magnitude is `maximum`, and stores the tile's
+// E4M3 scale. The encoding factor 2688 / `maximum` is bounded by the largest float and is 1 when the
+// maximum or the factor is zero. The tile scale is the peak times the encoding factor and the float
+// nearest to 1/6. The element factor is the reciprocal of the product of the decoded tile scale and the
+// reciprocal of the encoding factor, bounded by the largest float.
+__device__ __forceinline__ float combined_factor(float peak, float maximum, Byte& code) {
+    const float largest = __uint_as_float(0x7f7fffffu);
+    float encoding = fminf(__fdiv_rn(2688.0f, maximum), largest);
+    if (maximum == 0.0f || encoding == 0.0f) encoding = 1.0f;
+    const float multiplier = __fmul_rn(encoding, 1.0f / 6.0f);
+    unsigned short pair;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %1;" : "=h"(pair) : "f"(__fmul_rn(peak, multiplier)));
+    code = Byte(pair);
+
+    float decoded;
+    asm("{ .reg .b32 pair; .reg .b16 lo, hi;\n"
+        "  cvt.rn.f16x2.e4m3x2 pair, %1;\n"
+        "  mov.b32 {lo, hi}, pair;\n"
+        "  cvt.f32.f16 %0, lo; }"
+        : "=f"(decoded) : "h"(pair));
+    return fminf(largest, __frcp_rn(__fmul_rn(decoded, __frcp_rn(encoding))));
+}
+
+// With `Combined`, square tiles follow the combined-scale recipe and `global_scale` points to the
+// maximum magnitude of the matrix instead of its global scale.
+template<Blocks Layout, bool Stochastic, bool Combined = false>
 __device__ __forceinline__ void encode(
     const float (&values)[4][2], const float* global_scale, const Counter* state, Byte* elements, Byte* block_scales,
     unsigned row, unsigned column, unsigned n, Byte* transposed_elements = nullptr
 ) {
+    static_assert(!Combined || (Layout == Blocks::Tiles && !Stochastic));
     const unsigned lane = threadIdx.x % 32;
     const Counter index = Counter(row) * n + column;
     float x[4], y[4], scale[4];
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        x[i] = __fdiv_rn(values[i][0], *global_scale);
-        y[i] = __fdiv_rn(values[i][1], *global_scale);
+        x[i] = Combined ? values[i][0] : __fdiv_rn(values[i][0], *global_scale);
+        y[i] = Combined ? values[i][1] : __fdiv_rn(values[i][1], *global_scale);
+    }
+
+    if constexpr (Combined) {
+        float peak = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) peak = fmaxf(peak, fmaxf(fabsf(x[i]), fabsf(y[i])));
+        Byte code;
+        const float factor = combined_factor(maximum<32>(peak), *global_scale, code);
+        if (lane == 0) block_scales[Counter(row / 16) * (n / 16) + column / 16] = code;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            x[i] = __fmul_rn(x[i], factor);
+            y[i] = __fmul_rn(y[i], factor);
+        }
+        const unsigned short low = nearest({x[0], x[1], x[2], x[3]});
+        const unsigned short high = nearest({y[0], y[1], y[2], y[3]});
+        *reinterpret_cast<unsigned short*>(elements + index / 2) = low;
+        *reinterpret_cast<unsigned short*>(elements + (index + n) / 2) = high;
+        if (transposed_elements != nullptr) store_transposed(transposed_elements, row, column, low, high);
+        return;
     }
 
     if constexpr (Layout == Blocks::Columns) {
@@ -231,7 +279,7 @@ __device__ __forceinline__ void encode(
     if (transposed_elements != nullptr) store_transposed(transposed_elements, row, column, low, high);
 }
 
-template<Blocks Layout, bool Stochastic>
+template<Blocks Layout, bool Stochastic, bool Combined = false>
 __device__ __forceinline__ void pack(
     const float* __restrict__ input, const float* global_scale, const Counter* state,
     Byte* __restrict__ elements, Byte* __restrict__ block_scales, unsigned n,
@@ -247,7 +295,9 @@ __device__ __forceinline__ void pack(
     const float4 a = *reinterpret_cast<const float4*>(input + index);
     const float4 b = *reinterpret_cast<const float4*>(input + index + n);
     const float values[4][2] = {{a.x, b.x}, {a.y, b.y}, {a.z, b.z}, {a.w, b.w}};
-    encode<Layout, Stochastic>(values, global_scale, state, elements, block_scales, row, column, n, transposed_elements);
+    encode<Layout, Stochastic, Combined>(
+        values, global_scale, state, elements, block_scales, row, column, n, transposed_elements
+    );
 }
 
 // Signed Hadamard transform of the 16 rows of one column. The butterflies proceed from the most
@@ -1101,6 +1151,19 @@ extern "C" __global__ void ryft_nvfp4_tiles_transposed(
     const float* input, const float* global_scale, Byte* elements, Byte* scales, Byte* transposed_elements, unsigned n
 ) {
     pack<Blocks::Tiles, false>(input, global_scale, nullptr, elements, scales, n, transposed_elements);
+}
+
+// The combined-scale recipe's square tiles, whose second argument is the maximum magnitude of the matrix.
+extern "C" __global__ void ryft_nvfp4_tiles_combined(
+    const float* input, const float* maximum, Byte* elements, Byte* scales, unsigned n
+) {
+    pack<Blocks::Tiles, false, true>(input, maximum, nullptr, elements, scales, n);
+}
+
+extern "C" __global__ void ryft_nvfp4_tiles_transposed_combined(
+    const float* input, const float* maximum, Byte* elements, Byte* scales, Byte* transposed_elements, unsigned n
+) {
+    pack<Blocks::Tiles, false, true>(input, maximum, nullptr, elements, scales, n, transposed_elements);
 }
 
 extern "C" __global__ void ryft_nvfp4_rows_stochastic(
