@@ -25,7 +25,7 @@ use std::error::Error;
 use ryft::kernels::{KernelDefinition, KernelOperation};
 use ryft::{
     Array, ArrayIrType, ArrayIrValue, ArrayType, CapturePlacementContext, ConvertElementType, DataType, NamedAxes,
-    ProgramError, ProjectedValue, StagingContext, Tracer, Typed, ValueProjection, kernel,
+    ProgramError, ProjectedValue, StagingContext, Tracer, Typed, kernel,
 };
 
 use super::workload::{self, Mask, ProductMemory, Workload};
@@ -449,50 +449,33 @@ where
         + NamedAxes
         + CapturePlacementContext,
 {
-    let context = query.value().context();
     let probability = weights(query, key, normalizer, mask)?;
     let rounded = probability.convert_element_type(DataType::BF16)?;
     let product = weighted_values::definition(&rounded.r#type(), &value.r#type()).map_err(ProgramError::custom)?;
-    let verified = product.verify().map_err(ProgramError::custom)?;
-    let pullback = verified.pullback(&[0, 1], &[0]).map_err(ProgramError::custom)?;
-    let inputs = [&rounded, value, numerator_cotangent].map(|tile| tile.value().clone());
     let [probability_cotangent, value_cotangent] =
-        pullback.inline_for_accumulation(context, &inputs)?.try_into().unwrap_or_else(|_| unreachable!());
+        product.inline_pullback_for_accumulation(&[&rounded, value], [0, 1], &[(0, numerator_cotangent)], &[])?;
 
     // The cotangent of the probabilities stays in `F32` until it has been multiplied by the unrounded probabilities.
     let scores = probabilities::definition(&query.r#type(), &key.r#type(), &normalizer.r#type(), &mask.r#type())
         .map_err(ProgramError::custom)?;
-    let verified = scores.verify().map_err(ProgramError::custom)?;
-    let pullback = verified.pullback_with_saved_outputs(&[0, 1], &[0, 1], &[0]).map_err(ProgramError::custom)?;
-    let inputs = [
-        query.value().clone(),
-        key.value().clone(),
-        normalizer.value().clone(),
-        mask.value().clone(),
-        probability.value().clone(),
-        probability_cotangent,
-        denominator_cotangent.value().clone(),
-    ];
-
-    let [query_cotangent, key_cotangent] =
-        pullback.inline_for_accumulation(context, &inputs)?.try_into().unwrap_or_else(|_| unreachable!());
-    Ok((query_cotangent.into_projected()?, key_cotangent.into_projected()?, value_cotangent.into_projected()?))
+    // Seed both the individual probabilities and their row sums. Reuse the probabilities computed above.
+    let [query_cotangent, key_cotangent] = scores.inline_pullback_for_accumulation(
+        &[query, key, normalizer, mask],
+        [0, 1],
+        &[(0, &probability_cotangent), (1, denominator_cotangent)],
+        &[(0, &probability)],
+    )?;
+    Ok((query_cotangent, key_cotangent, value_cotangent))
 }
 
 /// Inlines the pullback of `normalize`, and returns the cotangents of the sums and of the totals.
 fn row_gradients<C>(sums: &Tile<C>, totals: &Tile<C>, cotangent: &Tile<C>) -> Result<(Tile<C>, Tile<C>), ProgramError>
 where
-    C: StagingContext<Type = ArrayIrType, Constant = ArrayIrValue<Array>, Operation = KernelOperation>
-        + NamedAxes
-        + CapturePlacementContext,
+    C: StagingContext<Type = ArrayIrType, Constant = ArrayIrValue<Array>, Operation = KernelOperation>,
 {
     let quotient = normalize::definition(&sums.r#type(), &totals.r#type()).map_err(ProgramError::custom)?;
-    let verified = quotient.verify().map_err(ProgramError::custom)?;
-    let pullback = verified.pullback(&[0, 1], &[0]).map_err(ProgramError::custom)?;
-    let inputs = [sums, totals, cotangent].map(|tile| tile.value().clone());
-    let outputs = pullback.inline_for_accumulation(sums.value().context(), &inputs)?;
-    let [sums, totals] = outputs.try_into().unwrap_or_else(|_| unreachable!());
-    Ok((sums.into_projected()?, totals.into_projected()?))
+    let [sums, totals] = quotient.inline_pullback_for_accumulation(&[sums, totals], [0, 1], &[(0, cotangent)], &[])?;
+    Ok((sums, totals))
 }
 
 /// Returns the cotangents of the sums and of the totals of 128 rows, like [`row_gradients`] for a total of one.

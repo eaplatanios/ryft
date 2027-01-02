@@ -10,9 +10,9 @@ use ryft_core::{
     DifferentiationError, Dimension, EagerContext, EffectClass, ElementwiseDerivativeAlignment, Instruction,
     InterpretableOperation, MaybeZero, MemberTransposableOperation, Operation, OperationProvider,
     ParallelReduceOperation, PartialEvaluationOutput, PartialValue, Placeholder, ProgramBuilder, ProgramError,
-    ReduceOperation, ReductionKind, RegionRef, ResidualInputSource, ShardingDimension, Tracer, TracingContext,
-    TransposableOperation, TranspositionContext, TranspositionDriver, Type, Typed, TypedProgram, Value,
-    ValueProjection, ZeroOperation,
+    ProjectedValue, ReduceOperation, ReductionKind, RegionRef, ResidualInputSource, ShardingDimension, StagingContext,
+    Tracer, TracingContext, TransposableOperation, TranspositionContext, TranspositionDriver, Type, Typed,
+    TypedProgram, Value, ValueProjection, ZeroOperation,
 };
 
 use crate::authoring::KernelCallContext;
@@ -271,23 +271,7 @@ impl<Extension: KernelExtension> KernelTranspose<Extension> {
         C: Context<Type = ArrayIrType, Constant = ArrayIrValue<Array>, Operation = KernelOperation<E>>,
     {
         for definition in &self.definitions {
-            let call = definition.operation();
-            if !call.grid().axes().is_empty()
-                || !call.prefetch_types().is_empty()
-                || call.parameters().iter().any(|parameter| {
-                    parameter.access() == KernelParameterAccess::ReadWrite
-                        || parameter.mapping().boundary_policy() != BoundaryPolicy::InBounds
-                        || parameter.r#type().static_dimensions().as_deref() != Some(parameter.mapping().block_shape())
-                })
-                || definition.body().entry_region_ref().instructions_in_closure().any(|(_, instruction)| {
-                    !matches!(instruction.operation(), KernelOperation::Portable(_))
-                        || instruction.operation().effects().declares(EffectClass::OrderedAssertion)
-                })
-            {
-                return Err(ProgramError::UnsupportedOperation {
-                    message: "inlining a kernel transpose requires a single pure program over whole arrays".to_owned(),
-                });
-            }
+            definition.validate_inlining()?;
         }
 
         self.apply_with(
@@ -308,6 +292,125 @@ impl<Extension: KernelExtension> KernelTranspose<Extension> {
 }
 
 impl<Extension: KernelExtension> KernelDefinition<Extension> {
+    /// Derives this tile's pullback and inlines it in the kernel being traced. The returned cotangents follow
+    /// `input_indices` in order. As in [`KernelTranspose::inline_for_accumulation`], half-precision cotangents are
+    /// returned in `F32` so the caller can sum contributions from several tiles before rounding.
+    ///
+    /// # Parameters
+    ///
+    ///   - `primals`: All input tiles in call order. The first tile supplies the tracing context.
+    ///   - `input_indices`: Distinct input positions for which to return cotangents. An integer or Boolean tile
+    ///     can be a primal, but has no cotangent to select.
+    ///   - `seeds`: Distinct output positions paired with their cotangents. Unselected outputs contribute zero.
+    ///   - `saved_outputs`: Distinct output positions paired with values from this same forward evaluation.
+    ///     Saving an output avoids recomputing it and is independent of seeding it. An output may appear in both.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for missing primals, mismatched tile types or selections without a cotangent slot.
+    /// Propagates errors from [`Self::verify`],
+    /// [`VerifiedKernel::pullback_with_saved_outputs`](crate::VerifiedKernel::pullback_with_saved_outputs)
+    /// and [`KernelTranspose::inline_for_accumulation`]. Only pure kernels over whole arrays can be inlined.
+    pub fn inline_pullback_for_accumulation<C, E: KernelExtension, const N: usize>(
+        &self,
+        primals: &[&ProjectedValue<ArrayType, Tracer<C>>],
+        input_indices: [usize; N],
+        seeds: &[(usize, &ProjectedValue<ArrayType, Tracer<C>>)],
+        saved_outputs: &[(usize, &ProjectedValue<ArrayType, Tracer<C>>)],
+    ) -> Result<[ProjectedValue<ArrayType, Tracer<C>>; N], ProgramError>
+    where
+        C: StagingContext<Type = ArrayIrType, Constant = ArrayIrValue<Array>, Operation = KernelOperation<E>>,
+    {
+        let first = primals.first().ok_or_else(|| ProgramError::InvalidArgument {
+            message: "inlining a pullback requires at least one primal tile".to_owned(),
+        })?;
+        let verified = self.verify().map_err(ProgramError::custom)?;
+        self.validate_inlining()?;
+        let call = self.operation();
+        let inputs = call.parameter_input_types().collect::<Vec<_>>();
+        let outputs = call.parameter_output_types().collect::<Vec<_>>();
+        check_count!("input", primals, inputs.len(), ProgramError);
+        let output_indices = seeds.iter().map(|&(index, _)| index).collect::<Vec<_>>();
+        let saved_indices = saved_outputs.iter().map(|&(index, _)| index).collect::<Vec<_>>();
+        let pullback = verified
+            .pullback_with_saved_outputs(&input_indices, &output_indices, &saved_indices)
+            .map_err(ProgramError::custom)?;
+
+        // The pullback validates the indices but omits zero spaces. Here each selection must have its own slot.
+        let cotangent = |role: &str, index: usize, primal: &ArrayType| {
+            let cotangent = primal.cotangent().map_err(ProgramError::custom)?;
+            if cotangent.is_zero_space() {
+                return Err(ProgramError::InvalidArgument {
+                    message: format!("kernel {role} {index} has no cotangent"),
+                });
+            }
+            Ok(cotangent)
+        };
+
+        for index in input_indices {
+            cotangent("input", index, inputs[index])?;
+        }
+
+        // Check even unused arguments, including when an empty selection generates no transpose body.
+        let mut arguments = Vec::with_capacity(primals.len() + saved_outputs.len() + seeds.len());
+        let mut push = |role: &str, index, tile: &ProjectedValue<ArrayType, Tracer<C>>, expected: &ArrayType| {
+            if !expected.is_refined_by(&tile.r#type()) {
+                return Err(ProgramError::InvalidArgument {
+                    message: format!(
+                        "expected {} {} to have type `{}`, got `{}`",
+                        role,
+                        index,
+                        expected,
+                        tile.r#type()
+                    ),
+                });
+            }
+            arguments.push(tile.value().clone());
+            Ok(())
+        };
+
+        for (index, tile) in primals.iter().enumerate() {
+            push("input", index, tile, inputs[index])?;
+        }
+
+        for &(index, tile) in saved_outputs {
+            push("saved output", index, tile, outputs[index])?;
+        }
+
+        for &(index, tile) in seeds {
+            let expected = cotangent("output", index, outputs[index])?;
+            push("seed for output", index, tile, &expected)?;
+        }
+
+        let cotangents = pullback.inline_for_accumulation(first.value().context(), &arguments)?;
+        let tiles = cotangents.into_iter().map(ValueProjection::into_projected).collect::<Result<Vec<_>, _>>()?;
+        tiles
+            .try_into()
+            .map_err(|tiles: Vec<_>| ProgramError::InvalidOutputCount { expected: N, actual: tiles.len() })
+    }
+
+    /// Checks the original kernel as well as each generated transpose, which may have different windows.
+    fn validate_inlining(&self) -> Result<(), ProgramError> {
+        let call = self.operation();
+        if !call.grid().axes().is_empty()
+            || !call.prefetch_types().is_empty()
+            || call.parameters().iter().any(|parameter| {
+                parameter.access() == KernelParameterAccess::ReadWrite
+                    || parameter.mapping().boundary_policy() != BoundaryPolicy::InBounds
+                    || parameter.r#type().static_dimensions().as_deref() != Some(parameter.mapping().block_shape())
+            })
+            || self.body().entry_region_ref().instructions_in_closure().any(|(_, instruction)| {
+                !matches!(instruction.operation(), KernelOperation::Portable(_))
+                    || instruction.operation().effects().declares(EffectClass::OrderedAssertion)
+            })
+        {
+            return Err(ProgramError::UnsupportedOperation {
+                message: "inlining a kernel transpose requires a single pure program over whole arrays".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     /// Transposes this definition as described in [`VerifiedKernel::transpose`](crate::VerifiedKernel::transpose). The
     /// caller must establish the requirements of [`VerifiedKernel::pushforward`](crate::VerifiedKernel::pushforward) on
     /// the parameters, the effects and the grid.
@@ -1282,8 +1385,24 @@ mod tests {
     use crate::grids::GridExecution::{Parallel, Sequential};
     use crate::initialization::DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS;
     use crate::memory::ScratchOperation;
+    use crate::transforms::tests::scalar_copy_definition;
 
     use super::*;
+
+    /// Returns a one-element matrix product with half-precision operands and a single-precision result.
+    fn half_product_definition() -> KernelDefinition {
+        #[kernel(crate = "crate")]
+        fn product(
+            #[input(data_type = BF16, rank = 2)] x: &Array,
+            #[input(data_type = BF16, rank = 2)] y: &Array,
+            #[output(data_type = F32, shape = [1, 1])] z: &mut Array,
+        ) {
+            z.store(x.load().dot::<f32>(y.load(), cotangent = bf16));
+        }
+
+        let tile = ArrayType::new_static(DataType::BF16, [1, 1]);
+        product::definition(&tile, &tile).unwrap()
+    }
 
     /// Returns a kernel that multiplies the elements of `x` with a weight.
     fn weighted_definition(count: usize) -> KernelDefinition {
@@ -1540,21 +1659,12 @@ mod tests {
 
     #[test]
     fn test_kernel_transpose_inline_for_accumulation() {
-        #[kernel(crate = "crate")]
-        fn product(
-            #[input(data_type = BF16, rank = 2)] x: &Array,
-            #[input(data_type = BF16, rank = 2)] y: &Array,
-            #[output(data_type = F32, shape = [1, 1])] z: &mut Array,
-        ) {
-            z.store(x.load().dot::<f32>(y.load(), cotangent = bf16));
-        }
-
         let context = EagerContext::<ArrayIrValue<Array>, KernelOperation>::new();
         let matrix = |value: f32| Array::matrix(1, 1, vec![value]).unwrap();
         let half = |value| matrix(value).converted_to(DataType::BF16).unwrap();
         let x = half(1.);
         let y = half(1.0078125);
-        let definition = product::definition(&x.r#type(), &y.r#type()).unwrap();
+        let definition = half_product_definition();
         let transpose = definition.verify().unwrap().pullback(&[0], &[0]).unwrap();
 
         // The seed rounds to 1 + 2^-7 in both cases. Only the wide result preserves the 2^-14 term of its square.
@@ -1596,6 +1706,174 @@ mod tests {
                 if error.to_string().contains("input types do not match its logical signature"),
         ));
         assert_eq!(definition.verify().unwrap().pullback(&[], &[0]).unwrap().interpret(vec![], 6), Ok(vec![]));
+    }
+
+    #[test]
+    fn test_kernel_definition_inline_pullback_for_accumulation() {
+        let definition = half_product_definition();
+        let mut types = definition.operation().input_types();
+        types.extend(definition.operation().output_types());
+        let (_, program) = TracingContext::<ArrayIrValue<Array>, KernelOperation>::trace(
+            |inputs: Vec<Tracer<_>>| {
+                let [x, y, seed] = inputs.try_into().unwrap();
+                let (x, y, seed) = (x.into_projected()?, y.into_projected()?, seed.into_projected()?);
+                let [dy, dx] = definition.inline_pullback_for_accumulation(&[&x, &y], [1, 0], &[(0, &seed)], &[])?;
+                Ok((Tracer::from_projected(dy), Tracer::from_projected(dx)))
+            },
+            types,
+        )
+        .unwrap();
+
+        // The seed rounds to BF16 before the products. Both cotangents retain their F32 precision.
+        let matrix = |value: f32| Array::matrix(1, 1, vec![value]).unwrap();
+        let x = matrix(2.).converted_to(DataType::BF16).unwrap();
+        let y = matrix(1.0078125).converted_to(DataType::BF16).unwrap();
+        let inputs = vec![x, y, matrix(1.008)].into_iter().map(ArrayIrValue::Array).collect();
+        assert_eq!(
+            program.interpret(inputs),
+            Ok((ArrayIrValue::Array(matrix(2. * 1.0078125)), ArrayIrValue::Array(matrix(1.0078125 * 1.0078125)))),
+        );
+    }
+
+    #[test]
+    fn test_kernel_definition_inline_pullback_for_accumulation_saved_outputs() {
+        #[kernel(crate = "crate")]
+        fn weighted(
+            #[input(data_type = F32, rank = 0)] x: &Array,
+            #[input(data_type = F32, rank = 0)] y: &Array,
+            #[output(data_type = F32, shape = [])] weight: &mut Array,
+            #[output(data_type = F32, shape = [])] product: &mut Array,
+        ) {
+            let w = x.load().exp();
+            weight.store(w);
+            product.store(w * y.load());
+        }
+
+        let scalar = ArrayType::scalar(DataType::F32);
+        let definition = weighted::definition(&scalar, &scalar).unwrap();
+        let (_, program) = TracingContext::<ArrayIrValue<Array>, KernelOperation>::trace(
+            |inputs: Vec<Tracer<_>>| {
+                let tiles = inputs.into_iter().map(ValueProjection::into_projected).collect::<Result<Vec<_>, _>>()?;
+                let [x, y, weight, dw, dp] = tiles.try_into().unwrap();
+                let [dx, dy] = definition.inline_pullback_for_accumulation(
+                    &[&x, &y],
+                    [0, 1],
+                    &[(1, &dp), (0, &dw)],
+                    &[(0, &weight)],
+                )?;
+                Ok((Tracer::from_projected(dx), Tracer::from_projected(dy)))
+            },
+            vec![ArrayIrType::Array(scalar); 5],
+        )
+        .unwrap();
+
+        // The weight has a seed of its own and its saved value replaces the exponential in the pullback.
+        assert!(!program.instructions().iter().any(|instruction| matches!(
+            instruction.operation(),
+            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Exp(_))),
+        )));
+
+        // At x = 0, dx = exp(x) * (dw + y * dp) and dy = exp(x) * dp.
+        let scalar = |value: f32| ArrayIrValue::Array(Array::scalar(value).unwrap());
+        let inputs = [0., 3., 1., 7., 5.].map(scalar).to_vec();
+        assert_eq!(program.interpret(inputs), Ok((scalar(22.), scalar(5.))));
+    }
+
+    #[test]
+    fn test_kernel_definition_inline_pullback_for_accumulation_invalid_selections() {
+        let definition = half_product_definition();
+        let context = TracingContext::<ArrayIrValue<Array>, KernelOperation>::new();
+        let x = context.input(ArrayType::new_static(DataType::BF16, [1, 1]).into()).into_projected().unwrap();
+        let z = context.input(ArrayType::new_static(DataType::F32, [1, 1]).into()).into_projected().unwrap();
+        let primals = [&x, &x];
+        let seed = [(0, &z)];
+        assert!(matches!(definition.inline_pullback_for_accumulation(&primals, [], &seed, &[]), Ok([])));
+
+        let invalid = |selection: &str| {
+            ProgramError::custom(KernelTransformError::Unsupported {
+                message: format!("invalid or repeated kernel differentiation {selection}"),
+            })
+        };
+        assert_eq!(
+            definition.inline_pullback_for_accumulation(&primals, [2], &seed, &[]).unwrap_err(),
+            invalid("input 2")
+        );
+        assert_eq!(
+            definition.inline_pullback_for_accumulation(&primals, [1, 1], &seed, &[]).unwrap_err(),
+            invalid("input 1")
+        );
+        assert_eq!(
+            definition.inline_pullback_for_accumulation(&primals, [0], &[(1, &z)], &[]).unwrap_err(),
+            invalid("output 1")
+        );
+        assert_eq!(
+            definition.inline_pullback_for_accumulation(&primals, [0], &[(0, &z); 2], &[]).unwrap_err(),
+            invalid("output 0")
+        );
+        assert_eq!(
+            definition.inline_pullback_for_accumulation(&primals, [0], &seed, &[(1, &z)]).unwrap_err(),
+            invalid("saved output 1")
+        );
+        assert_eq!(
+            definition.inline_pullback_for_accumulation(&primals, [0], &seed, &[(0, &z); 2]).unwrap_err(),
+            invalid("saved output 0")
+        );
+
+        let copy = scalar_copy_definition();
+        let i = context.input(ArrayType::scalar(DataType::I32).into()).into_projected().unwrap();
+        assert!(matches!(
+            copy.inline_pullback_for_accumulation(&[&i], [0], &[], &[]),
+            Err(ProgramError::InvalidArgument { message }) if message == "kernel input 0 has no cotangent",
+        ));
+        assert!(matches!(
+            copy.inline_pullback_for_accumulation(&[&i], [], &[(0, &i)], &[]),
+            Err(ProgramError::InvalidArgument { message }) if message == "kernel output 0 has no cotangent",
+        ));
+    }
+
+    #[test]
+    fn test_kernel_definition_inline_pullback_for_accumulation_invalid_tiles() {
+        let definition = half_product_definition();
+        let context = TracingContext::<ArrayIrValue<Array>, KernelOperation>::new();
+        let x = context.input(ArrayType::new_static(DataType::BF16, [1, 1]).into()).into_projected().unwrap();
+        let z = context.input(ArrayType::new_static(DataType::F32, [1, 1]).into()).into_projected().unwrap();
+        let scalar = context.input(ArrayType::scalar(DataType::F32).into()).into_projected().unwrap();
+        let seed = [(0, &z)];
+        assert!(matches!(
+            definition.inline_pullback_for_accumulation(&[], [0], &seed, &[]),
+            Err(ProgramError::InvalidArgument { message })
+                if message == "inlining a pullback requires at least one primal tile",
+        ));
+        assert!(matches!(
+            definition.inline_pullback_for_accumulation(&[&x], [0], &seed, &[]),
+            Err(ProgramError::InvalidInputCount { expected: 2, actual: 1 }),
+        ));
+        assert!(matches!(
+            definition.inline_pullback_for_accumulation(&[&x, &z], [0], &seed, &[]),
+            Err(ProgramError::InvalidArgument { message })
+                if message == "expected input 1 to have type `bf16[1, 1]`, got `f32[1, 1]`",
+        ));
+        assert!(matches!(
+            definition.inline_pullback_for_accumulation(&[&x, &x], [0], &seed, &[(0, &scalar)]),
+            Err(ProgramError::InvalidArgument { message })
+                if message == "expected saved output 0 to have type `f32[1, 1]`, got `f32[]`",
+        ));
+        assert!(matches!(
+            definition.inline_pullback_for_accumulation(&[&x, &x], [0], &[(0, &x)], &[]),
+            Err(ProgramError::InvalidArgument { message })
+                if message == "expected seed for output 0 to have type `f32[1, 1]`, got `bf16[1, 1]`",
+        ));
+        assert!(matches!(
+            definition.inline_pullback_for_accumulation(&[&x, &x], [], &[(0, &scalar)], &[]),
+            Err(ProgramError::InvalidArgument { message })
+                if message == "expected seed for output 0 to have type `f32[1, 1]`, got `f32[]`",
+        ));
+        let vector = context.input(ArrayType::new_static(DataType::F32, [2]).into()).into_projected().unwrap();
+        assert!(matches!(
+            weighted_definition(2).inline_pullback_for_accumulation(&[&scalar, &vector], [1], &[(0, &vector)], &[]),
+            Err(ProgramError::UnsupportedOperation { message })
+                if message == "inlining a kernel transpose requires a single pure program over whole arrays",
+        ));
     }
 
     #[test]

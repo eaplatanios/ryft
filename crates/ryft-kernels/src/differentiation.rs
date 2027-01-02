@@ -36,6 +36,11 @@
 //! [`VerifiedKernel::pullback_with_saved_outputs`] can take them as additional inputs. The substitution happens after
 //! the JVP so the tangent computation still accounts for how those values depend on the inputs.
 //!
+//! When an enclosing kernel visits the tiles itself, use [`KernelDefinition::inline_pullback_for_accumulation`] to
+//! differentiate one whole tile at a time. For example, the pullback of a weighted sum returns cotangents for both the
+//! weights and the values. The caller can pass the first directly to the pullback of the kernel that computes the
+//! weights and accumulate the second across visits.
+//!
 //! # Bodies as Programs over Values
 //!
 //! A kernel body stores its results through references, whereas a derivative rule needs to know which values its
