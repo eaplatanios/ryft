@@ -6,6 +6,9 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::ops::Range;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::{self, Builder};
 
 use serde_json::to_vec;
 use sha2::{Digest, Sha256};
@@ -448,7 +451,8 @@ impl ShardedCheckpoint {
     }
 
     /// Writes local tiles directly when possible. For arrays that need assembly, assigns whole chunks to processes in
-    /// round-robin order. Finishes the writer before reporting success.
+    /// round-robin order. Without memory limits, the [additional writers](ShardWriter::additional_writers) of the format
+    /// write several tiles at once. Finishes all writers before reporting success.
     fn write_tiles(
         &self,
         handler: &XlaArrayHandler,
@@ -460,41 +464,95 @@ impl ShardedCheckpoint {
         let context = reader.directory.context();
         let process = multiprocessing.process_index();
         let mut owners = multiprocessing.participants().cycle();
+        let mut tiles = Vec::new();
         for (index, array) in self.arrays.iter().enumerate() {
             if writer.chunk_shape(index).is_some_and(|shape| !self.aligned(index, shape)) {
                 write_chunks(context, writer.as_mut(), reader, index, chunk_byte_size, process, &mut owners)?;
                 continue;
             }
 
-            // The writer can allocate its encoding buffers while the current download is still live.
-            let limit = MemoryBudget::Write.capacity(context).saturating_sub(writer.write_scratch_bytes(index));
-            let chunk_byte_size = chunk_byte_size.min(limit);
-            let width = ArrayAddressing::element_byte_width_for_data_type(array.data_type());
-            for tile in &self.tiles[array.name()].1 {
-                if tile.local.is_none() {
-                    continue;
-                }
-
-                tile.read(context, handler, array, 0..tile.source.len(), chunk_byte_size, |mut start, mut bytes| {
-                    validate_chunk(array.data_type(), bytes)?;
-
-                    // A transfer can span rows of a column shard. At each block boundary, skip the other writers'
-                    // columns before resuming in the next row.
-                    while !bytes.is_empty() {
-                        context.validate_not_canceled()?;
-                        let offset = tile.global_offset(array.shape(), width, start);
-                        let count = bytes.len().min(tile.block_bytes - start % tile.block_bytes);
-                        writer.write_at(index, offset as u64, &bytes[..count])?;
-                        bytes = &bytes[count..];
-                        start += count;
-                    }
-
-                    Ok(())
-                })?;
-            }
+            tiles.extend(
+                self.tiles[array.name()].1.iter().filter(|tile| tile.local.is_some()).map(|tile| (index, tile)),
+            );
         }
 
-        writer.finish()
+        // Each thread needs its own buffers, so a save with memory limits uses only one.
+        let has_limits = [MemoryBudget::Write, MemoryBudget::Download]
+            .iter()
+            .any(|budget| budget.limit(context) != usize::MAX);
+        let mut additional_writers =
+            if has_limits || tiles.len() < 2 { Vec::new() } else { writer.additional_writers()? };
+        additional_writers.truncate(tiles.len().saturating_sub(1));
+
+        // A tile covers whole chunks, so that no two threads write to the same one.
+        let next = AtomicUsize::new(0);
+        let failure = OnceLock::new();
+        let write_all = |writer: &mut dyn ShardWriter| {
+            while failure.get().is_none()
+                && let Some(&(index, tile)) = tiles.get(next.fetch_add(1, Ordering::Relaxed))
+            {
+                self.write_tile(context, handler, chunk_byte_size, writer, index, tile)?;
+            }
+            Ok(())
+        };
+
+        thread::scope(|scope| {
+            let (write_all, failure) = (&write_all, &failure);
+            for mut writer in additional_writers {
+                let run = move || {
+                    if let Err(error) = write_all(writer.as_mut()).and_then(|()| writer.finish()) {
+                        failure.get_or_init(|| error);
+                    }
+                };
+
+                // The other writers take over the tiles of a thread that does not start.
+                if Builder::new().name("ryft-checkpoint-tile-write".to_string()).spawn_scoped(scope, run).is_err() {
+                    break;
+                }
+            }
+
+            if let Err(error) = write_all(writer.as_mut()) {
+                failure.get_or_init(|| error);
+            }
+        });
+
+        match failure.into_inner() {
+            Some(error) => Err(error),
+            None => writer.finish(),
+        }
+    }
+
+    /// Streams a local tile of the array at `index` to `writer`.
+    fn write_tile(
+        &self,
+        context: &TransferContext,
+        handler: &XlaArrayHandler,
+        chunk_byte_size: usize,
+        writer: &mut dyn ShardWriter,
+        index: usize,
+        tile: &Tile,
+    ) -> Result<(), CheckpointError> {
+        // The writer can allocate its encoding buffers while the current download is still live.
+        let array = &self.arrays[index];
+        let limit = MemoryBudget::Write.capacity(context).saturating_sub(writer.write_scratch_bytes(index));
+        let chunk_byte_size = chunk_byte_size.min(limit);
+        let width = ArrayAddressing::element_byte_width_for_data_type(array.data_type());
+        tile.read(context, handler, array, 0..tile.source.len(), chunk_byte_size, |mut start, mut bytes| {
+            validate_chunk(array.data_type(), bytes)?;
+
+            // A transfer can span rows of a column shard. At each block boundary, skip the other writers' columns before
+            // resuming in the next row.
+            while !bytes.is_empty() {
+                context.validate_not_canceled()?;
+                let offset = tile.global_offset(array.shape(), width, start);
+                let count = bytes.len().min(tile.block_bytes - start % tile.block_bytes);
+                writer.write_at(index, offset as u64, &bytes[..count])?;
+                bytes = &bytes[count..];
+                start += count;
+            }
+
+            Ok(())
+        })
     }
 }
 
@@ -1055,8 +1113,8 @@ fn read_tile(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::mpsc::sync_channel;
+    use std::sync::mpsc::{SyncSender, sync_channel};
+    use std::sync::{Arc, Barrier};
     use std::thread;
     use std::time::Duration;
 
@@ -1833,6 +1891,88 @@ mod tests {
         assert!(checkpoint.aligned(0, &[8, 8]));
         assert!(checkpoint.aligned(0, &[1, 2]));
         assert!(!checkpoint.aligned(0, &[2, 2]));
+    }
+
+    #[test]
+    fn test_sharded_checkpoint_write_tiles() {
+        /// Writer whose first write waits until `barrier` releases all writers together.
+        struct TestWriter {
+            /// Shared by this writer and its additional writer.
+            barrier: Arc<Barrier>,
+
+            /// Receives the index and the bytes of each write.
+            writes: SyncSender<(usize, Vec<u8>)>,
+
+            /// Whether the writes of the additional writer fail.
+            is_failing: bool,
+
+            /// Whether this is the additional writer.
+            is_additional: bool,
+        }
+
+        impl ShardWriter for TestWriter {
+            fn additional_writers(&self) -> Result<Vec<Box<dyn ShardWriter + Send>>, CheckpointError> {
+                let (barrier, writes) = (self.barrier.clone(), self.writes.clone());
+                let writer = Self { barrier, writes, is_failing: self.is_failing, is_additional: true };
+                Ok(vec![Box::new(writer)])
+            }
+
+            fn write_at(&mut self, index: usize, offset: u64, bytes: &[u8]) -> Result<(), CheckpointError> {
+                assert_eq!(offset, 0);
+                self.barrier.wait();
+                if self.is_failing && self.is_additional {
+                    return Err(CheckpointError::InvalidArgument { message: "the disk is full".to_string() });
+                }
+                self.writes.send((index, bytes.to_vec())).unwrap();
+                Ok(())
+            }
+
+            fn finish(self: Box<Self>) -> Result<(), CheckpointError> {
+                Ok(())
+            }
+        }
+
+        let session = Session::builder().platform(Platform::Cpu).build().unwrap();
+        let mesh = session.mesh([MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let handler = XlaArrayHandler::new(&session, mesh);
+        let tile = |index: u8| Tile {
+            file: format!("{index}-0-0"),
+            owner: 0,
+            local: Some(TileSource::Host(vec![index; 2])),
+            slice: vec![Range { start: 0, end: 2 }],
+            source: 0..2,
+            block_bytes: 2,
+        };
+        let checkpoint = ShardedCheckpoint {
+            arrays: vec![
+                ArrayDescriptor::new("a", DataType::U8, [2], 0..2),
+                ArrayDescriptor::new("b", DataType::U8, [2], 2..4),
+            ],
+            tiles: HashMap::from([("a".to_string(), (0, vec![tile(0)])), ("b".to_string(), (1, vec![tile(1)]))]),
+        };
+        let write = |writer_count, is_failing, limits: MemoryLimits| {
+            let (writes, receiver) = sync_channel(2);
+            let writer =
+                TestWriter { barrier: Arc::new(Barrier::new(writer_count)), writes, is_failing, is_additional: false };
+            let directory = FileSystemPath::local("step").with_context(&limits.into());
+            let reader = TileReader { checkpoint: &checkpoint, directory: &directory, handler: None };
+            let result =
+                checkpoint.write_tiles(&handler, 64, Box::new(writer), &MultiprocessingOptions::default(), &reader);
+            let mut writes = receiver.try_iter().collect::<Vec<_>>();
+            writes.sort();
+            (result, writes)
+        };
+
+        // Neither write returns before the other one starts, so this only finishes if two threads write at once.
+        let expected = vec![(0, vec![0, 0]), (1, vec![1, 1])];
+        assert_eq!(write(2, false, MemoryLimits::new()), (Ok(()), expected.clone()));
+
+        // The failure of another thread must reach the caller.
+        let error = CheckpointError::InvalidArgument { message: "the disk is full".to_string() };
+        assert_eq!(write(2, true, MemoryLimits::new()).0, Err(error));
+
+        // With a memory limit, the calling thread writes everything.
+        assert_eq!(write(1, true, MemoryLimits::new().with_write_bytes(64)), (Ok(()), expected));
     }
 
     #[test]

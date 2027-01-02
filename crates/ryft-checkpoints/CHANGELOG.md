@@ -14,6 +14,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 - Added `Checkpointer::save_checkpointables_async_with`, which prepares named values for a background save only after
   the checkpointer accepts the step. It is the counterpart of `Checkpointer::save_async_with` for several values.
+- Added `ShardWriter::additional_writers`, which lets a format write several chunks at once during a distributed save.
+
+### Changed
+
+- Distributed saves in the `ZarrFormat` to an object store now upload up to `ZarrFormat::write_concurrency` shards at
+  once in each process, unless the context has memory limits. `ZarrCheckpoint` also fetches up to 16 chunks of an array
+  at once from such a store.
 
 ## [0.0.3] - 2027-01-01
 

@@ -223,6 +223,18 @@ pub trait ShardWriter {
         0
     }
 
+    /// Returns more writers for the same arrays, so that the caller can write several chunks at once. Each of them can
+    /// run on another thread and needs its own call of [`Self::finish`]. All ranges of one chunk must go to the same
+    /// writer. The default returns no writers, so this one has to write all chunks.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CheckpointError`] if preparing a writer fails.
+    #[inline]
+    fn additional_writers(&self) -> Result<Vec<Box<dyn ShardWriter + Send>>, CheckpointError> {
+        Ok(Vec::new())
+    }
+
     /// Writes `bytes` in little-endian, row-major order. The byte `offset` starts at zero for each array `index` and
     /// excludes file headers and chunk padding.
     ///
