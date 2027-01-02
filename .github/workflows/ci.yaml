@@ -91,6 +91,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/check_xla_cpu.sh
 
+      - name: Add 8 GiB of Swap for Mosaic Compilation
+        if: ${{ matrix.group == 'Mosaic and Triton' }}
+        shell: bash
+        run: |
+          # Compiling the Mosaic test binary can exhaust the hosted runner's RAM and swap even with one Cargo job.
+          swapfile=$(sudo mktemp /ryft-swap.XXXXXXXX)
+          sudo dd if=/dev/zero of="$swapfile" bs=8M count=1024 status=none
+          sudo mkswap "$swapfile"
+          sudo swapon "$swapfile"
+          swapon --show
+
       - name: Run Rust Tests
         shell: bash
         env:
