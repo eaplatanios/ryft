@@ -618,6 +618,9 @@ mod tests {
     use ryft::cuda::kernels::ptx::Target;
     use ryft::{ArrayType, kernel};
 
+    use crate::definitions::{self, Derivation};
+    use crate::graph::Kernel;
+
     use super::super::describe;
     use super::*;
 
@@ -836,5 +839,29 @@ mod tests {
             let comparisons = program.text().lines().filter(|line| line.contains("setp.ge.f32"));
             assert!(comparisons.map(|line| line.contains(threshold)).eq([true]));
         }
+    }
+
+    // The complete pass must use the caller's shift threshold, even when the workload and all shapes are unchanged.
+    #[test]
+    fn test_forward_bindings_schedule_in_pass() {
+        let workload = Workload::new(512, 8, 2, 128).unwrap();
+        let queries = ArrayType::new_static(DataType::BF16, [512, 1024]);
+        let keys = ArrayType::new_static(DataType::BF16, [512, 256]);
+        let forward = altered_forward::definition::<7, 1>(&queries, &keys, &keys).unwrap();
+        let statistics = definitions::statistics(&workload, Derivation::Derived).unwrap();
+        let backward = definitions::backward(&workload, Derivation::Derived).unwrap();
+        let pass = workload
+            .lower(
+                forward.verify().unwrap(),
+                statistics.verify().unwrap(),
+                backward.verify().unwrap(),
+                Exponentials::Hardware,
+            )
+            .unwrap();
+        let (stage, program) = pass.programs().next().unwrap();
+        assert_eq!(stage, Kernel::Forward);
+        let ptx = program.emit(None).unwrap();
+        let comparisons = ptx.text().lines().filter(|line| line.contains("setp.ge.f32"));
+        assert!(comparisons.map(|line| line.contains("0fc0800000")).eq([true]));
     }
 }

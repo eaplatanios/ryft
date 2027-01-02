@@ -8,9 +8,10 @@
 //!                 └─ derived ──────▶ definition with derived cotangents ─────┴▶ bindings ──┘
 //! ```
 //!
-//! [`Compiler`] implements the contract of all Ryft kernel compilers for the definitions, and it is the only way from a
-//! definition to an image. It rejects a definition that the selected schedule does not implement, and no other formulas
-//! take its place. The handwritten formulas have no definition, so each of their kernels is an ordinary [`Program`].
+//! [`Formulas::lower`] is the caller. It chooses the definitions and passes them to [`Workload::lower`]. The latter
+//! checks and schedules the whole pass without an assembler. Inspect [`LoweredPass::programs`] and assemble those
+//! same programs with [`LoweredPass::assemble`]. [`Compiler`] also implements [`KernelCompiler`] for an individual
+//! definition. Both paths use [`Options::lower`] and reject unsupported definitions without a fallback.
 //!
 //! The suffix `+exact` of a definition turns off the approximation that [`Exponentials`] describes.
 //!
@@ -28,16 +29,18 @@ use std::str::FromStr;
 use ryft::cuda::kernels::ptx::{
     self, AssembledKernel, Assembler, PTX_LANGUAGE_SHA256, Program, Target, VerifiedProgram,
 };
+#[cfg(test)]
+use ryft::kernels::KernelDefinition;
 use ryft::kernels::{
     KERNEL_ANALYSIS_SHA256, KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelCompilerReport,
-    KernelDefinition, KernelSchedule, KernelSetting, VerifiedKernel,
+    KernelSchedule, KernelSetting, VerifiedKernel,
 };
 use ryft_macros::sources_sha256;
 
 use super::bindings::{BackwardBindings, ConversionBindings, Exponentials, ForwardBindings, StatisticsBindings};
 use super::dataflow::{Result, mismatch};
 use super::definitions::{self, Derivation};
-use super::graph::Kernel;
+use super::graph::{Kernel, LoweredPass};
 use super::postprocess::{self, KEY_ARRAYS, QUERY_ARRAYS};
 use super::workload::{ProductMemory, Workload};
 use super::{backward, backward_registers, forward, forward_registers, preprocess};
@@ -84,6 +87,20 @@ pub(super) enum Formulas {
 }
 
 impl Formulas {
+    /// Chooses the example's formulas before handing the three verified definitions to the schedules.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of deriving, verifying or lowering any stage.
+    pub(super) fn lower(self, workload: Workload) -> std::result::Result<LoweredPass, Box<dyn Error>> {
+        let Self::Definitions { derivation, exponentials } = self else { return Ok(workload.handwritten()?) };
+        let sequence = workload.single_sequence();
+        let forward = definitions::forward(&sequence)?;
+        let statistics = definitions::statistics(&sequence, derivation)?;
+        let backward = definitions::backward(&sequence, derivation)?;
+        Ok(workload.lower(forward.verify()?, statistics.verify()?, backward.verify()?, exponentials)?)
+    }
+
     /// Returns the portable definition of a kernel and the options that compile it, or [`None`] for a kernel that is
     /// written directly with [`ryft::cuda::kernels::ptx`]. The definitions of the forward pass and of the conversions
     /// do not depend on the [`Derivation`]. The results of the row statistics only fit to the backward kernel with the
@@ -92,7 +109,8 @@ impl Formulas {
     /// # Errors
     ///
     /// Returns an error if the derivation fails.
-    pub(super) fn definition(
+    #[cfg(test)]
+    fn definition(
         self,
         kernel: Kernel,
         workload: &Workload,
@@ -164,6 +182,11 @@ pub(super) struct Options {
 }
 
 impl Options {
+    /// Selects the schedule of one stage of the pass.
+    pub(super) fn new(kernel: Kernel, workload: Workload, exponentials: Exponentials) -> Self {
+        Self { kernel, workload, exponentials }
+    }
+
     /// Matches a definition with the schedule, and traces and checks the PTX kernel. This needs no assembler.
     ///
     /// The definition describes one sequence, and the kernel computes it for each sequence of the workload.
@@ -214,6 +237,16 @@ impl<'o> Compiler<'o> {
     /// Creates a compiler.
     pub(super) fn new(assembler: &'o Assembler) -> Self {
         Self { assembler }
+    }
+
+    /// Assembles an already checked program with the grid of its stage.
+    pub(super) fn assemble(
+        &self,
+        program: &VerifiedProgram,
+        kernel: Kernel,
+        workload: &Workload,
+    ) -> Result<AssembledKernel> {
+        self.assembler.assemble(program, kernel.grid(workload)).map_err(compilation_error)
     }
 }
 
@@ -272,7 +305,7 @@ impl KernelCompiler for Compiler<'_> {
         _schedule: &KernelSchedule,
     ) -> Result<AssembledKernel> {
         let program = options.lower(*kernel, *target)?;
-        self.assembler.assemble(&program, options.kernel.grid(&options.workload)).map_err(compilation_error)
+        self.assemble(&program, options.kernel, &options.workload)
     }
 }
 
@@ -291,7 +324,11 @@ mod tests {
 
     /// Returns the PTX of a kernel with the formulas of the given name.
     fn ptx(kernel: Kernel, workload: &Workload, formulas: &str) -> String {
-        let program = kernel.verify(workload, formulas.parse().unwrap()).unwrap();
+        let formulas = formulas.parse::<Formulas>().unwrap();
+        let program = match formulas.definition(kernel, workload).unwrap() {
+            Some((definition, options)) => options.lower(definition.verify().unwrap(), workload.target()).unwrap(),
+            None => kernel.verify(workload).unwrap(),
+        };
         program.emit(None).unwrap().text().to_string()
     }
 

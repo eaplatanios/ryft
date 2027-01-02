@@ -87,6 +87,30 @@
 //! - `device` provides the context, stream and memory that a framework normally owns. Other PTX examples share it.
 //! - `benchmark` replays the graph and exchanges files with other implementations.
 //!
+//! # Lowering Your Own Definitions
+//!
+//! Start in [`compiler::Formulas::lower`]. The caller chooses the three portable definitions. For example, these
+//! lines lower a causal pass for the DGX Spark and inspect the programs before assembly.
+//!
+//! ```rust,ignore
+//! use bindings::Exponentials;
+//! use definitions::Derivation;
+//!
+//! let workload = Workload::for_target(Target::Sm121, 2048, 32, 8, 128)?;
+//! let forward = definitions::forward(&workload)?;
+//! let statistics = definitions::statistics(&workload, Derivation::Derived)?;
+//! let backward = definitions::backward(&workload, Derivation::Derived)?;
+//! let pass = workload.lower(forward.verify()?, statistics.verify()?, backward.verify()?, Exponentials::Polynomial)?;
+//! for (stage, program) in pass.programs() {
+//!     println!("{stage:?} uses {} threads", program.resources().threads());
+//! }
+//! ```
+//!
+//! Change the shift threshold in `attend` from `-8.0f32` to `-4.0f32` and inspect the `setp.ge.f32` instruction on
+//! B200. The comparison constant changes from `0fc1000000` to `0fc0800000`. A change to the order of the tiles that
+//! the schedule cannot implement returns an error identifying the stage and target. The schedule checks how data
+//! moves through the pass. Check your derivatives numerically whenever you change the formulas.
+//!
 //! # Running the Example
 //!
 //! ```bash
@@ -361,25 +385,28 @@ fn run() -> Result<(), Box<dyn Error>> {
         (None, Err(_)) => Target::Sm100a,
     };
 
-    let workloads = [2048, 8192, 32768].map(|tokens| Workload::for_target(target, tokens, 32, 8, 128));
-    let workloads = workloads.into_iter().collect::<Result<Vec<_>, _>>()?;
     let folder = env::var_os("PTX").map(PathBuf::from);
-
-    for workload in &workloads {
-        let (tokens, pack_factor) = (workload.tokens(), workload.pack_factor());
+    let inspect = |tokens| -> Result<_, Box<dyn Error>> {
+        let workload = Workload::for_target(target, tokens, 32, 8, 128)?;
+        let pack_factor = workload.pack_factor();
         println!("{tokens} tokens for {target}, query heads for each row head: {pack_factor}");
-        for kernel in Kernel::all(workload).iter().copied() {
-            let program = kernel.verify(workload, protocol.formulas())?;
-            print_resources(kernel, workload, &program)?;
+        let (pass, duration) = protocol.trace(workload)?;
+        for (kernel, program) in pass.programs() {
+            print_resources(kernel, &workload, program);
             if let Some(folder) = &folder {
-                write_ptx(folder, workload, &program)?;
+                write_ptx(folder, &workload, program)?;
             }
         }
-    }
+        Ok((pass, duration))
+    };
+
+    let shortest = inspect(2048)?;
+    inspect(8192)?;
+    inspect(32768)?;
 
     match device {
         Ok(device) if device.target()? == target => {
-            benchmark::run_synthetic(&device, workloads[0], &Assembler::from_env(), protocol)
+            benchmark::run_synthetic(&device, shortest, &Assembler::from_env(), protocol)
         }
         Ok(_) => {
             println!("The graph did not run because the kernels are for another GPU");
@@ -404,7 +431,7 @@ fn parse_target(name: &str) -> Result<Target, String> {
 }
 
 /// Prints what the launch of a checked kernel provides.
-fn print_resources(kernel: Kernel, workload: &Workload, program: &VerifiedProgram) -> Result<(), Box<dyn Error>> {
+fn print_resources(kernel: Kernel, workload: &Workload, program: &VerifiedProgram) {
     let (resources, [columns, rows, _]) = (program.resources(), kernel.grid(workload));
     println!(
         "  {:<32} {:>3} x {:<2} blocks, {} per cluster, {} threads, {:>6} bytes of shared memory, PTX {}",
@@ -414,10 +441,8 @@ fn print_resources(kernel: Kernel, workload: &Workload, program: &VerifiedProgra
         resources.blocks_per_cluster(),
         resources.threads(),
         resources.shared_bytes(),
-        program.emit(None)?.version(),
+        program.ptx_version(),
     );
-
-    Ok(())
 }
 
 /// Writes the PTX of a kernel to `<name>-<tokens>.ptx`. The comment behind a line names the Rust call that recorded it.
@@ -441,7 +466,6 @@ fn write_ptx(folder: &Path, workload: &Workload, program: &VerifiedProgram) -> R
 mod tests {
     use ryft::cuda::{CudaKernelArgument, CudaKernelLaunch, CudaKernelLauncher, CudaVersion};
 
-    use super::compiler::Formulas;
     use super::workload::{Array, Arrays};
     use super::*;
 
@@ -476,7 +500,7 @@ mod tests {
         inputs: &[(Array, Vec<u8>)],
         results: [Array; N],
     ) -> Result<[Vec<u8>; N], Box<dyn Error>> {
-        let image = kernel.assemble(&workload, Formulas::Handwritten, &Assembler::from_env())?;
+        let image = Assembler::from_env().assemble(&kernel.verify(&workload)?, kernel.grid(&workload))?;
         assert_eq!((image.usage().spill_store_bytes(), image.usage().spill_load_bytes()), (0, 0));
 
         let device = Device::new()?;

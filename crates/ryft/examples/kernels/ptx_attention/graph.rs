@@ -4,14 +4,37 @@
 //! of the keys and values nor the one that converts them.
 
 use std::error::Error;
+use std::fmt::{Display, Formatter};
 
-use ryft::cuda::kernels::ptx::{AssembledKernel, Assembler, Program, VerifiedProgram};
+use ryft::cuda::kernels::ptx::{self, AssembledKernel, Assembler, Program, Target, VerifiedProgram};
 use ryft::cuda::{CudaKernelArgument, CudaKernelGraph, CudaKernelLaunch, CudaKernelLauncher, CudaStream, CudaVersion};
-use ryft::kernels::KernelSchedule;
+use ryft::kernels::VerifiedKernel;
 
-use super::compiler::{Compiler, Formulas};
+use super::bindings::Exponentials;
+use super::compiler::{Compiler, Options};
+use super::definitions;
 use super::workload::{Arrays, ProductMemory, Workload};
 use super::{backward, backward_registers, forward, forward_registers, postprocess, preprocess};
+
+/// Stage that failed to lower, together with the original binding or verification error.
+#[derive(Debug)]
+pub(super) struct LoweringError {
+    kernel: Kernel,
+    target: Target,
+    source: Box<dyn Error>,
+}
+
+impl Display for LoweringError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "cannot lower `{:?}` for `{}`: {}", self.kernel, self.target, self.source)
+    }
+}
+
+impl Error for LoweringError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
 
 /// Kernel with its own image. [`Kernel::all`] tells which of them a workload needs. The graph launches
 /// [`Self::PostprocessKeyValue`] twice.
@@ -53,40 +76,9 @@ impl Kernel {
         }
     }
 
-    /// Traces the kernel for one workload and checks it for the GPU of the workload. This needs no assembler.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the program is invalid or if the kernel does not implement the definition that `formulas`
-    /// selects.
-    pub(super) fn verify(self, workload: &Workload, formulas: Formulas) -> Result<VerifiedProgram, Box<dyn Error>> {
-        match formulas.definition(self, workload)? {
-            Some((definition, options)) => Ok(options.lower(definition.verify()?, workload.target())?),
-            None => Ok(self.program(workload)?.verify(workload.target())?),
-        }
-    }
-
-    /// Assembles the kernel for one workload.
-    ///
-    /// # Errors
-    ///
-    /// Returns the errors of [`Self::verify`] and [`Assembler::assemble`].
-    pub(super) fn assemble(
-        self,
-        workload: &Workload,
-        formulas: Formulas,
-        assembler: &Assembler,
-    ) -> Result<AssembledKernel, Box<dyn Error>> {
-        match formulas.definition(self, workload)? {
-            Some((definition, options)) => {
-                let (compiler, schedule) = (Compiler::new(assembler), KernelSchedule::new());
-                Ok(definition.verify()?.compile(&compiler, &workload.target(), &options, &schedule)?)
-            }
-            None => {
-                let program = self.program(workload)?.verify(workload.target())?;
-                Ok(assembler.assemble(&program, self.grid(workload))?)
-            }
-        }
+    /// Checks the direct PTX implementation of this stage, including the zero kernel shared by both paths.
+    pub(super) fn verify(self, workload: &Workload) -> Result<VerifiedProgram, ptx::Error> {
+        self.program(workload)?.verify(workload.target())
     }
 
     /// Returns the number of blocks along each axis of the grid.
@@ -136,7 +128,7 @@ impl Kernel {
     }
 
     /// Traces the kernel that is written directly with [`ryft::cuda::kernels::ptx`].
-    fn program(self, workload: &Workload) -> Result<Program, ryft::cuda::kernels::ptx::Error> {
+    fn program(self, workload: &Workload) -> Result<Program, ptx::Error> {
         match (self, workload.product_memory()) {
             (Self::Forward, ProductMemory::TensorMemory) => forward::program(workload),
             (Self::Forward, ProductMemory::Registers) => forward_registers::program(workload),
@@ -150,6 +142,92 @@ impl Kernel {
     }
 }
 
+impl Workload {
+    /// Lowers three portable definitions into a complete forward and backward pass without requiring CUDA.
+    ///
+    /// Each definition describes one sequence. All three must match this workload's mask, packing, parameter roles
+    /// and tile order. The statistics must pass dO through unchanged because backward reads dO directly. The caller
+    /// remains responsible for the mathematics, including the sign of the row sum and the base of the normalizer.
+    /// The schedule supplies the zeroing and conversion kernels for the accumulators that it uses.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first definition or PTX verification error. An unsupported definition never selects handwritten
+    /// attention.
+    pub(super) fn lower(
+        self,
+        forward: VerifiedKernel<'_>,
+        statistics: VerifiedKernel<'_>,
+        backward: VerifiedKernel<'_>,
+        exponentials: Exponentials,
+    ) -> Result<LoweredPass, LoweringError> {
+        LoweredPass::new(self, |kernel| {
+            let conversion;
+            let definition = match kernel {
+                Kernel::Forward => forward,
+                Kernel::Zero => return Ok(kernel.verify(&self)?),
+                Kernel::Preprocess => statistics,
+                Kernel::Backward => backward,
+                Kernel::PostprocessQuery | Kernel::PostprocessKeyValue => {
+                    let arrays = if kernel == Kernel::PostprocessQuery {
+                        postprocess::QUERY_ARRAYS
+                    } else {
+                        postprocess::KEY_ARRAYS
+                    };
+                    conversion = definitions::conversion(&self.single_sequence(), arrays)?;
+                    conversion.verify()?
+                }
+            };
+            Ok(Options::new(kernel, self, exponentials).lower(definition, self.target())?)
+        })
+    }
+
+    /// Checks the direct PTX implementation for comparison with the portable definitions.
+    pub(super) fn handwritten(self) -> Result<LoweredPass, LoweringError> {
+        LoweredPass::new(self, |kernel| Ok(kernel.verify(&self)?))
+    }
+}
+
+/// Verified programs of a complete pass. They own their instructions and no longer borrow the definitions.
+pub(super) struct LoweredPass {
+    workload: Workload,
+    programs: Vec<VerifiedProgram>,
+}
+
+impl LoweredPass {
+    fn new(
+        workload: Workload,
+        lower: impl Fn(Kernel) -> Result<VerifiedProgram, Box<dyn Error>>,
+    ) -> Result<Self, LoweringError> {
+        let programs = Kernel::all(&workload)
+            .iter()
+            .map(|&kernel| lower(kernel).map_err(|source| LoweringError { kernel, target: workload.target(), source }))
+            .collect::<Result<_, _>>()?;
+        Ok(Self { workload, programs })
+    }
+
+    /// Returns the shapes and target used for all programs in this pass.
+    pub(super) fn workload(&self) -> Workload {
+        self.workload
+    }
+
+    /// Returns one program per image in first-launch order. The key and value conversions share an image.
+    pub(super) fn programs(&self) -> impl Iterator<Item = (Kernel, &VerifiedProgram)> {
+        Kernel::all(&self.workload).iter().copied().zip(&self.programs)
+    }
+
+    /// Assembles exactly the programs returned by [`Self::programs`] with their original grids.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first assembly error.
+    pub(super) fn assemble(&self, assembler: &Assembler) -> Result<Kernels, Box<dyn Error>> {
+        let compiler = Compiler::new(assembler);
+        let images = self.programs().map(|(kernel, program)| compiler.assemble(program, kernel, &self.workload));
+        Ok(Kernels { workload: self.workload, images: images.collect::<Result<_, _>>()? })
+    }
+}
+
 /// Assembled kernels of one workload.
 pub(super) struct Kernels {
     /// Workload whose shapes the images contain.
@@ -160,23 +238,6 @@ pub(super) struct Kernels {
 }
 
 impl Kernels {
-    /// Assembles every kernel.
-    ///
-    /// # Errors
-    ///
-    /// Returns the errors of [`Kernel::assemble`].
-    pub(super) fn assemble(
-        workload: Workload,
-        formulas: Formulas,
-        assembler: &Assembler,
-    ) -> Result<Self, Box<dyn Error>> {
-        let images = Kernel::all(&workload)
-            .iter()
-            .map(|kernel| kernel.assemble(&workload, formulas, assembler))
-            .collect::<Result<_, _>>()?;
-        Ok(Self { workload, images })
-    }
-
     /// Returns the kernels with their images in the order of their first launch.
     pub(super) fn images(&self) -> impl Iterator<Item = (Kernel, &AssembledKernel)> {
         Kernel::all(&self.workload).iter().copied().zip(&self.images)
@@ -212,9 +273,11 @@ impl Kernels {
 mod tests {
     use std::array::from_fn;
 
-    use ryft::cuda::kernels::ptx::Target;
+    use ryft::kernels::KernelCompilationError;
 
     use super::super::benchmark::synthetic;
+    use super::super::compiler::Formulas;
+    use super::super::definitions::Derivation;
     use super::super::device::Device;
     use super::super::tests::widen;
     use super::super::workload::{Array, CHANNELS, HEADS_PER_GROUP, Mask};
@@ -354,7 +417,13 @@ mod tests {
             [1, 2, 4].into_iter().flat_map(|pack_factor| FORMULAS.map(|formulas| (pack_factor, formulas)))
         {
             let workload = workload.with_pack_factor(pack_factor).unwrap();
-            let kernels = Kernels::assemble(workload, formulas.parse().unwrap(), &Assembler::from_env()).unwrap();
+            let kernels = formulas
+                .parse::<Formulas>()
+                .unwrap()
+                .lower(workload)
+                .unwrap()
+                .assemble(&Assembler::from_env())
+                .unwrap();
             for image in &kernels.images {
                 assert_eq!((image.usage().spill_store_bytes(), image.usage().spill_load_bytes()), (0, 0));
             }
@@ -414,7 +483,7 @@ mod tests {
         for tokens in [2048, 8192, 32768] {
             let workload = Workload::new(tokens, 32, 8, 128).unwrap();
             let resources = Kernel::all(&workload).iter().map(|kernel| {
-                let program = kernel.verify(&workload, Formulas::Handwritten).unwrap();
+                let program = kernel.verify(&workload).unwrap();
                 let resources = program.resources();
                 assert_eq!(resources.local_bytes(), 0);
                 let name = program.signature().name().to_string();
@@ -439,7 +508,7 @@ mod tests {
         for tokens in [64, 2048, 8192, 32768] {
             let workload = Workload::for_target(Target::Sm121, tokens, 32, 8, 128).unwrap();
             let resources = Kernel::all(&workload).iter().map(|kernel| {
-                let program = kernel.verify(&workload, Formulas::Handwritten).unwrap();
+                let program = kernel.verify(&workload).unwrap();
                 let resources = program.resources();
                 assert_eq!((resources.blocks_per_cluster(), resources.local_bytes()), (1, 0));
                 (program.signature().name().to_string(), resources.threads(), resources.shared_bytes())
@@ -452,6 +521,68 @@ mod tests {
                     ("attention_backward".to_string(), 256, 99328),
                     ("attention_postprocess_query".to_string(), 128, 32768),
                 ],
+            );
+        }
+    }
+
+    #[test]
+    fn test_workload_lower() {
+        let spark = Workload::for_target(Target::Sm121, 2048, 32, 8, 128).unwrap();
+        let b200 = Workload::new(512, 8, 2, 128).unwrap();
+        for workload in [spark, b200, b200.with_pack_factor(1).unwrap(), b200.with_lengths(2).unwrap()] {
+            let sequence = workload.single_sequence();
+            let forward = definitions::forward(&sequence).unwrap();
+            let statistics = definitions::statistics(&sequence, Derivation::Derived).unwrap();
+            let backward = definitions::backward(&sequence, Derivation::Derived).unwrap();
+            let pass = workload
+                .lower(
+                    forward.verify().unwrap(),
+                    statistics.verify().unwrap(),
+                    backward.verify().unwrap(),
+                    Exponentials::Polynomial,
+                )
+                .unwrap();
+
+            assert_eq!(pass.workload(), workload);
+            let stages = pass.programs().map(|(kernel, _)| kernel).collect::<Vec<_>>();
+            assert_eq!(stages, Kernel::all(&workload));
+            let explicit =
+                Formulas::Definitions { derivation: Derivation::Explicit, exponentials: Exponentials::Polynomial };
+            let reference = explicit.lower(workload).unwrap();
+            for ((kernel, program), (other, expected)) in pass.programs().zip(reference.programs()) {
+                assert_eq!(kernel, other);
+                assert_eq!(program.target(), workload.target());
+                assert_eq!(program.resources(), expected.resources());
+                let actual = program.emit(None).unwrap();
+                let expected = expected.emit(None).unwrap();
+                assert!(actual.text() == expected.text(), "{kernel:?} differs for {workload:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_workload_lower_incompatible_definitions() {
+        let workload = Workload::new(512, 8, 2, 128).unwrap();
+        let forward = definitions::forward(&workload).unwrap();
+        let statistics = definitions::statistics(&workload, Derivation::Derived).unwrap();
+        let backward = definitions::backward(&workload, Derivation::Derived).unwrap();
+        let [f, s, b] = [&forward, &statistics, &backward].map(|definition| definition.verify().unwrap());
+
+        // Each argument is a valid definition on its own. Substituting one into a different stage must fail there.
+        for ([forward, statistics, backward], stage, grid) in [
+            ([s, s, b], Kernel::Forward, "the extents [2, 4, 2]"),
+            ([f, b, b], Kernel::Preprocess, "the extents [4, 8]"),
+            ([f, s, f], Kernel::Backward, "the extents [2, 2, 2]"),
+        ] {
+            let error = workload.lower(forward, statistics, backward, Exponentials::Polynomial).err().unwrap();
+            assert_eq!(error.kernel, stage);
+            assert_eq!(error.target, Target::Sm100a);
+            assert!(
+                matches!(
+                    error.source.downcast_ref::<KernelCompilationError<ptx::Error>>(),
+                    Some(KernelCompilationError::Unsupported { operation: "grid", capability, .. }) if capability == grid
+                ),
+                "{error}"
             );
         }
     }
@@ -480,7 +611,13 @@ mod tests {
 
     /// Runs the complete pass and compares its results with attention in `f64`.
     fn check_graph(device: &Device, workload: Workload, formulas: &str) {
-        let kernels = Kernels::assemble(workload, formulas.parse().unwrap(), &Assembler::from_env()).unwrap();
+        let kernels = formulas
+            .parse::<Formulas>()
+            .unwrap()
+            .lower(workload)
+            .unwrap()
+            .assemble(&Assembler::from_env())
+            .unwrap();
         for (kernel, image) in kernels.images() {
             assert_eq!((image.usage().spill_store_bytes(), image.usage().spill_load_bytes()), (0, 0), "{kernel:?}");
         }

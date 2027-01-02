@@ -27,7 +27,7 @@
 //! | Name           | Step                                                                             |
 //! | -------------- | -------------------------------------------------------------------------------- |
 //! | `trace`        | Records and checks all kernels and converts them to PTX                          |
-//! | `compile`      | Does the same again and assembles the results, so `ptxas` takes the difference   |
+//! | `compile`      | Includes `trace` and assembly of those same programs by `ptxas`                  |
 //! | `load`         | Loads all images on the GPU for the first time, as a launch without a graph does |
 //! | `graph`        | Records the graph, which loads its own copy of the images                        |
 //! | `first_replay` | Replays the graph for the first time                                             |
@@ -89,7 +89,7 @@ use sha2::{Digest, Sha256};
 
 use super::compiler::Formulas;
 use super::device::Device;
-use super::graph::{Kernel, Kernels};
+use super::graph::{Kernel, LoweredPass};
 use super::preprocess::{ZERO_BLOCK_BYTES, ZERO_KERNEL};
 use super::workload::{Array, Arrays, CHANNELS, HEADS_PER_GROUP, Mask, Workload};
 
@@ -131,9 +131,15 @@ impl Protocol {
         Self::new(calls.as_deref(), warm_up.as_deref(), formulas.as_deref())
     }
 
-    /// Returns the origin of the formulas.
-    pub(super) fn formulas(self) -> Formulas {
-        self.formulas
+    /// Measures tracing and PTX emission separately from assembly. Keep the checked programs for both inspection
+    /// and replay so that the graph uses exactly the formulas that the caller inspected.
+    pub(super) fn trace(self, workload: Workload) -> Result<(LoweredPass, Duration), Box<dyn Error>> {
+        let start = Instant::now();
+        let pass = self.formulas.lower(workload)?;
+        for (_, program) in pass.programs() {
+            program.emit(None)?;
+        }
+        Ok((pass, start.elapsed()))
     }
 
     /// Parses the values of `CALLS`, `WARM_UP` and `FORMULAS`.
@@ -157,12 +163,13 @@ impl Protocol {
 /// Returns an error if a kernel does not assemble or if the driver fails.
 pub(super) fn run_synthetic(
     device: &Device,
-    workload: Workload,
+    traced: (LoweredPass, Duration),
     assembler: &Assembler,
     protocol: Protocol,
 ) -> Result<(), Box<dyn Error>> {
+    let workload = traced.0.workload();
     let inputs = INPUTS.map(|(array, _)| (array, synthetic(workload.size_bytes(array) / 2, array as u32)));
-    let (mut times, _) = replay(device, workload, assembler, protocol, &inputs)?;
+    let (mut times, _) = replay(device, traced, assembler, protocol, &inputs)?;
     times.sort_by(f64::total_cmp);
     let (tokens, median) = (workload.tokens(), (times[(times.len() - 1) / 2] + times[times.len() / 2]) / 2.0);
     println!("{} tokens, {} formulas: median {:.3} ms of {} replays", tokens, protocol.formulas, median, times.len());
@@ -211,7 +218,7 @@ pub(super) fn run_case(
         inputs.push((array, bytes));
     }
 
-    let (times, outputs) = replay(device, workload, assembler, protocol, &inputs)?;
+    let (times, outputs) = replay(device, protocol.trace(workload)?, assembler, protocol, &inputs)?;
     println!("HOST {times:?}");
     if Kernel::all(&workload).contains(&Kernel::Zero) {
         println!("ZERO {ZERO_KERNEL} {ZERO_BLOCK_BYTES}");
@@ -234,22 +241,18 @@ pub(super) fn run_case(
 /// Returns an error if a kernel does not assemble or if the driver fails.
 fn replay(
     device: &Device,
-    workload: Workload,
+    traced: (LoweredPass, Duration),
     assembler: &Assembler,
     protocol: Protocol,
     inputs: &[(Array, Vec<u8>)],
 ) -> Result<(Vec<f64>, Vec<Vec<u8>>), Box<dyn Error>> {
     let milliseconds = |start: Instant| start.elapsed().as_secs_f64() * 1e3;
+    let (pass, duration) = traced;
+    let workload = pass.workload();
+    let trace = duration.as_secs_f64() * 1e3;
     let start = Instant::now();
-    for kernel in Kernel::all(&workload) {
-        kernel.verify(&workload, protocol.formulas)?.emit(None)?;
-    }
-
-    let trace = milliseconds(start);
-
-    let start = Instant::now();
-    let kernels = Kernels::assemble(workload, protocol.formulas, assembler)?;
-    let compile = milliseconds(start);
+    let kernels = pass.assemble(assembler)?;
+    let compile = trace + milliseconds(start);
     println!("FORMULAS {}", protocol.formulas);
 
     for (kernel, image) in kernels.images() {
