@@ -238,7 +238,8 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///     compiled independently. The callable builds this definition from the argument types with sharding removed,
 ///     because each kernel program runs on one device. The call itself retains the placement of its arguments.
 ///   - The same module provides `name::prepare` to [customize a call](#customizing-a-call) and `name::specialize`
-///     to reuse the same definition and argument checks across calls.
+///     to reuse the same definition and argument checks across calls. A kernel for a single tile can also
+///     [inline its pullback](#inlining-a-tile-pullback) in an enclosing trace.
 ///
 /// A kernel with a [symbolic grid](#symbolic-grids), a [target-specific operation family](#target-specific-operations)
 /// or a peer binding generates only the definition module. To share part of a computation across kernels, call a
@@ -345,6 +346,29 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// needs separate inputs and outputs, supported portable operations and only local array effects. Specialize scalar
 /// prefetch values first. Wrap the ordinary function in `ryft::composite` to supply a derivative or batching rule. A
 /// symbolic grid or an explicit operation family generates only the definition module.
+///
+/// # Inlining a Tile Pullback
+///
+/// For a portable kernel with at least one `input`, separate `output` parameters and no grid, output `tile`, `prefetch`
+/// or `inout`, the module provides `inline_pullback_for_accumulation`. Use it in a [Rust helper](#rust-helpers) that
+/// receives projected tiles. For example, given the input tiles of `add` above and a cotangent for its output, request
+/// the two input cotangents in reverse order.
+///
+/// ```rust,ignore
+/// let [d_right, d_left] = add::inline_pullback_for_accumulation(
+///     &[left, right], [1, 0], &[(0, d_sum)], &[],
+/// )?;
+/// ```
+///
+/// The first argument lists the primal tiles in declaration order. Its length is checked at compile time. The helper
+/// infers the physical definition from their types and calls `KernelDefinition::inline_pullback_for_accumulation` with
+/// the original tiles. Pair each seeded output index with its cotangent in the third argument. The fourth takes output
+/// indices paired with saved values from this same evaluation. An output may be both saved and seeded.
+///
+/// The kernel must be pure and operate on whole tiles. Each selected input and seeded output must have a cotangent.
+/// The enclosing kernel chooses how to accumulate contributions, with `BF16` and `F16` cotangents returned in `F32`.
+/// For generic kernels, supply the declared parameters followed by three placeholders for the tracing context,
+/// operation family and result count (e.g., `product::inline_pullback_for_accumulation::<f32, 4, _, _, _>`).
 ///
 /// # Scheduling a Verified Kernel
 ///

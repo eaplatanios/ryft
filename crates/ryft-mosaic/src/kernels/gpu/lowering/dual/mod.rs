@@ -1405,7 +1405,7 @@ mod tests {
     }
 
     /// Store 0 is ordinary, 1 uses the contiguous layout, 2 has the wrong permutation, 3 adds a gap, 4 omits the last
-    /// destination tile and 5 adds a second row vector.
+    /// destination tile, 5 adds a second row vector and 6 masks the first projection.
     pub(super) fn fragment_definition<
         const ROWS: usize,
         const WIDTH: usize,
@@ -1459,6 +1459,10 @@ mod tests {
                 #[specialize]
                 let projection = if STORE == 5 {
                     projected + offset_tiles.load([index, row + scalar::<u32>(VISITS)])
+                } else if STORE == 6 {
+                    let rows = (iota::<u32>(ROWS) + start * scalar::<u32>(ROWS)).broadcast([ROWS, 128], [0]);
+                    let columns = (iota::<u32>(128) + row * scalar::<u32>(128)).broadcast([ROWS, 128], [1]);
+                    select(columns <= rows, projected, 0.0)
                 } else {
                     projected
                 };
@@ -1481,7 +1485,7 @@ mod tests {
                     weight.transpose([1, 0]).dot::<f32>(left_matrix)
                 };
                 #[specialize]
-                if STORE == 0 || STORE == 5 {
+                if STORE == 0 || STORE == 5 || STORE == 6 {
                     updates.reduce_sum([row, index], partial);
                 } else {
                     let flat = partial.reshape([2, 64, 2, 16, 4]);
@@ -1501,9 +1505,9 @@ mod tests {
         let fixed = ArrayType::new_static(DataType::BF16, [2 * ROWS, 2 * WIDTH]);
         let changing = ArrayType::new_static(DataType::BF16, [128 * VISITS, 2 * WIDTH]);
         let limit = ArrayType::scalar(DataType::U32);
-        let stride = if matches!(STORE, 0 | 3 | 5) { 2 * WIDTH } else { WIDTH };
+        let stride = if matches!(STORE, 0 | 3 | 5 | 6) { 2 * WIDTH } else { WIDTH };
         let tiles = match STORE {
-            0 | 5 => VISITS,
+            0 | 5 | 6 => VISITS,
             4 => 2 * VISITS - 1,
             _ => 2 * VISITS,
         };

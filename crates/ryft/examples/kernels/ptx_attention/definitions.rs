@@ -25,7 +25,7 @@ use std::error::Error;
 use ryft::kernels::{KernelDefinition, KernelOperation};
 use ryft::{
     Array, ArrayIrType, ArrayIrValue, ArrayType, CapturePlacementContext, ConvertElementType, DataType, NamedAxes,
-    ProgramError, ProjectedValue, StagingContext, Tracer, Typed, kernel,
+    ProgramError, ProjectedValue, StagingContext, Tracer, kernel,
 };
 
 use super::workload::{self, Mask, ProductMemory, Workload};
@@ -451,15 +451,16 @@ where
 {
     let probability = weights(query, key, normalizer, mask)?;
     let rounded = probability.convert_element_type(DataType::BF16)?;
-    let product = weighted_values::definition(&rounded.r#type(), &value.r#type()).map_err(ProgramError::custom)?;
-    let [probability_cotangent, value_cotangent] =
-        product.inline_pullback_for_accumulation(&[&rounded, value], [0, 1], &[(0, numerator_cotangent)], &[])?;
+    let [probability_cotangent, value_cotangent] = weighted_values::inline_pullback_for_accumulation(
+        &[&rounded, value],
+        [0, 1],
+        &[(0, numerator_cotangent)],
+        &[],
+    )?;
 
     // The cotangent of the probabilities stays in `F32` until it has been multiplied by the unrounded probabilities.
-    let scores = probabilities::definition(&query.r#type(), &key.r#type(), &normalizer.r#type(), &mask.r#type())
-        .map_err(ProgramError::custom)?;
     // Seed both the individual probabilities and their row sums. Reuse the probabilities computed above.
-    let [query_cotangent, key_cotangent] = scores.inline_pullback_for_accumulation(
+    let [query_cotangent, key_cotangent] = probabilities::inline_pullback_for_accumulation(
         &[query, key, normalizer, mask],
         [0, 1],
         &[(0, &probability_cotangent), (1, denominator_cotangent)],
@@ -473,8 +474,7 @@ fn row_gradients<C>(sums: &Tile<C>, totals: &Tile<C>, cotangent: &Tile<C>) -> Re
 where
     C: StagingContext<Type = ArrayIrType, Constant = ArrayIrValue<Array>, Operation = KernelOperation>,
 {
-    let quotient = normalize::definition(&sums.r#type(), &totals.r#type()).map_err(ProgramError::custom)?;
-    let [sums, totals] = quotient.inline_pullback_for_accumulation(&[sums, totals], [0, 1], &[(0, cotangent)], &[])?;
+    let [sums, totals] = normalize::inline_pullback_for_accumulation(&[sums, totals], [0, 1], &[(0, cotangent)], &[])?;
     Ok((sums, totals))
 }
 
@@ -981,6 +981,7 @@ fn rounded_fragments(
 
 #[cfg(test)]
 mod tests {
+    use ryft::Typed;
     use ryft::cuda::kernels::ptx::Target;
 
     use crate::bindings::{ConversionBindings, Exponentials, ForwardBindings, StatisticsBindings};

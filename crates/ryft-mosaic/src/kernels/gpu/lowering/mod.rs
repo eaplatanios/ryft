@@ -5609,7 +5609,7 @@ mod tests {
     use crate::kernels::gpu::scheduling::roles::{AccumulatorStorage, ProductRoles};
     use crate::kernels::gpu::scheduling::{LoopSchedule, LoopWork, Schedule, SharedOffset};
     use crate::kernels::gpu::synchronization::SynchronizationError;
-    use crate::kernels::gpu::tests::{copy_definition, named_operations, operations, trace_events};
+    use crate::kernels::gpu::tests::{copy_definition, is_named, named_operations, operations, trace_events};
     use crate::kernels::gpu::{Compiler, ExplicitKernel, Exponential, Mma};
 
     #[cfg(feature = "xla")]
@@ -6775,6 +6775,36 @@ mod tests {
     /// Returns the operation that produced the given SSA result.
     pub(super) fn producer<'o, 'c, 't>(value: ValueRef<'o, 'c, 't>) -> OperationRef<'o, 'c, 't> {
         value.cast::<OperationResultRef>().unwrap().operation().unwrap()
+    }
+
+    /// Returns the operations on each path of the outermost branch in `module` whose condition is the vote of a warp
+    /// that no column is masked. The first path runs if the vote succeeds. Selections on the other path can branch
+    /// again on the same vote.
+    #[track_caller]
+    pub(super) fn proven_paths<'o, 'c, 't>(module: &'o Module<'c, 't>) -> [Vec<OperationRef<'o, 'c, 't>>; 2] {
+        let branch = operations(module)
+            .into_iter()
+            .find(|operation| {
+                is_named(operation, "scf.if")
+                    && operation
+                        .operand_value(0)
+                        .unwrap()
+                        .cast::<OperationResultRef>()
+                        .is_some_and(|vote| is_named(&vote.operation().unwrap(), "llvm.nvvm.vote.all.sync"))
+            })
+            .unwrap();
+        [0, 1].map(|region| {
+            let mut path = Vec::new();
+            for block in branch.region(region).unwrap().blocks().unwrap() {
+                for operation in block.unwrap().operations().unwrap() {
+                    operation.unwrap().walk(WalkOrder::PreOrder, |operation| {
+                        path.push(operation);
+                        WalkResult::Advance
+                    });
+                }
+            }
+            path
+        })
     }
 
     /// Returns the value whose sign bit a signed maximum or minimum flips, or `value` itself if nothing flips it.

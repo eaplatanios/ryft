@@ -48,6 +48,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Kernels with `Mma::Wgmma` products now defer element-wise operations to their consumers, which usually lowers their
   peak shared memory. If a kernel does not fit that way, the compiler stores the results as before and gives the reason
   under `schedule_fallback`. Outside of the new pipeline, the products still write their results to shared memory.
+- Masked kernels with native products on compute capability 10.0 now branch once per iteration and warp on a
+  conservative proof that no column of the rows is masked. This requires a mask with known bounds and applies to
+  single-block loops that publish the first columns of an update separately and to split products that publish their
+  rows in fragments.
+- Row warps of those single-block loops now add reassociated row sums after both publications if the rows have no mask
+  or the proof succeeds, so the sums no longer delay the products. Otherwise the sums stay ahead of the publications.
 - Documented that tensor memory on compute capability 10.3 is checked through native compilation and has not run on a
   device.
 

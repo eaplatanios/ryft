@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- `#[kernel]` generates `inline_pullback_for_accumulation` for portable kernels over a single tile. It infers the
+  definition from the primal tiles and returns cotangents in the requested input order.
+
 ## [0.0.6] - 2027-01-01
 
 ### Changed

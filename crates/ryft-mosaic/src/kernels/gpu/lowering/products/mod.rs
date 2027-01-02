@@ -3887,7 +3887,7 @@ pub(super) mod tests {
     use crate::kernels::gpu::authoring::trace_event;
     use crate::kernels::gpu::lowering::tests::{
         Site, assert_serializes, constant_offset, double_projection_definition, evaluate, integer_constant, loop_id,
-        lowering, producer, scaled_projection_definition, thread_sites,
+        lowering, producer, proven_paths, scaled_projection_definition, thread_sites,
     };
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
     use crate::kernels::gpu::scheduling::{
@@ -5578,6 +5578,81 @@ pub(super) mod tests {
                 assert_serializes(&module);
             }
         }
+    }
+
+    #[test]
+    fn test_lowering_product_pipeline_masked_rows() {
+        /// Hides the columns behind the diagonal from the largest element and from the weights.
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn normalized(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[input(data_type = BF16, rank = 2)] values: &Array,
+            #[output(data_type = BF16, shape = [128, 128])] output: &mut Array,
+        ) {
+            let matrix = left.load();
+            let right_tiles = right.tiles([64, 64]).pad(0.0);
+            let value_tiles = values.tiles([64, 128]).pad(0.0);
+            let mut total = zeros::<f32>([128, 128]);
+            let mut scale = zeros::<f32>([128, 1]);
+            for index in 0..4 {
+                let tile = right_tiles.load([index as u32, 0u32]);
+                let value = value_tiles.load([index as u32, 0u32]);
+                let rows = iota::<u32>(128).broadcast([128, 64], [0]);
+                let columns = (iota::<u32>(64) + index as u32 * scalar::<u32>(64)).broadcast([128, 64], [1]);
+                let allowed = columns <= rows;
+                let projected = select(allowed, matrix.dot::<f32>(tile.transpose([1, 0])), -1.0);
+                let peak = projected.reduce_max_keep_dims([1]);
+                let weight = select(allowed, projected - peak, 0.0);
+                total = total * peak + (weight as bf16).dot::<f32>(value);
+                scale += weight.sum_keep_dims([1]);
+            }
+            output.store((total / scale) as bf16);
+        }
+
+        let [left, right, values] = types([(BF16, &[128, 64]), (BF16, &[256, 64]), (BF16, &[256, 128])]);
+        let definition = normalized::definition(&left, &right, &values).unwrap();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let body = work.entry().only_loop().unwrap().body();
+        let order = Schedule::single_block(&work, |pipeline| {
+            pipeline.update(&body.product(1)?)?;
+            pipeline.project(&body.product(0)?)?;
+            pipeline.publish_prefix(NonZeroUsize::new(32).unwrap())?;
+            pipeline.seed_row_sum()
+        })
+        .unwrap();
+        let layout = WarpLayout::new(|roles| {
+            roles.assign(WarpRole::Correction, 0..4)?;
+            roles.assign(WarpRole::Rows, 4..8)?;
+            roles.assign(WarpRole::Store, 8..9)?;
+            roles.assign(WarpRole::Copy, 9..10)?;
+            roles.assign(WarpRole::Matrix, 10..11)
+        })
+        .unwrap();
+        let options = Options::default()
+            .with_mma(Mma::Tmem)
+            .with_loop_schedule(order)
+            .with_warp_layout(layout)
+            .with_reassociated_rows(true);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let context = Context::new();
+        let module = Compiler.module(&context, &kernel, &ring_target(), &options, &schedule).unwrap();
+
+        // The warp may skip the mask only on the path that runs after every thread has proven it. That path delays its
+        // sums behind a wait for the published rows. The other one selects each of the 64 columns twice.
+        let counts = proven_paths(&module).map(|path| {
+            let count = |name: &str| path.iter().filter(|operation| is_named(operation, name)).count();
+            // Each path adds the sum of the preceding iterations to its own sum once.
+            let seeds = path
+                .iter()
+                .filter(|operation| is_named(operation, "llvm.insertelement"))
+                .filter(|operation| operation.operand_value(1).unwrap().cast::<BlockArgumentRef>().is_some())
+                .count();
+            [count("arith.select"), count("nvvm.mbarrier.try_wait.parity"), seeds]
+        });
+        assert_eq!(counts, [[0, 1, 1], [128, 0, 1]]);
+        assert_serializes(&module);
     }
 
     #[test]
