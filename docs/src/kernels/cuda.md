@@ -358,7 +358,7 @@ Repeat with `TARGET=sm_100a PTX=ptx-b200` and compare the forward passes. The DG
 to keep products in the registers of a warp. Look for `mma.sync` there and `tcgen05` on B200, which uses tensor
 memory. On a matching GPU with `ptxas`, the tour warms up the graph for the shortest sequence and reports the host
 time of one synchronized replay. To compare the three formula choices on shared input files, run
-[`flash_attention_4_benchmark`](flash-attention-4.md#measure-a-pass-on-shared-inputs) from a checkout.
+[`flash_attention_4`](flash-attention-4.md#measure-a-pass-on-shared-inputs) from a checkout.
 
 Automatic differentiation supplies the gradient of one tile and the pullback of the final division.
 [`Elementwise`](../api/ryft_cuda/kernels/ptx/struct.Elementwise.html) extracts elementwise formulas from

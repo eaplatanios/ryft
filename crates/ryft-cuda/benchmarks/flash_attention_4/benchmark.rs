@@ -40,14 +40,14 @@
 //! to record the start and end of each kernel. Use `jq` to get the path Cargo chose for this build.
 //!
 //! ```bash
-//! benchmark=$(cargo bench --locked -p ryft-cuda --features ptx,kernels --bench flash_attention_4_benchmark \
+//! benchmark=$(cargo bench --locked -p ryft-cuda --features ptx,kernels --bench flash_attention_4 \
 //!     --no-run --message-format=json | jq -r 'select(.executable != null) | .executable')
 //! CASE=inputs/m4-c128-h32-8192 CALLS=48 WARM_UP=1 FORMULAS=derived CUDA_VISIBLE_DEVICES=0 \
 //!     nsys profile --trace=cuda --cuda-graph-trace=node --export=sqlite --output=attention \
 //!     "$benchmark"
 //! ```
 //!
-//! For FlashAttention-4 4.0.0b45, write a program for PyTorch that calls the following two functions of
+//! For FlashAttention-4 4.0.0b45, `reference.py` calls the following two PyTorch functions of
 //! `flash_attn.cute.interface` once, so that they compile, and then captures both calls in one `torch.cuda.CUDAGraph`.
 //! It replays the graph for one second and then 48 times, with `torch.cuda.synchronize()` after each replay.
 //! The arrays have the shape `[1, tokens, heads, channels]`.
@@ -57,11 +57,11 @@
 //! dq, dk, dv = _flash_attn_bwd(q, k, v, o, dy, lse, softmax_scale=1.0, causal=True, deterministic=False)
 //! ```
 //!
-//! The table `CUPTI_ACTIVITY_KIND_KERNEL` in `attention.sqlite` has one row for each kernel of
-//! each replay, and the two memsets of FlashAttention-4 are in `CUPTI_ACTIVITY_KIND_MEMSET`. Sort the rows of each
-//! `graphNodeId` by `start`. The row with index `n` belongs to replay `n`, and the last 48 replays are the measured
-//! ones. Skip their first eight and take the median of the other 40. The time of the pass goes from the first start to
-//! the last end within one replay.
+//! Run `python trace.py attention.sqlite` to read the timings. In the SQLite export, `CUPTI_ACTIVITY_KIND_KERNEL`
+//! contains one row for each kernel of each replay. The two memsets of FlashAttention-4 appear in
+//! `CUPTI_ACTIVITY_KIND_MEMSET`. Sort each node's rows by `start` and group them by replay index. The last 48
+//! replays are the measured ones. Skip their first eight and take the median of the other 40. Measure the full
+//! graph from its first start to its last end. Count everything after the forward kernel as backward time.
 //!
 //! Start a new process for each measurement, alternate between the programs, and compare
 //! neighbors only. Run FlashAttention-4 twice in each round. The difference of these two runs is the noise.

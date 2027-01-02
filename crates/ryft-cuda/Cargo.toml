@@ -86,12 +86,12 @@ pretty_assertions.workspace = true
 tempfile.workspace = true
 
 [[bench]]
-name = "flash_attention_4_benchmark"
-path = "benchmarks/flash_attention_4_benchmark/main.rs"
+name = "flash_attention_4"
+path = "benchmarks/flash_attention_4/main.rs"
 required-features = ["ptx", "kernels"]
 harness = false
 
 [[test]]
-name = "flash_attention_4_benchmark"
-path = "benchmarks/flash_attention_4_benchmark/tests.rs"
+name = "flash_attention_4"
+path = "benchmarks/flash_attention_4/tests.rs"
 required-features = ["ptx", "kernels"]

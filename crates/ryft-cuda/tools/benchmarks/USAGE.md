@@ -14,7 +14,7 @@ Run all commands from the repository root. Use Python 3.10 or newer with asserti
 repository's Rust toolchain. The crossover variant also needs `patch`.
 
 For grouped-query attention, use the separate
-[FlashAttention-4 benchmark](../../benchmarks/flash_attention_4_benchmark/main.rs).
+[FlashAttention-4 benchmark](../../benchmarks/flash_attention_4/main.rs).
 The [guide](../../../../docs/src/kernels/flash-attention-4.md) covers the host checks, shared input files and timing.
 
 ## Checking Changes Without a GPU

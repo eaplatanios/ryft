@@ -1,5 +1,5 @@
 // Benchmark grouped-query attention and its pullback on B200 and DGX Spark.
-// Run `cargo bench -p ryft-cuda --features ptx,kernels --bench flash_attention_4_benchmark`.
+// Run `cargo bench -p ryft-cuda --features ptx,kernels --bench flash_attention_4`.
 // See `docs/src/kernels/flash-attention-4.md` for the file protocol, GPU schedules and profiling commands.
 
 // The standalone tour uses the facade's paths, including `::ryft::kernels` in generated code.

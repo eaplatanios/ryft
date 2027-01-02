@@ -980,7 +980,7 @@ to use the tour's pullbacks. The [benchmark guide][attention-benchmark] covers s
 the two GPU schedules and how to measure a graph replay.
 
 ```sh
-cargo bench --locked -p ryft-cuda --features ptx,kernels --bench flash_attention_4_benchmark
+cargo bench --locked -p ryft-cuda --features ptx,kernels --bench flash_attention_4
 ```
 
 The schedules adapt FlashAttention-4 4.0.0b45. See the

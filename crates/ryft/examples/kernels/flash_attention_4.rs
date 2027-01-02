@@ -46,7 +46,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     if env::var_os("CASE").is_some() {
         return Err("for file inputs set `CASE` and run `cargo bench -p ryft-cuda --features ptx,kernels \
-             --bench flash_attention_4_benchmark`"
+             --bench flash_attention_4`"
             .into());
     }
     check_gradients(Derivation::Derived)?;

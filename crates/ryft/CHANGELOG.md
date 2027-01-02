@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - Moved the PTX attention benchmark to `ryft-cuda/benchmarks`. Run
-  `cargo bench -p ryft-cuda --features ptx,kernels --bench flash_attention_4_benchmark` from a checkout.
+  `cargo bench -p ryft-cuda --features ptx,kernels --bench flash_attention_4` from a checkout.
   It shares the tour's causal definitions and preserves the file format, timing options and handwritten formulas.
   The tour and matrix product example share `cuda::kernels::ptx::Device`.
 

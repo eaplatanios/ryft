@@ -13,8 +13,7 @@ Use absolute paths for `PTX` and `CASE` so the benchmark and your shell resolve 
 
 ```sh
 TARGET=sm_121 FORMULAS=derived PTX="$PWD/ptx-spark" \
-  cargo bench --locked -p ryft-cuda --features ptx,kernels \
-    --bench flash_attention_4_benchmark
+  cargo bench --locked -p ryft-cuda --features ptx,kernels --bench flash_attention_4
 ```
 
 For 2,048, 8,192 and 32,768 tokens, the benchmark prints the grid, cluster size, threads per block,
@@ -47,7 +46,7 @@ workloads, so `TARGET` and `PTX` have no effect.
 ```sh
 CASE="$PWD/inputs/m4-c128-h32-8192" CALLS=48 WARM_UP=1 FORMULAS=derived \
   cargo bench --locked -p ryft-cuda --features ptx,kernels \
-    --bench flash_attention_4_benchmark
+    --bench flash_attention_4
 ```
 
 Here `m4` means four query heads share each key/value head, `c128` means 128 channels and `h32`
@@ -67,6 +66,42 @@ FlashAttention-4 calls. Both runs must read the same files and use the same mask
 For device time, include all helper kernels and memsets. Discard the first eight of the last 48 replays
 and take the median of the other 40. Alternate processes and repeat the reference to estimate noise.
 The command above measures Ryft only.
+
+### Run the Comparison
+
+Use a Python environment with CUDA-enabled PyTorch and NumPy. The [reference driver][reference]
+can generate the inputs without FlashAttention. For the comparison it requires
+`flash-attn-4==4.0.0b45` and a machine where its Python interface runs. The commands below use
+`jq` and Nsight Systems. Start in the repository root with a new input directory.
+
+```sh
+export CASE="$PWD/inputs/m4-c128-h32-8192" WARM_UP=1 CALLS=48
+export CUDA_VISIBLE_DEVICES=0 FORMULAS=derived
+dir=crates/ryft-cuda/benchmarks/flash_attention_4
+python "$dir/reference.py" --generate
+benchmark=$(cargo bench --locked -p ryft-cuda --features ptx,kernels \
+  --bench flash_attention_4 --no-run --message-format=json | \
+  jq -r 'select(.executable != null) | .executable')
+
+profile_attention() {
+  name=$1
+  shift
+  nsys profile --trace=cuda --cuda-graph-trace=node --sample=none \
+    --cpuctxsw=none --export=sqlite -o "$name" "$@" &&
+    python "$dir/trace.py" "$name.sqlite" > "$name.json"
+}
+profile_attention first python "$dir/reference.py"
+profile_attention ryft "$benchmark"
+profile_attention second python "$dir/reference.py"
+```
+
+The driver uses scale 1 and causal masking, just like the benchmark. It writes the same sampled
+heads to `flash-*.bin`, replacing the previous sample on each run. The [trace reader][trace]
+reports `median_us` for the forward kernel, the rest of the graph and the entire graph. Each
+median comes from the last 40 replays, so the first two medians need not add up to the third.
+Repeat with fresh profile names and reversed order. If the reader reports a gap over 0.5 ms,
+repeat the measurement. Compare the difference between the implementations with the difference
+between the two reference runs.
 
 ## Terms
 
@@ -169,7 +204,7 @@ instructions.
 ```bash
 TARGET=sm_100a PTX="$PWD/ptx" FORMULAS=derived \
   cargo bench --locked -p ryft-cuda --features ptx,kernels \
-    --bench flash_attention_4_benchmark
+    --bench flash_attention_4
 ptxas -arch=sm_100a -O3 -lineinfo -o forward.cubin ptx/attention_forward-2048.ptx
 nvdisasm -c -gp forward.cubin
 ```
@@ -339,7 +374,7 @@ it.
 cargo test --locked --release -p ryft-cuda --features ptx,kernels \
   --lib kernels::ptx::attention::
 cargo test --locked --release -p ryft-cuda --features ptx,kernels \
-  --test flash_attention_4_benchmark
+  --test flash_attention_4
 ```
 
 The first command tests the library. The second runs the benchmark modules with the Rust test harness,
@@ -379,9 +414,11 @@ On DGX Spark, both passes together took 0.86, 0.88 and 0.90 of the time of Flash
 
 [tour]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/flash_attention_4.rs
 [gram]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/ptx_matrix_product.rs
-[benchmark]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/benchmarks/flash_attention_4_benchmark/main.rs
-[protocol]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/benchmarks/flash_attention_4_benchmark/benchmark.rs
-[compiler]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/benchmarks/flash_attention_4_benchmark/compiler.rs
+[benchmark]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/benchmarks/flash_attention_4/main.rs
+[reference]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/benchmarks/flash_attention_4/reference.py
+[trace]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/benchmarks/flash_attention_4/trace.py
+[protocol]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/benchmarks/flash_attention_4/benchmark.rs
+[compiler]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/benchmarks/flash_attention_4/compiler.rs
 [schedules]: https://github.com/eaplatanios/ryft/tree/main/crates/ryft-cuda/src/kernels/ptx/attention
 [license]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/src/kernels/ptx/attention/LICENSE-FLASH-ATTENTION-4
 [differences]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/src/kernels/ptx/attention/DIFFERENCES-FLASH-ATTENTION-4.md
