@@ -1,15 +1,16 @@
 # Ryft inference engine
 
-Build one embedded Rust engine for interactive deployment and reinforcement learning (RL). The first milestone
-loads the released Inkling 2 Mini checkpoint, streams text from text and image prompts, and returns action scores
-that a learner can replay. A reduced model closes the training loop alongside checkpoint bring-up.
+Build one embedded Rust engine for interactive deployment and reinforcement learning (RL). Start with the
+[GPU-free scheduler](#phase-0--scheduler-and-dummy-executor) and benchmark it with a deterministic dummy model. Then
+qualify **Gemma 4 31B in BF16 on one B200 and one RTX PRO 6000**, each running independently. M1 streams text and scores
+continuations from text and image prompts. Inkling 2 Mini and learner updates follow in M3.
 
 [Architecture](#5-target-system-architecture) · [Sequence state](#7-core-domain-model) ·
 [Scheduling](#9-scheduler-design) · [Execution](#10-execution-profiles-and-xla-strategy) ·
 [RL](#13-rl-and-agentic-integration)
 
 [Milestones](#17-first-milestone-and-execution-plan) · [Benchmarks](#18-benchmark-and-acceptance-strategy) ·
-[Size estimate](#21-implementation-size-estimate) · [Model inventory](plan-inkling-2-mini.md) ·
+[Size estimate](#21-implementation-size-estimate) · [Model inventory](plan-gemma-4.md) ·
 [Kernel readiness](#kernel-readiness-for-m1) · [Kernel comparison](#service-qualification-for-the-kernel-comparison) ·
 [Post-M1 kernel work](#post-m1-kernel-optimization)
 
@@ -36,10 +37,10 @@ Keep separate admission queues. Share a launch only when its semantics, memory a
 Compare shared batches with dedicated replicas under equal total resources. Reward, filtering, loss and the
 decision to consume a rollout belong to the learner.
 
-Start with one worker handling both prefill and decode. Use serialized execution without graph capture. Prove
-packed expert dispatch, selected-row scoring and the state update path on the target accelerator before committing
-to a layout. A model step can complete on device while a row is still ineligible for publication. Track those
-decisions separately through cancellation, forks, handoff and policy changes.
+Exercise admission, scheduling and state ownership on a CPU before binding any model. Use one aggregated worker with
+serialized, uncaptured execution for the first GPU baseline. Prove dense projections, selected-row scoring and state
+updates on each target before committing to a layout. A step can complete while a row remains ineligible for
+publication. Track those decisions separately through cancellation, forks, handoff and policy changes.
 
 ## 2. Goals and non-goals
 
@@ -57,14 +58,14 @@ decisions separately through cancellation, forks, handoff and policy changes.
 - Versioned rollouts with action-level provenance, explicit reproducibility modes and bounded lag at consumption.
 - Quantization, structured generation, speculative decoding, LoRA/adapters, multimodality, and hybrid sequence models.
 - Production observability, overload behavior, graceful draining, hot model lifecycle, and failure containment.
-- Inkling 2 Mini as the first production model, with reduced fixtures for CI and the published mixed-format
-  checkpoint, a text prompt and an image-conditioned prompt required for milestone acceptance.
+- Gemma 4 31B as the first production model, with GPU-resident prefix reuse, ordinary autoregressive decoding, text and
+  image inputs, streaming and scoring. Use the same scheduler on both NVIDIA targets.
 
 ### Non-goals for the first usable release
 
 - Supporting every Hugging Face architecture, accelerator, quantization, and decoding feature.
-- Peak 1,048,576-token operation, DSpark and distributed serving in the first engine milestone. The training
-  workstream supplies the shared model, importer and scorer from the start.
+- Speculative decoding, host KV offload, low-precision weights, distributed serving, full-context qualification,
+  training updates or a network server in M1. Apple Silicon and Metal tuning have no early milestone dependency.
 - Replacing Kubernetes, a cluster scheduler, or an RL training framework.
 - Inventing all GPU kernels in Ryft before using proven vendor/community kernels behind stable interfaces.
 - Using bounded-dynamic XLA values on the decode hot path where they introduce synchronization or multi-device limits.
@@ -280,22 +281,19 @@ numerical tests. These sources motivate two implementation gates.
 
 ## 4. What Ryft can run today
 
-**Phase 0 is open.** The [B200 and MacBook controls](plan-inference-performance-metrics.md) establish comparison
-points. The workspace has model implementations and experiments. It still lacks the embedded `ryft-inference` and
-network-facing `ryft-serving` crates. No end-to-end I1–I5 acceptance result is recorded here.
+**Phase 0 is open.** The [B200 controls](plan-inference-performance-metrics.md) establish comparison points. The
+workspace still lacks the embedded `ryft-inference` and network-facing `ryft-serving` crates. Measure the RTX PRO 6000
+controls independently in Phase 1. Neither GPU has a qualifying Ryft result yet.
 
-Mini has [chunked and incremental decoding](crates/ryft-models/src/inkling/decoder/mod.rs),
-[image processing and encoding](crates/ryft-models/src/inkling/vision.rs), a
-[drafter](crates/ryft-models/src/inkling/drafter.rs) and [selected-row scoring](crates/ryft-models/src/scoring.rs).
-[Gemma](crates/ryft-models/src/gemma/mod.rs) includes the
-[31B configuration](crates/ryft-models/src/gemma/configuration.rs) and an incremental cache.
-A DGX Spark experiment ran bounded greedy text decoding on the pinned Mini checkpoint with floating
-expert projections and contiguous caches. Next, pin the release-precision first-token and scoring fixtures and
-exercise changing batches, delayed completion and page ownership on the tiny executor before qualifying full Mini.
+Use the existing [Gemma decoder](crates/ryft-models/src/gemma/decoder.rs) and [cache](crates/ryft-models/src/cache.rs)
+as the contiguous reference. A DGX Spark experiment ran bounded greedy text decoding on Mini with floating expert
+projections. Neither path exercises changing batches, delayed completion or serving page ownership. Test those contracts
+with the dummy executor first.
 
 | Reusable today | Where it helps | Evidence |
 |---|---|---|
-| Inkling 2 model package with a full-sequence decoder (logits, diagnostics and loss), release manifest and importer, Hugging Face tokenizer, conversation renderer with image placeholder spans, and block-scaled expert projections | I1 starts from an existing differentiable model. The importer has validated the pinned 19.5 GB release end to end. I2 can build on the fixed-capacity text step. It still needs efficient prefill and serving state. | [Decoder](crates/ryft-models/src/inkling/decoder/mod.rs), [importer](crates/ryft-models/src/inkling/importer.rs), [renderer](crates/ryft-models/src/renderers/inkling_2.rs), [tokenizer](crates/ryft-models/src/tokenizers/hugging_face.rs), [experts](crates/ryft-models/src/experts.rs) |
+| Gemma 4 dense decoder, incremental cache, selected rows and media spans | G0–G5 reuse one model definition. The assistant reads the target cache in M2. | [Model](crates/ryft-models/src/gemma/mod.rs), [importer](crates/ryft-models/src/gemma/importer.rs), [renderer](crates/ryft-sequences/src/renderers/gemma.rs), [assistant](crates/ryft-models/src/gemma/assistant.rs) |
+| Inkling 2 model package with a full-sequence decoder (logits, diagnostics and loss), release manifest and importer, Hugging Face tokenizer, conversation renderer with image placeholder spans, and block-scaled expert projections | M3 starts from an existing differentiable model. The importer has validated the pinned 19.5 GB release end to end. Mini can build on the fixed-capacity text step. It still needs efficient prefill and serving state. | [Decoder](crates/ryft-models/src/inkling/decoder/mod.rs), [importer](crates/ryft-models/src/inkling/importer.rs), [renderer](crates/ryft-sequences/src/renderers/inkling.rs), [tokenizer](crates/ryft-sequences/src/tokenizers/hugging_face.rs), [experts](crates/ryft-models/src/experts.rs) |
 | Checkpointing, optimizers and a resumable trainer | Save and load sharded parameter trees through XLA leaf handlers. `Inkling2Trainer` steps, saves and loads, which is the producer side of the weight-publication protocol. | [Checkpoints](crates/ryft-checkpoints/src/lib.rs), [optimizers](crates/ryft-optimizers/src/lib.rs), [trainer](crates/ryft-experiments/src/inkling_2.rs) |
 | Typed, traversable parameter trees, reverse-mode AD and loss operations | Share weights between training, scoring and decoding. An MLP example trains with gradient descent. A synthetic F32 GPT benchmark passes weights as runtime inputs to a compiled forward pass. | [Parameter trees](crates/ryft-core/src/parameters.rs), [losses](crates/ryft-core/src/operations/softmax.rs), [MLP](crates/ryft/examples/models/mlp.rs), [transformer benchmark](crates/ryft/examples/models/transformer_benchmark.rs) |
 | Reference attention, selected cuDNN forward/backward paths and sampling primitives | Build an oracle from dense math. A CPU fixture compiles a fixed decode loop and compares greedy, top-k and custom-call attention paths to a reference. The cuDNN configuration uses dense state, with one segment per row. | [Attention semantics](crates/ryft-core/src/operations/attention.rs), [cuDNN eligibility and ABI](crates/ryft-xla/src/operations/attention.rs), [decode fixture](crates/ryft-xla/src/operations/control_flow/while.rs) |
@@ -306,25 +304,24 @@ exercise changing batches, delayed completion and page ownership on the tiny exe
 
 ### Kernel Readiness for M1
 
-Start the single-worker implementation with ordinary Ryft/XLA programs and explicit [`#[kernel]` alternatives][author].
-The existing verifier, interpreter, compiler adapters, selection and submission APIs are sufficient to start.
-The performance risks are in the actual Mini workloads and their integration. Qualify the following in
-[Phase 0](#phase-0--model-bring-up-and-physical-feasibility-in-parallel) before choosing a fast path.
+After Phase 0, compare ordinary Ryft/XLA programs with explicit [`#[kernel]` alternatives][author]. The verifier,
+interpreter, compiler adapters, selection and submission APIs are sufficient to start. Qualify the following on B200
+and RTX PRO 6000 independently.
 
-- **Routed experts.** Prove that the released packed weights stay resident and work follows the selected routes
-  across the batch. Preserve the checkpoint's activation rounding, weighting and reduction order.
-- **Paged attention and state.** Match the model's head layout, relative scores, sink, local windows and convolution
-  histories. Show that writes and copies scale with the touched state. Prove safe publication under cancellation.
+- **Dense projections.** Compare the compiled BF16 baseline with fused gate/up and activation, compatible QKV layouts,
+  residual plus RMSNorm and small-batch matrix products. Measure complete steps and materialized bytes.
+- **Paged attention and state.** Verify [both Gemma layouts](#gemma-4-31b-state-layout), masks and rotary positions.
+  Show that writes and copies scale with touched state. Prove safe publication under cancellation.
 - **Scoring and feedback.** Project only the required prediction rows. Keep sampling and next-token feedback on
   device and bound host readback. Count all of this in the step latency.
 
 The [two-row B200 comparison][boundary] is useful for choosing what to measure. On resident `BF16` inputs, replacing
 only the score dot slowed the caller by 7–8%. Fusing the full read-only attention call with a bounded cuTile loop
-reduced median latency from 68.81 to 50.95 µs. That fixture has 32 query heads, eight KV heads and at most two
-16-token pages per row. Mini has 24 query heads and eight KV heads. The fixture starts after append and omits
-the model's relative scores, sink and convolution updates. Neither its tolerance nor its speedup qualifies Mini.
-The cold search cost 1.555 seconds and required about 87,605 calls to break even against the ordinary path.
-Recompute that count for the actual profile lifetime, especially when weights or compiler settings change.
+reduced median latency from 68.81 to 50.95 µs. That fixture has 32 query heads, eight KV heads and at most two 16-token
+pages per row. It starts after append and matches neither Gemma KV head count. It also omits Mini's relative scores,
+sink and convolution updates. Its speedup and tolerance cannot qualify either model. The cold search cost 1.555 seconds
+and required about 87,605 calls to break even against the ordinary path. Recompute that count for the actual profile
+lifetime, especially when weights or compiler settings change.
 
 ### Blackwell Evidence and Limits
 
@@ -347,7 +344,10 @@ activation or peer reads, do not implement Mini's packed routed experts. Use the
 
 ### Constraints on a Serving Executor
 
-- **Model execution.** The [importer](crates/ryft-models/src/inkling/importer.rs) skips the vision tower. It can expand
+- **Gemma in M1.** The [incremental decoder](crates/ryft-models/src/gemma/decoder.rs) returns a replacement cache
+  and selected hidden rows. Preserve its position and masking rules while changing storage. Verify that the physical
+  backend updates touched pages without copying the entire cache or projecting every prompt position.
+- **Mini in M3.** The [importer](crates/ryft-models/src/inkling/importer.rs) skips the vision tower. It can expand
   expert weights into `F32` masters for training or keep packed weights and scales for inference. The block-scaled
   training projector quantizes both activations and masters. With `--quantized`, `inkling_2_decode` quantizes only
   activations. The [decoder](crates/ryft-models/src/inkling/decoder/layers.rs) passes routes and weights to
@@ -355,8 +355,8 @@ activation or peer reads, do not implement Mini's packed routed experts. Use the
   traces a pair of contractions per token. Check actual grouped work for batched decode and prefill in the
   [Mini benchmarks][selected-experts].
   The [direct expert kernels](crates/ryft-experiments/src/inkling_2_decode/experts.rs) read resident
-  `BF16` weights by ID for one token. Mosaic's [`nvfp4_matmul`](crates/ryft-mosaic/src/kernels/gpu/authoring.rs) stages
-  a dense product. Its native path requires compute capability 12.0 or 12.1. The B200 experiment needs a separate
+  `BF16` weights by ID for one token. Mosaic's [`nvfp4_matmul`](crates/ryft-mosaic/src/kernels/gpu/authoring/mod.rs)
+  stages a dense product. Its native path requires compute capability 12.0 or 12.1. The B200 needs a separate
   provider or verified emulation for that arithmetic and must also cover the `MXFP8` visits.
 - **Learning.** [`Inkling2Trainer`](crates/ryft-experiments/src/inkling_2.rs) differentiates mean cross-entropy
   and requests parameter donation. Tests must also exercise a learner that consumes behavior scores and publishes
@@ -440,19 +440,23 @@ unused reservation and replan. A fallback must fit the new reservation and prese
 
 ## 6. Crate boundaries
 
-[`ryft-models`](crates/ryft-models/src/lib.rs) owns model definitions. The planned `ryft-inference` crate owns
-the embedded engine, with the XLA backend behind an `xla` feature. Scheduler, state and
-executor are modules of that one crate. Serving providers extend the existing
-[kernel crate](crates/ryft-kernels/src/lib.rs) and its [XLA integration](crates/ryft-xla/src/kernels). The optional
-network service is a separate `ryft-serving` crate. Version independently distributed provider ABIs and persisted
-formats.
+[`ryft-models`](crates/ryft-models/src/lib.rs) owns model definitions. The planned `ryft-inference` crate owns the
+embedded engine, with the XLA backend behind an `xla` feature. Scheduler, state and executor are modules of that one
+crate. Serving providers extend the existing [kernel crate](crates/ryft-kernels/src/lib.rs) and its
+[XLA integration](crates/ryft-xla/src/kernels/mod.rs). The optional network service is a separate `ryft-serving` crate.
+Version independently distributed provider ABIs and persisted formats.
+
+### `ryft-sequences`
+
+Reuse the [Gemma renderer](crates/ryft-sequences/src/renderers/gemma.rs) and
+[Hugging Face tokenizer](crates/ryft-sequences/src/tokenizers/hugging_face.rs) at the engine boundary in Phase 1. The
+scheduler handles token IDs and lengths. Phase 0 supplies these directly.
 
 ### `ryft-models`
 
 - Model configurations and `Parameterized` weight/state schemas.
 - Reusable NN layers and architecture implementations.
-- Tokenizers, conversation renderers, and the import mapping from released checkpoints, which reads through
-  [`ryft-checkpoints`](crates/ryft-checkpoints/src/lib.rs).
+- Import mappings from released checkpoints through [`ryft-checkpoints`](crates/ryft-checkpoints/src/lib.rs).
 - Full-sequence evaluation, packed extension, prediction rows, scoring and embedding expressed with Ryft operations.
 - No scheduler, page allocator, HTTP types, or platform-specific kernel target names. The crate depends on no backend.
 
@@ -468,7 +472,7 @@ For Mini, choose how to [evaluate the selected experts][selected-experts] for ea
 provider **above both projections**. The model supplies active rows, compact expert IDs, normalized route weights and
 the activation and rounding rules. The provider owns packing, dispatch, both projections and reduction. Pack weights
 once on load or publication and reuse them across visits to a physical layer. Keep the dense path for differential tests
-and as a fallback. Only routed execution qualifies for M1.
+and as a fallback. Only routed execution qualifies for Mini in M3.
 
 The same extension of a sequence by one or more tokens supports prompt chunks, decode and teacher forcing.
 Select the rows requiring predictions before the vocabulary projection. Verify score alignment and state against
@@ -652,7 +656,30 @@ Prefix eligibility is the latest common token boundary reconstructible across al
 retention and recurrent checkpoints must not falsely advertise an arbitrary historical prefix. Test these contracts
 early with append-only, sliding-window, and tiny recurrent conformance state; production Qwen kernels can remain later.
 
-### Inkling state layout
+### Gemma 4 31B State Layout
+
+Use two independently sized physical pools. The [31B configuration](crates/ryft-models/src/gemma/configuration.rs) has
+ten groups of five sliding-window layers followed by one global layer. Both use 32 query heads. The global layers share
+a raw K/V projection, but the [attention implementation](crates/ryft-models/src/gemma/attention.rs) applies learned gain
+and rotary position encoding only to the keys of that pair. Store distinct final K and V.
+
+| Pool | Layers | KV heads | Head dimension | Positions per sequence | BF16 bytes per retained position across layers |
+|---|---:|---:|---:|---|---:|
+| Local | 50 | 16 | 256 | min(L, 1,024) | 819,200 |
+| Global | 10 | 4 | 512 | L | 81,920 |
+
+At length L, live KV is `819200 × min(L, 1024) + 81920 × L` bytes before page rounding. At 4,096 positions this is 1,120
+MiB per sequence or 17.5 GiB for 16 independent sequences. Retaining every 1,024-token boundary through 4,096 raises one
+sequence to 3,520 MiB even with perfect sharing. Budget provisional writes, pinned windows, partial pages, prediction
+rows, tables and allocator reserve separately. Admit against remaining capacity in **each** pool.
+
+Publish one immutable sequence descriptor containing both page tables, logical positions, generation and the next
+prediction or replay point. Install it only after both pools succeed and the parent still matches. A pool-local commit
+cannot publish a row. Keep the previous window readable until the last dependent reader or checkpoint releases it. On
+partial failure quarantine uncertain writes, then discard or reclaim after quiescence. Test a cancel between
+completions, a stale generation and a prefix whose global pages survive its local window.
+
+### Inkling State Layout
 
 Index weights by physical layer and state by the logical visit in the fixed 48-visit schedule. The 40 local visits
 retain bounded KV and the eight full visits retain their full prefixes. All 48 visits also require the appropriate
@@ -670,11 +697,11 @@ replay the bounded histories before their next overwrite. [Visit and cache seman
 
 ### Checkpoint retention
 
-Budget the union of retained windows as well as live state. An illustrative BF16 checkpoint of the last three
-inputs to two KV and two hidden convolutions per visit costs `48 × 3 × (2 × 1024 + 2 × 2304) × 2` bytes, or
-1.828125 MiB. See the [decoder's causal convolutions](crates/ryft-models/src/inkling/decoder/mod.rs).
-For one prefix ending at 4,096, retaining every boundary at intervals up to 1,024 keeps the entire local history
-if those boundaries must resume without replay.
+Budget the union of retained windows as well as live state. For Mini, an illustrative BF16 checkpoint of the last three
+inputs to two KV and two hidden convolutions per visit costs `48 × 3 × (2 × 1024 + 2 × 2304) × 2` bytes, or 1.828125
+MiB. See the [decoder's causal convolutions](crates/ryft-models/src/inkling/decoder/mod.rs). For one prefix ending at
+4,096, retaining every boundary at intervals up to 1,024 keeps the entire local history if those boundaries must resume
+without replay.
 
 | Boundaries retained through 4,096 | Global KV | Unique local KV | Independent tails | Total |
 |---|---:|---:|---:|---:|
@@ -796,6 +823,18 @@ Layer-wise prefetch may overlap compute only when readiness fences and leased st
 
 ## 9. Scheduler design
 
+### First Scheduler Experiment
+
+Drive the real request queues and state service from one event loop. Drain ready completions and cancellations, release
+eligible leases, ingest arrivals and reader credits, then rank feasible work. Reserve the selected rows and both page
+budgets before submission. Roll back an unsubmitted reservation. Charge fairness and rotate ties only after acceptance.
+If no work fits, wait for the next completion, arrival, credit or deadline without spinning.
+
+Start with FIFO admission and round-robin decode. Compare it with deadline-aware decode, bounded prefill chunks and
+aging using identical arrivals, capacities and executor costs. Include the oldest waiting prefill in the progress budget
+so a continuous decode stream cannot starve it. Record why every skipped request was ineligible. Use
+[Phase 0](#phase-0--scheduler-and-dummy-executor) to test these choices before calibrating costs on either GPU.
+
 ### Unified work model
 
 Track required work, reserved ranges and their dependencies in addition to the [committed sequence
@@ -905,9 +944,9 @@ the same transition and must preserve stops, cancellation boundaries, action pro
 
 ### Prediction rows and scoring
 
-Select rows **before** the vocabulary projection. For four 4,096-token prompts, all-row FP32 logits over 200,058
-usable classes would occupy 12.21 GiB. Four final rows occupy 3.05 MiB. These are logical extents. Measure actual
-peak allocation after chunking and fusion. Never include padded classes in sampling or normalization.
+Select rows **before** the vocabulary projection. For four 4,096-token Gemma prompts, all-row FP32 logits over 262,144
+classes occupy 16 GiB. Four final rows occupy 4 MiB. These are logical extents. Measure actual peak allocation after
+chunking and fusion. Never include padded classes in sampling or normalization.
 
 Within a segment, the row at `t − 1` predicts action `t`. Carry the previous prediction row across chunk
 boundaries or replay it. Exclude positions with no valid predecessor. For scoring, gather the requested targets
@@ -1045,6 +1084,17 @@ mappings remain valid. Verify the actual backend's lifetime requirements and inv
 do not transplant another runtime's compiler flags without reproducing its failure case.
 
 ## 11. Kernel Subsystem
+
+### First GPU Profiles
+
+G1 measures one complete contiguous Gemma step before optimizing any component. Keep a common BF16 fallback and separate
+tuning records for B200 and RTX PRO 6000. Select providers by actual device capabilities, head shape, dtype, workspace
+and version. Never share a compiled artifact or timing choice solely because both GPUs are Blackwell.
+
+For G2–G4, test small-batch GEMV against GEMM, fused projections against individual contractions and the
+[hybrid attention layouts](#gemma-4-31b-state-layout) independently for prefill and decode. Preserve the distinct local
+and global rotary rules, shared raw projection, normalization, mask and softcap. Compare end-to-end step time, launch
+gaps, workspace and traffic with identical inputs and output checks. Defer routed experts to M3.
 
 ### Semantic API
 
@@ -1259,12 +1309,18 @@ feature buffer persists. Ordinary decoding must not materialize these features. 
 commit, rollback and completion-safe reclamation rules as draft state. Pin draft and target checkpoint compatibility.
 Invalidate stale features on weight changes. An RL update may require disabling or recalibrating the drafter.
 
-For Mini, use ordinary target decode as the control and qualify its supplied three-layer DSpark drafter after M1.
-Capture the running partial block residual immediately before logical visits 5, 23 and 41 (zero-based) and the final
-normalized hidden state at boundary 48. Rebuild or invalidate draft feature state on policy changes and fork/rollback.
-Use block proposals and target verification with fixed budgets first. Read the released drafter's configuration
-before fixing the draft program. DSpark-family drafters are reported to add a sequential correction head after the
-block backbone, which becomes a bounded inner loop of the draft step. [Target tap locations](https://github.com/vllm-project/vllm/blob/4c616217b466d94c2dcce8fd2d0c346cc48a2bed/vllm/models/inkling2/nvidia/loop.py#L347-L397) · [Release integration](https://huggingface.co/blog/inkling2mini#speculative-decoding)
+For Gemma in M2, bind the [released assistant](crates/ryft-models/src/gemma/assistant.rs) to a read-only view of the
+committed target cache. Keep tentative continuations private. Check rejection and early stops across local window
+rollover and global page boundaries against ordinary decoding before adapting width to observed load.
+
+For Mini in M3, use ordinary target decode as the control and qualify its supplied three-layer DSpark drafter. Capture
+the running partial block residual immediately before logical visits 5, 23 and 41 (zero-based) and the final normalized
+hidden state at boundary 48. Rebuild or invalidate draft feature state on policy changes and fork/rollback. Use block
+proposals and target verification with fixed budgets first. Read the released drafter's configuration before fixing the
+draft program. DSpark-family drafters are reported to add a sequential correction head after the block backbone, which
+becomes a bounded inner loop of the draft step.
+
+[Target tap locations][mini-taps] · [Release integration](https://huggingface.co/blog/inkling2mini#speculative-decoding)
 
 Prove the verifier's declared greedy or stochastic distribution contract, including grammar/logits processing; do not
 infer stochastic exactness from greedy agreement or from a method's headline claim. Charge feature extraction,
@@ -1335,13 +1391,12 @@ and [ARC](https://arxiv.org/html/2611.29156v1) motivate the completion and cohor
 
 ### Context and action records
 
-Keep an append-only event log from which the learner can reconstruct the exact context of **each action**.
-A generation identifies its parent and records retained and inserted token spans, media bytes or immutable
-references with digests, preprocessing revision, positions, segment and attention masks, and action offsets.
-Record tool observations with zero action weight. Represent truncation, compaction and branches as new views
-over those events. Reuse only the exact matching ancestor. The
-[Mini renderer](crates/ryft-models/src/renderers/inkling_2.rs) sorts tool arguments, so even a parse and render
-round trip can change the prefix.
+Keep an append-only event log from which the learner can reconstruct the exact context of **each action**. A generation
+identifies its parent and records retained and inserted token spans, media bytes or immutable references with digests,
+preprocessing revision, positions, segment and attention masks, and action offsets. Record tool observations with zero
+action weight. Represent truncation, compaction and branches as new views over those events. Reuse only the exact
+matching ancestor. The [Mini renderer](crates/ryft-sequences/src/renderers/inkling.rs) sorts tool arguments, so even a
+parse and render round trip can change the prefix.
 
 Return sampled IDs, action masks, raw model and actual behavior logprobs, stop and truncation reasons, and
 references to the realization, processor configuration, RNG and actual execution profile. Preserve sampled
@@ -1510,10 +1565,10 @@ handoff contract and role model above are meant to leave them possible. None is 
 - Python bindings wrap the Rust API; they do not become an internal execution plane.
 
 Keep protocol conversion, a canonical conversation representation, model-specific prompt/token encoding, and streamed
-output parsing separate from execution. Use the pinned Inkling renderer and image processor for the first model.
-Version templates with the tokenizer; test tool/reasoning boundaries, stop sequences split across chunks, token usage,
-and round-trip protocol fixtures. User text resembling control tokens must remain text unless explicitly encoded as
-trusted structure. Rendering a schema in a prompt does not enforce it: structured decoding remains an engine contract.
+output parsing separate from execution. Pin the Gemma renderer and image processor for M1. Version templates with the
+tokenizer; test tool/reasoning boundaries, stop sequences split across chunks, token usage, and round-trip protocol
+fixtures. User text resembling control tokens must remain text unless explicitly encoded as trusted structure. Rendering
+a schema in a prompt does not enforce it: structured decoding remains an engine contract.
 
 ### Model loading and deployment artifacts
 
@@ -1554,8 +1609,9 @@ ownership, overlapped execution, and failure-safe state publication as new contr
 
 ### P0 — physical feasibility and first competitive profiles
 
-M1 requires correct tokens, routed execution, bounded memory and safe publication. Verify each optimization
-independently on the selected backend. An uncaptured or serialized profile can qualify on its measured results.
+P0 denotes backend priority. Start this work in **Phase 1**, after the GPU-free scheduler passes. M1 requires correct
+tokens, bounded memory and safe publication. Verify each optimization independently on both targets. An uncaptured or
+serialized profile can qualify on its measured results.
 
 - [ ] **Submission.** Establish the [receipt contract](#submission-commit-and-reclamation) before output
       reconstruction. Join [PJRT completion callbacks](crates/ryft-pjrt/src/programs.rs) and
@@ -1571,10 +1627,10 @@ independently on the selected backend. An uncaptured or serialized profile can q
       Use structurally disjoint windows or a qualified native provider with validated write sets. Test duplicate
       destinations, inactive rows and stale slot generations. Measure serialization on disjoint pages of one
       pool. Allow concurrency only at a granularity the backend proves safe.
-- [ ] **Profiles.** Build fixed-capacity profiles with active masks, lengths, slots and prediction rows. Pair
-      a CUDA paged attention path with a reference fallback. Qualify packed experts, scoring and provider
-      composition on the same execution path. Reuse the existing kernel ABI where possible. Version independently
-      distributed artifacts and declare the ROCm capability boundary.
+- [ ] **Profiles.** Build fixed-capacity profiles with active masks, lengths, slots and prediction rows. Pair a CUDA
+      paged attention path with a reference fallback. Qualify dense projections, scoring and provider composition on the
+      same execution path. Reuse the existing kernel ABI where possible. Version independently distributed artifacts and
+      declare the ROCm capability boundary.
 - [ ] **Overlap.** [Assertions and I/O](crates/ryft-xla/src/lowering/programs.rs) can introduce
       [host waits](crates/ryft-xla/src/execution.rs). Where valid, use functional state, explicit device status
       and guarded writes. Preserve required validation and effects. Trace metadata slots, future tokens, status
@@ -1604,260 +1660,158 @@ independently on the selected backend. An uncaptured or serialized profile can q
 
 ## 17. First milestone and execution plan
 
-**M1 is end-to-end Inkling 2 Mini inference on the released checkpoint.** A caller supplies messages (including an
-image), receives streamed tokens through the embedded Rust engine and scores the generated continuation. I2
-pairs the first full-checkpoint text generation with a reduced learner test. I5 completes image input and
-continuous batching on one worker group. Ordinary autoregressive generation uses the published expert
-quantization semantics. Full-checkpoint RL qualification, DSpark, HTTP and expert parallelism have later gates.
+**Build the scheduler first.** Phase 0 runs on a CPU with synthetic token IDs, logical pages and a dummy model. Phase 1
+substitutes real execution behind the same contracts. Together they deliver **M1**, embedded Gemma 4 31B inference with
+ordinary decoding, continuous batching, GPU prefix caching, image input and continuation scores. Qualify one B200 and
+one RTX PRO 6000 independently in aggregated mode with tensor parallelism of one.
 
-Use the checkpoint in the [model and training plan](plan-inkling-2-mini.md). Share its import mapping, renderer,
-visit schedule, vision encoder semantics, logical parameters and teacher-forced scorer. Reduced fixtures shrink
-widths, expert counts and sequence lengths while preserving all three passes, the six-layer attention pattern,
-independent histories, four message reads, both expert formats and image insertion for multimodal cases.
+| Milestone | Phases | Evidence required |
+|---|---|---|
+| M1 | 0, 1 | Deterministic CPU replay and measured host costs, then correct and competitive Gemma on each GPU |
+| M2 | 2 | Gemma assistant, host KV, retention and quantized inference measured separately and together |
+| M3 | 3 | Inkling 2 Mini release precision, DSpark and repeated learner updates using the same engine |
+| M4 | 4–6 | Additional models and profiles, hardened service, distributed and disaggregated execution |
 
-Use the pinned Transformers implementation for structure and compatible intermediate tensors and NeMo for BF16
-training gradients. For M1 record teacher-forced and incremental target scores from a pinned release-numerics vLLM
-or SGLang build, or a reference whose rounding has been validated against it. Their route-weight placement can differ
-in floating paths. Freeze container digests, settings and fixtures. [Model reference contracts](plan-inkling-2-mini.md#artifact-import-and-training-numerics)
+### Phase 0 — Scheduler and Dummy Executor
 
-### Phase 0 — model bring-up and physical feasibility in parallel
+Work in the proposed [embedded crate](#ryft-inference). Require only a Rust toolchain and ordinary CPU memory. No
+checkpoint, tokenizer, model implementation, XLA, PJRT, CUDA, Metal, network server or GPU allocation enters this phase.
+Use the production scheduler, queues, state service and output path. Keep synthetic computation and the virtual clock
+behind `conformance`. Do not branch on executor type in production logic.
 
 #### Remaining Phase 0 Work
 
-At `4acd5c9fe`, budget **about 9.5k production, 3.9k documentation and 20.1k test lines** for the remaining
-single-B200 work. The original checklist below defines acceptance. Its nine items remain open because each
-requires evidence beyond the existing components. The following steps separate implementation from qualification.
+Start A with a two-request trace. Admit a short request while a long prompt is still prefilling, cancel one row after
+submission and drain the other. Run the first benchmark from D as soon as B can schedule this trace at fixed capacity.
+Add C with scripted reservations and repeat D under cache pressure. Save the passing replay and CPU costs before
+starting model or accelerator work.
 
-**Already available**
+- [ ] **A. Request lifecycle and dummy model.** Submit one tokenized prompt through the real `StepPlan` contract. Give
+      the executor a finite profile catalog and a deterministic next token derived from seed, prefix and logical
+      position. Return a reproducible synthetic score for each token. Compare with a serial oracle that recomputes from
+      the original input. Results must survive chunking, slot reuse and batch permutation. Model compute and copy
+      completion as separate scheduled events. Supply a stable event tie-breaker, programmable delay and failure before
+      or after submission. Never sleep to advance virtual time.
+- [ ] **B. Scheduler and admission.** Start with [FIFO and round-robin](#first-scheduler-experiment). Exercise
+      continuous admission, bounded chunked prefill, decode, deadlines, aging, preemption, returning sessions,
+      cancellation and slow readers. Enforce limits on rows, query tokens, output credits and pending work. Compare
+      fixed and variable synthetic costs. Log candidate order, rejected work, reservations and decisions.
+- [ ] **C. Logical state.** Use append-only, bounded-window and tiny recurrent fixtures with the same scheduler.
+      Simulate two independent pools, partial-page copy-on-write, prefix hits, eviction and replay. Vary pool capacities
+      independently. Track leases and generations without allocating model-sized tensors. Exercise
+      [out-of-order completion](#submission-commit-and-reclamation), stale callbacks, failed copies, caller drop and a
+      canceled parent with pending descendants. Check output and state after every transition.
+- [ ] **D. Replay and benchmark.** Run the [CPU protocol](#cpu-scheduler-benchmarks) against A–C. Save a reproducible
+      baseline and minimal failing traces. Replay identical events under both policies, vary arrival order under fixed
+      seeds and confirm deterministic decisions for repeated runs of each policy.
 
-- [Mini import](crates/ryft-models/src/inkling/importer.rs) supports both floating masters and packed weights.
-  The [decoder](crates/ryft-models/src/inkling/decoder/mod.rs) has loss and chunked execution tests.
-  The [trainer](crates/ryft-experiments/src/inkling_2.rs) has reduced floating and block-scaled step tests.
-  Reuse the [renderer](crates/ryft-models/src/renderers/inkling_2.rs) and
-  [image processor](crates/ryft-models/src/inkling/vision.rs). These do not establish release first-token parity.
-- The [B200 protocol](plan-inference-performance-metrics.md#b200-measurement-protocol) pins the Mini checkpoint,
-  competitor versions and Fleet replay. [Section 18](#18-benchmark-and-acceptance-strategy) gives numeric goals.
-  Those competitor runs used a different concurrency and context envelope from the first Ryft experiment.
-- [Grouped page submission and commit](crates/ryft-kernels/src/pages.rs),
-  [completion through reconstruction errors](crates/ryft-xla/src/execution.rs) and
-  [persistent compiler caches](#compiler-and-cache-reuse) exist. The engine still has to coordinate row commits,
-  join copy completion and prove reuse for its own profiles.
-- [Routed projections](crates/ryft-models/src/experts.rs), [tiled scores](crates/ryft-models/src/scoring.rs)
-  and [CUDA comparison tests](crates/ryft-experiments/src/inkling_2_decode/benchmark.rs) provide reference paths.
-  The [Blackwell tests](#blackwell-evidence-and-limits) cover a different attention layout. They cannot qualify
-  Mini's combined state updates or prove packed expert residency.
-
-**Order and estimates**
-
-Start A, B and C independently. C through E establish the executor. Run F and I in parallel once E passes and
-the required inputs are ready. G and H can proceed independently of the engine. J joins both tracks. Dependencies
-below govern acceptance. Test cases and inputs can be prepared earlier.
-
-| Step | Requires | Production | Docs | Tests | Total |
+| Step | Scope | Production | Tests | Docs | Total |
 |---|---|---:|---:|---:|---:|
-| A. Release fixtures | — | 410 | 240 | 800 | 1,450 |
-| B. Workloads and memory budget | — | 110 | 220 | 1,790 | 2,120 |
-| C. Engine contracts | — | 1,813 | 778 | 2,228 | 4,819 |
-| D. Virtual clock and faults | C | 1,570 | 470 | 4,000 | 6,040 |
-| E. Compiled executor | D | 1,790 | 550 | 2,850 | 5,190 |
-| F. Cache reuse | E | 540 | 240 | 750 | 1,530 |
-| G. Packed experts | A, B | 1,000 | 420 | 1,930 | 3,350 |
-| H. Prediction rows and scores | A, B | 100 | 120 | 920 | 1,140 |
-| I. Paged attention | B, E | 1,710 | 515 | 2,860 | 5,085 |
-| J. Changing batch | F, G, H, I | 500 | 320 | 2,005 | 2,825 |
-| **Remaining** | | 9,543 | 3,873 | 20,133 | 33,549 |
+| A | Contracts and dummy executor | 2,793 | 4,672 | 1,068 | 8,533 |
+| B | Admission and scheduling | 3,250 | 7,700 | 940 | 11,890 |
+| C | Logical pages and prefixes | 4,020 | 8,000 | 1,155 | 13,175 |
+| D | CPU replay and benchmarks | 258 | 2,000 | 355 | 2,613 |
+| **Phase 0** | **Included in M1** | 10,321 | 22,372 | 3,518 | 36,211 |
 
-**Completion checks**
-
-- [ ] **A. Freeze the reference inputs.** Run the reduced token-to-loss test with the pinned configuration.
-      Record artifact digests, rendered IDs, image spans and both import views. Save independent first-token
-      scores and IDs for the released Mini checkpoint and known W13 and W2 tiles for both expert formats.
-      Reject stale or mismatched fixtures. A matching generated string alone cannot validate rounding.
-- [ ] **B. Freeze the experiment.** Register parity, interactive, saturation and rollout traces with thresholds,
-      unsupported combinations and environment metadata. Derive live KV, convolution state, metadata, weights
-      and scratch bytes for the four-slot envelope below. Compare with measured available memory before launch.
-- [ ] **C. Define the smallest executable contract.** Create the crate and feature boundaries in
-      [section 6](#6-crate-boundaries). Define plans, leases, generations, submission receipts, completion
-      and per-row commit decisions. Compile without a backend. Test rejection before access versus uncertain
-      submission. Defer the public streaming engine to Phase 1.
-- [ ] **D. Prove ordering without a GPU.** Drive append-only, sliding-window and recurrent state through the
-      same virtual clock. Run [the overlapping A/B and B/C launches](#submission-commit-and-reclamation).
-      Inject cancellation, stale callbacks, failed reconstruction, caller drop and late failure. Assert exact
-      publication order, quarantine on uncertain writes and exactly-once reclamation after quiescence.
-- [ ] **E. Repeat on a tiny XLA program.** Use fixed shapes and serialized uncaptured launches. Track the native
-      receipt through computation and copies. Delay token feedback, swap same-shaped K/V outputs and retain a
-      cloned shard. Verify alias identity, actual bytes copied, metadata lifetime and safe reuse against D.
-- [ ] **F. Measure compilation and reuse.** Bind one live compiler. Run fresh processes with disk caching off,
-      empty, kernel-only warm, executable-only warm and both warm. Change the enclosing program and kernel
-      independently. Check results and hit counters and separate binding, admission, load, compile and first-run time.
-- [ ] **G. Qualify the packed projections.** Use A's references for one real NVFP4 and one MXFP8 layer.
-      Exercise one and four decode rows, prefill, inactive rows and skew. Check scales, top-eight IDs, weights
-      before W2 quantization and outputs. Inspect actual grouped work, persistent bytes, peak scratch and cold
-      compilation. Reject a provider that expands all experts. Record unsupported profiles explicitly.
-- [ ] **H. Qualify scoring.** Compare selected and tiled scores with the dense head on identical hidden states.
-      Include empty and repeated rows, shifted labels and chunk boundaries. Measure normalization error, time,
-      peak temporary logits and whether a chunk with zero predictions skips the vocabulary projection.
-- [ ] **I. Qualify Mini's page updates.** Compare a contiguous oracle with private replacement on CUDA.
-      Cover 24 query and eight KV heads, local and global visits, relative scores, sink and convolution history.
-      Check untouched bytes and generations under ring wrap, shared tails, duplicate destinations and failures.
-      Inspect buffer assignment and copy traffic. Require separate evidence before enabling in-place updates.
-- [ ] **J. Run the changing batch.** Replace a row while a prior readback is delayed. Vary lengths and page IDs.
-      Compare accepted tokens and state with the serialized oracle. Trace packing through release, report peak
-      bytes and host stalls, and choose the first optimization. Carry the trace to I5 for full-checkpoint replay.
-
-**Estimate basis**
-
-The [step-by-file CSV](plan-inference-phase-0-estimates.csv) allocates incremental non-blank lines to each step.
-The table below sums repeated paths. It covers 12 existing and 18 proposed files. Inline tests and test-only
-benchmark modules count as tests. Rustdoc and guides count as documentation. Hardware time, generated data,
-training work, optional capture, custom native kernels and full-model I5 integration are outside these counts.
-
-The [original allocation](plan-inference-estimates.csv) reserves 45,000 lines for Phase 0. The revised estimate is
-11,451 lines lower. That difference includes reuse, changes in scope and reclassification of test-only code.
-It does not measure completed lines or percent completion. Use this estimate in place of the Phase 0 row when
-forecasting remaining work. Keep the original row for the [whole-roadmap comparison](#21-implementation-size-estimate).
-
-Assume the existing PJRT, XLA, page pool and readback contracts suffice for serialized execution. Reopen those
-paths only if D, E, F or I exposes a missing guarantee. Reuse the competitor recipes and defer a service client
-and Gemma-specific work. Keep portable fixture loading outside the cuTile feature. The attention estimate covers
-a feasibility probe in the future provider module. Reconcile reuse before estimating its Phase 1 production path.
-The largest uncertainties are packed prefill support and page ownership. Re-estimate after E, G and I.
-
-<details>
-<summary>Remaining lines by repository path</summary>
-
-| Repository path | Steps | Production | Docs | Tests | Total |
-|---|---|---:|---:|---:|---:|
-| `Cargo.toml` | C | 3 | 0 | 0 | 3 |
-| `crates/ryft-experiments/Cargo.toml` | J | 0 | 0 | 5 | 5 |
-| `crates/ryft-experiments/README.md` | A, B, G | 0 | 280 | 0 | 280 |
-| `crates/ryft-experiments/src/bin/inkling_2_decode.rs` | A, B, H | 250 | 90 | 380 | 720 |
-| `crates/ryft-experiments/src/inkling_2_decode/benchmark.rs` | B, G, H, J | 0 | 260 | 2,010 | 2,270 |
-| `crates/ryft-experiments/src/inkling_2_decode/cohorts.rs` | B | 0 | 0 | 450 | 450 |
-| `crates/ryft-experiments/src/inkling_2_decode/experts.rs` | G | 800 | 220 | 1,000 | 2,020 |
-| `crates/ryft-experiments/src/inkling_2_decode/metrics.rs` | B, J | 0 | 0 | 550 | 550 |
-| `crates/ryft-experiments/src/inkling_2_decode/mod.rs` | B | 10 | 10 | 20 | 40 |
-| `crates/ryft-experiments/src/inkling_2_decode/traces.rs` | B, J | 0 | 0 | 600 | 600 |
-| `crates/ryft-experiments/src/inkling_2_fixtures.rs` | A | 250 | 75 | 450 | 775 |
-| `crates/ryft-experiments/src/lib.rs` | A | 10 | 10 | 20 | 40 |
-| `crates/ryft-inference/Cargo.toml` | C | 70 | 8 | 18 | 96 |
-| `crates/ryft-inference/README.md` | C, F, J | 0 | 340 | 0 | 340 |
-| `crates/ryft-inference/src/conformance.rs` | D | 1,250 | 350 | 2,200 | 3,800 |
-| `crates/ryft-inference/src/executors.rs` | C, D | 870 | 260 | 1,250 | 2,380 |
-| `crates/ryft-inference/src/lib.rs` | C | 90 | 120 | 60 | 270 |
-| `crates/ryft-inference/src/scheduling.rs` | C, D | 550 | 190 | 800 | 1,540 |
-| `crates/ryft-inference/src/states/mod.rs` | C, D | 550 | 180 | 900 | 1,630 |
-| `crates/ryft-inference/src/xla/attention.rs` | I | 1,000 | 290 | 1,500 | 2,790 |
-| `crates/ryft-inference/src/xla/conformance.rs` | E, F, I, J | 1,760 | 510 | 2,450 | 4,720 |
-| `crates/ryft-inference/src/xla/mod.rs` | E, I | 100 | 55 | 110 | 265 |
-| `crates/ryft-inference/src/xla/profiles.rs` | E, F | 680 | 210 | 850 | 1,740 |
-| `crates/ryft-inference/src/xla/states.rs` | E, I | 1,000 | 300 | 1,350 | 2,650 |
-| `crates/ryft-inference/tests/feedback.rs` | E, J | 0 | 0 | 950 | 950 |
-| `crates/ryft-inference/tests/submission.rs` | D, I | 0 | 0 | 1,300 | 1,300 |
-| `crates/ryft-models/src/experts.rs` | G | 120 | 40 | 300 | 460 |
-| `crates/ryft-models/src/inkling/decoder/layers.rs` | G | 80 | 30 | 200 | 310 |
-| `crates/ryft-models/src/inkling/importer.rs` | A | 50 | 25 | 180 | 255 |
-| `crates/ryft-models/src/scoring.rs` | H | 50 | 20 | 230 | 300 |
-| **Remaining** | | 9,543 | 3,873 | 20,133 | 33,549 |
-
-</details>
+The [step estimates](plan-inference-phase-0-estimates.csv) count non-blank lines. Each path sums to the corresponding
+Phase 0 allocation in the [roadmap](plan-inference-estimates.csv).
 
 #### Phase 0 Acceptance Checklist
 
-- [ ] Use the [T0 import views](plan-inkling-2-mini.md#t0-specify-the-model-at-the-file-boundary) and
-      [T4 expert fixtures](plan-inkling-2-mini.md#t4-qualify-release-precision-and-trainable-exports). Run a reduced
-      token-to-loss step and obtain a pinned full-checkpoint first-token fixture. Stage the renderer, processor
-      and small test inputs with the same artifact manifest.
-- [ ] Start on one NVIDIA Blackwell worker in aggregated mode. Proposed first experiment is one B200, at most four
-      sequences, 4,096 combined positions per sequence, including image tokens, with generation capped at 128. Budget
-      pool capacity from the actual live groups and lengths. Record precise hardware, available memory, topology, and
-      software before the first run. Expand beyond this envelope only with measured headroom.
-- [ ] Register separate parity, interactive-serving, saturated and rollout traces and section 18's thresholds before
-      tuning. Pin the supported vLLM and SGLang Mini recipes. Include unsupported precision/feature combinations in the
-      report. A DeepSeek-only implementation supplies mechanism experiments.
-- [ ] Exercise the [submission and commit tests](#submission-commit-and-reclamation) with a Rust executor and
-      virtual clock. Use append-only, windowed and tiny recurrent models with one scheduler. A tiny compiled
-      XLA model checks real aliases, metadata slots, completion and token feedback. Start serialized and
-      uncaptured. Qualify additional capabilities under [P0](#p0--physical-feasibility-and-first-competitive-profiles).
+- [ ] Build with no default features and test again with only `conformance`. Check the dependency graph for accidental
+      runtime or model dependencies. The commands below describe the planned crate and benchmark.
+
+```sh
+cargo test -p ryft-inference --no-default-features
+cargo test -p ryft-inference --no-default-features --features conformance
+cargo bench -p ryft-inference --no-default-features --features conformance --bench scheduling
+```
+
+- [ ] Match the serial oracle for every accepted token and score. No canceled output, duplicate publication,
+      cross-domain reuse, early reclamation or budget violation is allowed. Drain to zero outstanding receipts and
+      leases after resolving all injected fences and clearing retained prefixes. Quarantine unknown outcomes.
+- [ ] Prove progress under feasible load with the registered fairness bound. Under overload reject or expire explicitly,
+      preserve bounded memory and recover after the burst. Publish CPU costs separately from simulated deadlines. Keep
+      physical layout, aliasing and performance assumptions provisional until G1–G4.
+
+### Phase 1 — Gemma 4 31B on B200 and RTX PRO 6000
+
+Use [`google/gemma-4-31B-it`][gemma-target] and the
+[benchmark manifest](plan-inference-performance-metrics.md#b200-measurement-protocol). Keep speculation and host KV off.
+Start with one request, then four for debugging and 16 for qualification. Use up to 4,096 combined positions per
+sequence including media and completion for the initial profiles. Reserve 64 generated tokens on Fleet. Run longer
+streams with inputs that fit or qualify a larger profile separately. Measure usable memory and peak allocations on each
+machine before increasing concurrency.
+
+- [ ] **G0. Reference and controls.** Pin weights, configuration, tokenizer, renderer, image processor, numerical
+      settings, software images and independent logits and score fixtures. Use reduced shapes for differential tests
+      and the full BF16 checkpoint for acceptance. Check that BOS occurs exactly once. Compare raw completions
+      with chat inputs, check stops, positions and masks, and compare softcapped scores from teacher forcing and
+      incremental decoding. Freeze tolerances and held-out prompts before tuning. Collect the
+      [two GPU baselines](#gpu-qualification).
+- [ ] **G1. First token and sustained decode.** Replay the Phase 0 submission and failure cases with a
+      tiny compiled executor on the physical ABI. Prove aliases, metadata slots, token feedback and completion
+      under [P0](#p0--physical-feasibility-and-first-competitive-profiles). Then run the full contiguous model
+      with one resident weight set and serialized completion. Trace launch gaps, device traffic, intermediate
+      materialization and selected-row sampling. Compare ordinary execution, supported command buffers and a
+      bounded device loop including cancellation latency. Keep the fastest correct variant for each device.
 - [ ] Warm the first profiles with one live compiler. Check [both cache tiers](#compiler-and-cache-reuse)
       in fresh processes with caching disabled, empty, each tier warm alone and both warm. Verify hits and
       results. Report binding, admission, artifact load, XLA compilation or restore and first execution separately.
       Change the enclosing program and then the kernel to check which work repeats.
-- [ ] Run the Mini plan's [selected expert benchmarks][selected-experts] for decode and prefill. Record which provider
-      qualifies for each profile, its cold compilation cost and its peak memory use. Verify that packed weights stay
-      resident across layer visits. Compare packed tiles, scales, weighted activations and outputs with the T4 fixtures.
-      Exclude all-expert dequantization and dense execution from M1 qualification. Reuse the [routed test][routed] for
-      ordering, cancellation and generation checks. Its floating projections serve only as a control.
+- [ ] **G2. Prefill and streaming.** Render, prefill in chunks, emit tokens, stop and score through the Rust API.
+      Check the first action after every chunk and a tool insertion. Measure cold startup and warm TTFT separately.
 - [ ] Benchmark selected prediction rows and tiled scoring against the dense head. Trace temporary logits, peak
       memory, score alignment, normalization error and elapsed time. Verify that intermediate prefill chunks
       without prediction rows can skip the head.
-- [ ] Probe paged CUDA attention with Mini's 24:8 head layout, learned relative scores and sink, local and global
-      visits, mixed lengths and convolution updates. Compare contiguous execution, private page replacement and a
-      qualified in-place path if available. Check every touched and untouched page, tail and generation. Include
-      inactive lanes, ring wrap, shared prefixes, partial writes, cancellation and unknown quiescence. Inspect HLO,
-      buffer assignment and traces for hidden copies, whole-pool serialization and metadata-slot lifetime.
-- [ ] Exercise a changing batch on the tiny compiled model. Replace one row between launches, change lengths and
-      page IDs, and delay a previous readback. Repeat at I5 with the full model. Include packing, upload, routing,
-      attention, scoring, sampling, status transfer, acceptance and release. Account for preparation, rebinds,
-      device time, host idle time and peak live bytes. Use the complete trace to choose the first optimization.
+- [ ] **G3. Physical paging.** Replace contiguous state with [two paged pools](#gemma-4-31b-state-layout).
+      Compare contiguous, private replacement and any in-place path at lengths 1,023, 1,024 and 1,025 and across
+      page boundaries. Check untouched bytes, inactive lanes, wraparound, shared tails, reservation failure and
+      cancellation between pool completions. Inspect HLO, donation, copies and serialization. Inject a full prefix
+      hit and compare retained prediction and replay with cold decoding, including pending sampled tokens.
+- [ ] **G4. Continuous batching.** Admit during decode, change slots and pages, mix prefill and decode, delay
+      readback and stall one reader. Verify ordering, fairness and release against the Phase 0 traces. Refit
+      synthetic costs from real profiles separately per device. Run the single-request and fresh 16-slot controls.
+      Trace preparation, upload, attention, scoring, acceptance, release, host idle time and peak bytes.
+- [ ] **G5. Prefix reuse and multimodal acceptance.** Connect the prefix index to real pages. Exercise partial
+      hits, copy-on-write, eviction, pause, resume and cancellation with other rows active. Run the 16-slot replay
+      and a smaller working set with known hits. Verify the next distribution, output and scores against cold
+      execution. Process a real image, check span placement and visual attention masks across chunk boundaries.
+      Change pixels with identical placeholder IDs and reject the stale prefix. Repeat concurrent streaming and
+      scoring on both devices. Record unsupported profiles and misses against [section 18](#gpu-qualification).
 
-Start with functional contiguous buffers and serialized completion wherever necessary to obtain correct tokens.
-Stabilizing a shared mutable arena requires a proven physical ownership and completion mechanism. Adding overlap,
-graph replay or a performance claim requires the corresponding trace and fault evidence. These experiments can
-continue while the reference model generates its first tokens.
+M1 requires all six steps. Record correctness and performance separately per device. A failure to fit or meet a goal
+leaves that qualification open. Defer learner integration, public serving and the S4 comparison.
 
-### Phase 1 — full-checkpoint generation, then continuous serving
+### Phase 2 — Advanced Gemma Inference
 
-| Integration gate | Deliverable | Acceptance |
-|---|---|---|
-| I1. Full-sequence reference | One model definition, trainable reduced instance, full released weights, renderer and scorer. | Match layer taps, selected experts, loop boundaries and next-token scores against pinned fixtures. Import the tensors by physical layer exactly once. |
-| I2. Text and learner integration | Render, prefill contiguous state, decode, stream, stop and score through the embedded API. Run the reduced T1 learner fixture in parallel. | Match incremental and teacher-forced scores across chunks and the local window. Detect a perturbed visit. Pass the [action-gradient test](#learner-acceptance) and publish a real reduced update. |
-| I3. Image-conditioned output | Preprocess a real image, encode it, map patch outputs to the rendered positions and run I2 on the combined prompt. | Match visual embeddings, rendered IDs/positions and scores to an independent implementation. Change the pixels with fixed placeholder/token IDs and check the expected change in scores. Stream a complete answer to a held-out prompt. |
-| I4. Paged execution | Bind a state bundle to each sequence. Install the same model behind paged append/decode and fixed-capacity profiles. | Match I2/I3 across chunking, partial pages, local eviction, mixed prompt lengths and batches. Include convolution histories in checkpoint/cancellation tests. Suppress rejected or failed writes and reclaim after the last fence. |
-| I5. Continuous stream and score | Admit a second request during decode, interleave bounded prefill and decode, stream completed tokens, cancel one request and score the other's exact token history. | Run real text and image fixtures on the full checkpoint. Show bounded memory, stop reasons, independent output-token counts, no per-token compile, and correct reuse of a canceled slot. Measure TTFT, ITL, HBM, compute, state traffic and idle time. Record performance gaps. |
+Keep the M1 control unchanged. Profile the [pinned assistant][gemma-assistant], host KV and their combination on each
+GPU. Measure quantization separately at matched quality and include conversion and resident storage.
 
-**I2 learner test.** Use two branches and one tool observation. Export an immutable realization and replay
-before and after the update. Delay a shard export and attempt another donating update. Verify that the update
-waits or the export uses independent storage. Inject conversion failure. The old worker must still score its pinned
-fixture and no reader may observe a partial snapshot.
-
-**I4 state test.** Inject a complete prefix hit at a page and local-window boundary before building the
-production index. Fork with two samplers. Test a retained row and replay, a pending token, a rejected draft
-and a stop in conformance. Check the next distribution, subsequent state, RNG position, action offsets and
-visible stream against cold execution. Exercise private hypothetical histories with the two-token example
-in [section 12](#speculation). These tests require neither a production drafter nor a remote transport.
-Save separate tuning and held-out traces with per-visit lengths, page mappings, route histograms and prediction
-rows. Record the reference state changes, route IDs and selected log probabilities for provider comparisons.
-
-**I5 lifecycle test.** Stream, pause, resume and score one trajectory with another request in flight. Use a
-stalled reader, delayed callback and cancellation. Verify bounded queues, no duplicate output after resume,
-continued progress for peers and completion-safe slot reuse. Record uncached length, state location, prediction
-rows, domain and realization compatibility. Exercise transfer reservations in the simulator.
-
-An instrumented or emulated computation qualifies for numerical validation only when it preserves the selected
-activation/weight rounding and all non-linearities. Record emulation, storage expansion and transfers. Native
-mixed-format providers enter when they pass the same fixtures and win on the intended shapes. Capture/replay,
-prefix reuse, DSpark, a sharded trainer and production service packaging each have separate acceptance criteria.
-A BF16 dequantized pass remains diagnostic until release-format parity passes. M1 requires T4 forward semantics
-on routed packed inputs, with verified emulation permitted for arithmetic. T2 full tuning and T4 fast backward
-can proceed independently. Start full-checkpoint rollout qualification when I2 and a trainable checkpoint
-are available.
-
-### Phase 2 — prefix reuse, mixed scheduling, and retention
-
+- [ ] Start speculation with deterministic suffixes, fixed-width profiles and device-side target sampling
+      with prefix matching. Pass the enumerated-distribution tests. Qualify stochastic chain or block verification
+      only for supported proposals. Measure the cost of retained probabilities and rollback.
+- [ ] Qualify Gemma's assistant with fixed widths and exact rollback before adapting width to load, available
+      pages, acceptance and measured visible gaps. Include width zero. Aim for 175 output tokens/s at concurrency
+      one on B200. Compare p95 and worst per-request gaps at 16 before enabling drafting under load.
+- [ ] Sweep host pool size and reuse distance across the eviction threshold. Count GPU hits, actual restores,
+      bytes in each direction, blocked copies and recomputation. Repeat with drafting enabled. Compare against
+      [the measured cache behavior](plan-inference-performance-metrics.md#interpreting-the-counters).
+- [ ] Evaluate reduced weight and KV precision independently with an explicit numerical and task-quality budget.
+      Keep the BF16 reference available for each supported profile.
 - [ ] Compare uncaptured execution with supported segmented and whole-step replay. Try dependent launch for
       eligible linked kernels only. Ablate fusion and graph replay separately on low-latency and saturated workloads.
-- [ ] Replay I4 and I5 with a model-sized page pool. Vary distinct pages touched, prefix reuse and placement
+- [ ] Replay G3–G5 with a model-sized page pool. Vary distinct pages touched, prefix reuse and placement
       independently of logical length. Include a working set across visits larger than device L2, local-window
-      transitions, one to four active rows, changing membership and mixed prefill/decode. Record bytes read and written,
+      transitions, one to 16 active rows, changing membership and mixed prefill/decode. Record bytes read and written,
       time per visit, complete step latency and deadline misses. Use these traces to rank the Phase 4 experiments.
-- [ ] Add prefix indexing, partial-page COW, eviction and preemption with replay. Compare selective and periodic
+- [ ] Tune eviction and preemption with replay. Compare selective and periodic
       [checkpoint retention](#checkpoint-retention) under the same capacity. Include producer mismatches and
       cross-profile fallback. Distinguish a matching key from a resumable boundary.
 - [ ] Evaluate grouped cascade decode attention with reusable runtime group metadata, ordinary paged fallback, and
       deadline/fairness bounds. Start with independent groups; gate hierarchy on measured benefit.
 - [ ] Tune chunked prefill and mixed `extend` execution against homogeneous profiles using token and state budgets.
-      Add deadlines/slack, fairness/starvation bounds, and deterministic scheduler decision replay. Compare calibrated
+      Replay the same deadlines and fairness bounds with calibrated costs. Compare calibrated
       time-budgeted chunks with fixed chunks under mixed context lengths, including prediction error and fallback.
 - [ ] Extend pause and resume with session retention, expiry and cost-aware admission for returning tool calls.
       Choose keep, demote or drop per paused sequence from the predicted pause and measured reload cost, and compare
@@ -1878,17 +1832,47 @@ are available.
       prefix/suffix lengths, and independent/nested roots. Charge grouping/planning costs and measure KV traffic.
       Diagnose padding, launch, kernel, and state-memory costs against the registered budgets.
 
-Phase exit: the first full Mini workload/SLO envelope is reproducible against pinned baselines with bounded starvation,
-stable memory, and attributable latency and goodput. State and request invariants remain shared across executors.
+Pass when the advanced Gemma runs are reproducible against pinned baselines, with bounded waits, stable memory and
+measured latency and goodput. Keep the same state and request invariants across executors.
 
-### Phase 3 — weight updates and rollout qualification
+### Phase 3 — Inkling 2 Mini, Weight Updates and Rollouts
 
-Build on the reduced I2 learner test. Full-checkpoint qualification can proceed independently of Phase 2 tuning.
+Use the [Mini model and training plan](plan-inkling-2-mini.md). Keep physical parameter sharing and all logical visits,
+independent histories and image insertion in reduced fixtures. Validate release numerics with pinned reference outputs
+before using the [Mini performance targets](#reproducible-mini-baseline). Reuse G0–G5's scheduler and test protocol. A
+floating expert pass is diagnostic until the packed T4 forward contract passes.
+
+- [ ] Use the [T0 import views](plan-inkling-2-mini.md#t0-specify-the-model-at-the-file-boundary) and
+      [T4 expert fixtures](plan-inkling-2-mini.md#t4-qualify-release-precision-and-trainable-exports). Run a reduced
+      token-to-loss step and obtain a pinned full-checkpoint first-token fixture. Stage the renderer, processor and
+      small test inputs with the same artifact manifest. Preserve the three passes, four message reads and both expert
+      formats in reduced models. Pin Transformers for structural comparisons, NeMo for training gradients and a
+      release-precision serving reference for score and route checks. Include known W13 and W2 tiles.
+- [ ] Run the Mini plan's [selected expert benchmarks][selected-experts] for decode and prefill. Record which provider
+      qualifies for each profile, its cold compilation cost and its peak memory use. Verify that packed weights stay
+      resident across layer visits. Compare packed tiles, scales, weighted activations and outputs with the T4 fixtures.
+      Exclude all-expert dequantization and dense execution from Mini qualification. Reuse the [routed test][routed] for
+      ordering, cancellation and generation checks. Its floating projections serve only as a control.
+- [ ] Probe paged CUDA attention with Mini's 24:8 head layout, learned relative scores and sink, local and global
+      visits, mixed lengths and convolution updates. Compare contiguous execution, private page replacement and a
+      qualified in-place path if available. Check every touched and untouched page, tail and generation. Include
+      inactive lanes, ring wrap, shared prefixes, partial writes, cancellation and unknown quiescence. Inspect HLO,
+      buffer assignment and traces for hidden copies, whole-pool serialization and metadata-slot lifetime.
+- [ ] Compare Mini's supplied DSpark drafter with ordinary decoding and with the suffix proposer at low and high
+      concurrency, with explicit verification/rollback for KV, conv state and feature taps. Add adaptive width only
+      after a calibrated fixed-width baseline preserves the declared sampling distribution. Measure acceptance
+      against policy lag after weight updates.
+
+**Reduced learner test.** Use two branches and one tool observation. Export an immutable realization and replay before
+and after the update. Delay a shard export and attempt another donating update. Verify that the update waits or the
+export uses independent storage. Inject conversion failure. The old worker must still score its pinned fixture and no
+reader may observe a partial snapshot.
 
 - [ ] Change image bytes with identical placeholder IDs and repeat a continuation after an encoder refit. Verify
       reconstruction from the pinned media and confirm old image features and prefix pages cannot satisfy the new key.
 - [ ] Add snapshot prepare/validate/publish/drain/reclaim, version-aware cache invalidation, and bounded old-version
-      retention. Use the Phase 0 memory policy and add tensor parallelism now if required for double buffering.
+      retention. Use the measured per-device memory budget and add tensor parallelism now if required for double
+      buffering.
 - [ ] Generate and score a full-checkpoint group, compute a learner loss that uses the recorded behavior scores,
       update parameters or an adapter, and publish through disk or colocated transfer. Repeat without restarting.
       Require the expected score changes, stable pinned sessions and no recompilation of compatible programs.
@@ -1918,19 +1902,13 @@ Deliverables:
       justifies them. Complete conformance coverage alongside each feature.
 - [ ] Add grammar compilation/masking through a wrapped grammar engine, then deterministic-span fast forwarding with
       forced tokens verified by default.
-- [ ] Start speculation with deterministic suffixes, fixed-width profiles and device-side target sampling
-      with prefix matching. Pass the enumerated-distribution tests. Qualify stochastic chain or block verification
-      only for supported proposals. Measure the cost of retained probabilities and rollback.
-- [ ] Compare Mini's supplied DSpark drafter with ordinary decoding and with the suffix proposer at low and high
-      concurrency, with explicit verification/rollback for KV, conv state and feature taps. Add adaptive width only
-      after a calibrated fixed-width baseline preserves the declared sampling distribution. Measure acceptance
-      against policy lag after weight updates.
+
 - [ ] Use the [post-M1 comparison](#post-m1-kernel-optimization) if small-batch profiles show avoidable launches
       or memory traffic. Qualify a winning decode variant in the [service comparison][service-comparison].
 - [ ] Expand the adapter registry and evaluate quantized KV independently of the released expert formats. Batch
       requests with different adapters over shared base weights, with the policy revision pinned per rollout window.
 
-- [ ] Bring up Qwen3.6 27B as the second model, including hybrid recurrent/attention state behind the existing
+- [ ] Bring up Qwen3.6 27B as a subsequent model, including hybrid recurrent/attention state behind the existing
       `SequenceState` and scheduler contracts.
 - [ ] Benchmark phase-specific attention-DP/EP layouts, fused expert providers, packing and skew on Mini.
       Gate redundant expert placement/rebalancing on measured benefit and coherent map/weight publication.
@@ -1964,7 +1942,7 @@ to every candidate. Require the [service comparison][service-comparison] before 
   enabling the specialization for a release profile.
 - **Blackwell products.** If projections dominate, test `BF16` and `F16` local products with `F32` accumulation and only
   the epilogues the caller uses. Gate tensor-memory instructions on `sm_100a` support. Compare ordinary cuTile, XLA and
-  tuned library paths including any casts and packing. For an expert bottleneck, optimize the Phase 0 packed provider at
+  tuned library paths including any casts and packing. For an expert bottleneck, optimize the Phase 3 packed provider at
   observed route counts and skew. Measure both projections and the weighted reduction together. Revisit cross-device
   gathers only for a measured communication bottleneck.
 - **Blackwell hardware coverage.** On an RTX PRO 6000 Blackwell (`sm_120`), assemble, reload and execute the
@@ -2125,64 +2103,105 @@ expand their exit gates. No MAX performance result has been reproduced.
 
 ## 18. Benchmark and acceptance strategy
 
-### B200 Performance Goals
+### CPU Scheduler Benchmarks
 
-Start with [the measured Fleet controls](plan-inference-performance-metrics.md#targets-for-ordinary-decoding) on one
-B200 per replica. Keep GPU prefix caching enabled and disable speculative decoding and host KV offloading. For 64-token
-completions, target 10% more output than the faster engine at each load while matching the better p95 first-token,
-inter-token and end-to-end latencies at equivalent quality.
+Phase 0 has two measurements. **Virtual time** controls the order and duration of modeled work so policy comparisons are
+reproducible. **Wall time** measures real CPU work. Never add the two or present simulated latency, tokens/s or GPU
+utilization as inference measurements.
 
-| Model | One request | 16 concurrent requests | Same 16-slot trace repeated |
-|---|---|---|---|
-| Inkling 2 Mini | 238 output tokens/s | 714 output tokens/s | 2,155 output tokens/s |
-| Gemma 4 31B | 89 output tokens/s | 432 output tokens/s | 431 output tokens/s |
+| Workload | Change | Check |
+|---|---|---|
+| Idle and steady decode | 1, 4, 16, 64 and 256 active rows, empty and backlogged queues | Cost per decision and per scheduled row, wakeups, allocations |
+| Mixed arrival | One long prefill among short decodes, fixed chunks versus adaptive chunks | Queue delay, missed deadlines, maximum eligible wait, wasted padding |
+| Prefix churn | Cold, hot, partial and evicted prefixes, window and page boundaries | Physical pages charged once, replay distance, pool peaks and eviction rate |
+| Bursts and slow readers | Seeded open-loop arrivals below, at and above modeled capacity, then drain | Rejections, recovery time, bounded backlog and peer progress |
+| Failures | Delayed or reordered fences, duplicate completions, failed submissions and cancellations | Exact accepted output, no stale publication and no leaked reservations |
 
-For Mini, keep p95 time to first token within 55 ms at concurrency one and 1,117.4 ms at concurrency 16 on fresh
-prefixes. Keep p95 visible gaps within 3.9 and 7.0 ms respectively. Repeat the controls to establish variance before
-using them as release gates. Test drafting and host KV separately. Assess the
-[session and RL goals](#quantitative-targets-and-cost-budgets) on end-to-end workloads.
+1. Check in small synthetic traces with lengths, prefix identities, deadlines, output credits, seed, arrival order, pool
+   limits and profile costs. Include a fixed 98-request replay shaped like
+   [Fleet](plan-inference-performance-metrics.md#fleet-replay) using only lengths and synthetic IDs. Keep closed-loop
+   slots and open-loop arrivals separate. Compare the same trace under each policy, including a deliberately inaccurate
+   cost estimate.
+2. For policy results report simulated TTFT, visible gaps and queue delays at p50/p95/p99, fairness by arrival class,
+   deadline misses, admitted and completed requests, and recovery after overload. Register finite limits for eligible
+   wait, queue depth and memory before running. Fail on an invariant violation or an unexplained difference in repeated
+   decision logs. Retain the simplest policy that meets the declared limits.
+3. For CPU cost use optimized builds on a recorded host and thread count. Warm each case, then run at least five
+   independent trials of 10,000 decisions each. Report p50/p95/p99 microseconds per decision, decisions and scheduled
+   rows per second, allocator calls, peak resident memory and run-to-run spread. Measure scheduling alone with prebuilt
+   inputs and the entire event loop separately. Keep trace generation and file I/O outside timing. Retain outputs to
+   prevent dead-code elimination.
+4. Use the first passing run as a same-host baseline. Investigate a repeatable regression above 5% in p99 decision cost
+   or scheduled rows/s on fixed inputs. Recheck the full host budget on GPU because the dummy executor omits submission,
+   synchronization and real device traffic.
 
-### MacBook Development Goals
+### GPU Qualification
 
-On the 18-core M5 Max with 128 GiB unified memory, start with **512 input tokens and one request**. Aim for
-10% more aggregate output tokens/s than the
-[matched Metal runs](plan-inference-performance-metrics.md#matched-metal-runs)
-at equivalent quality. Round throughput up to two decimals. Match or improve each measured p95 latency in the same
-run. These are proposed local targets for a compatible backend. M1 qualification still uses Mini on Blackwell.
+Use the [measured Fleet controls](plan-inference-performance-metrics.md#targets-for-ordinary-decoding) for Gemma 4 31B
+BF16 with GPU prefix caching enabled, speculative decoding disabled and host KV offloading disabled. Match the
+[tokenizer control](plan-inference-performance-metrics.md#tokenizer-control), input IDs, streaming semantics and 64
+generated tokens. Measure one request, 16 fresh slots and the same 16-slot trace repeated in order (16R). Report
+throughput, RPS and all latency ceilings from the same run at equivalent quality.
 
-| Model and precision | Input | Batch | Min output tokens/s | Max p95 TTFT (ms) | Max p95 ITL (ms) | Max p95 E2E (ms) |
-|---|---|---:|---:|---:|---:|---:|
-| Inkling 2 Mini mixed | 128 | 1 | 27.08 | 123.1 | 44.1 | 2628.4 |
-| Inkling 2 Mini mixed | 512 | 1 | 25.18 | 324.8 | 44.0 | 2811.5 |
-| Inkling 2 Mini mixed | Fleet | 1 | 15.83 | 2079.6 | 46.3 | 4682.7 |
-| Inkling 2 Mini mixed | 512 | 4 | 72.78 | 930.8 | 52.0 | 3891.1 |
-| Inkling 2 Mini mixed | 512 | 8 | 101.97 | 1898.8 | 63.3 | 5538.8 |
-| Gemma 4 31B 4-bit | 128 | 1 | 24.81 | 222.8 | 46.4 | 2988.8 |
-| Gemma 4 31B 4-bit | 512 | 1 | 20.08 | 952.5 | 47.0 | 3683.2 |
-| Gemma 4 31B 4-bit | Fleet | 1 | 11.94 | 3499.8 | 45.4 | 6162.0 |
-| Gemma 4 31B 4-bit | 512 | 4 | 43.27 | 3310.8 | 57.2 | 6648.3 |
-| Gemma 4 31B 4-bit | 512 | 8 | 55.00 | 6551.5 | 64.3 | 10414.3 |
-| Gemma 4 31B BF16 | 128 | 1 | 7.73 | 256.3 | 152.2 | 9158.2 |
-| Gemma 4 31B BF16 | 512 | 1 | 7.41 | 746.3 | 150.9 | 9656.7 |
-| Gemma 4 31B BF16 | Fleet | 1 | 5.94 | 2964.7 | 157.6 | 12042.1 |
+#### B200 Performance Goals
 
-Use the same prompt order, weight formats, batch sizes and 64 greedy steps. Start each batch with empty KV and
-disable speculation and offloading. Time through synchronous token ID readback, including setup and tokenization
-only in throughput. Compare direct execution separately from streaming HTTP. Use full prompts to check quality
-and prefill. Truncated prompts can lose the instruction. Track peak allocator bytes and memory pressure alongside
-rates. Repeat on a quiet machine before gating changes because p95 TTFT and E2E are maxima in these small samples.
-Both CPU probes failed. Ryft still needs to demonstrate execution on Metal.
+| Slots | Min output tokens/s | Min RPS | Max p95 TTFT (ms) | Max p95 ITL (ms) | Max p95 E2E (ms) |
+|---|---:|---:|---:|---:|---:|
+| 1 | 89 | 1.40 | 125.5 | 12.6 | 805.5 |
+| 16 | 432 | 6.75 | 1,620.6 | 15.9 | 2,581.0 |
+| 16R | 431 | 6.74 | 1,650.2 | 18.6 | 2,582.3 |
 
-### Reproducible Mini baseline
+Use **9.5 ms mean steady-state decode time per token** at concurrency one as a B200 engineering target. Measure 256- and
+1,024-token streams to isolate sustained decode. Require zero new compilations after profile warmup and zero full-cache
+copies during steady-state decoding, including changing batches, on both devices. Report partial copies and peak memory
+separately. The original 16R GPU-only runs had zero prompt hits. Add a positive reuse control below measured cache
+capacity and a reuse-distance sweep around eviction.
 
-Reproduce the launch team's SGLang test if a B300 is available, with 1,024 input and 1,024 output tokens, concurrency
-1, 4, 16 and 64, TP1 and both ordinary and DSpark decoding. Record the exact image, flags, page size, attention and
-expert backend. Re-run the same cases for Ryft and a pinned Mini-capable vLLM build on the *same* device. Keep the
-B200 M1 measurements in their own hardware row. Then add heterogeneous lengths spanning the local window, image
-prefixes, tool waits, routing skew, open-loop arrivals and dynamic policy versions. Compare selected-action scores and
-matched output quality. Include encoder and draft time and HBM. Report single-stream latency, SLO goodput and
-throughput on identical generated-token accounting. [SGLang launch commands and results](https://huggingface.co/blog/inkling2mini#speculative-decoding)
-and [vLLM Mini serving recipe](https://recipes.vllm.ai/thinkingmachines/Inkling-2-Mini)
+#### RTX PRO 6000 Performance Goals
+
+No matched RTX PRO 6000 results are recorded yet. Before tuning, run vLLM and SGLang on the same machine, pin the exact
+edition, power limit, usable VRAM, driver, runtime, kernels and model versions, and repeat the three ordinary controls.
+Target 10% more output tokens/s than the faster engine at each load and match or improve the lower p95 TTFT, ITL and E2E
+independently. Derive RPS from the fixed output budget. Record the resulting numeric thresholds and manifests in the
+[metrics report](plan-inference-performance-metrics.md) before comparing Ryft.
+
+Start both machines with a measured breakdown of weights, KV, activations, graph memory, scratch, metadata and reserve.
+If a configuration cannot fit, publish the limiting allocation and largest common feasible profile. Retest all engines
+at that profile and leave the original cell open. Do not silently substitute quantized weights, offloading, extra GPUs
+or B200 rates. The serving limits in the [original runs](plan-inference-performance-metrics.md#engine-options) exceed
+the initial Ryft profile caps. Repeat with matched caps before making a like-for-like claim.
+
+#### Measurement Rules
+
+On both GPUs randomize engine order and repeat at least five warm trials on a quiet machine. Publish distributions and
+uncertainty, cold startup separately, request errors, TTFT, ITL and E2E at p50/p95/p99, per-request worst gap, mean time
+per output token, input and output rates, CPU usage, GPU activity, power, host and device peaks and cache occupancy.
+Increase the cohort before gating p99. Use the same client and transport boundary. Keep embedded timings separate from
+client-observed latency. Use a minimal streaming adapter for matched measurements without requiring the Phase 5 server.
+Cross-check totals against [vLLM][vllm-metrics] and [SGLang][sglang-metrics].
+
+Revalidate the [original single-pass targets](plan-inference-performance-metrics.md#limits-on-acceptance) against
+repeated controls before treating them as release gates. Record unsupported modes. Compare aligned log probabilities and
+held-out task quality as well as greedy matches. The short Fleet proxy omits tools and chat templates. Add real
+multi-turn sessions, images and tool waits for deployment claims.
+
+Keep the [MacBook measurements](plan-inference-performance-metrics.md#macbook-development-baselines) for later
+portability work. Running the CPU scheduler on a laptop requires no Apple-specific backend or optimization.
+
+### Reproducible Mini Baseline
+
+For M3, retain the [ordinary B200 targets](plan-inference-performance-metrics.md#targets-for-ordinary-decoding) of 238,
+714 and 2,155 output tokens/s at 1, 16 and 16R respectively, with the corresponding latency ceilings.
+
+Reproduce the launch team's SGLang test if a B300 is available, with 1,024 input and 1,024 output tokens, concurrency 1,
+4, 16 and 64, TP1 and both ordinary and DSpark decoding. Record the exact image, flags, page size, attention and expert
+backend. Re-run the same cases for Ryft and a pinned Mini-capable vLLM build on the *same* device. Keep the B200 Mini
+measurements in their own hardware row. Then add heterogeneous lengths spanning the local window, image prefixes, tool
+waits, routing skew, open-loop arrivals and dynamic policy versions. Compare selected-action scores and matched output
+quality. Include encoder and draft time and HBM. Report single-stream latency, SLO goodput and throughput on identical
+generated-token accounting.
+[SGLang launch commands and results](https://huggingface.co/blog/inkling2mini#speculative-decoding) and
+[vLLM Mini serving recipe](https://recipes.vllm.ai/thinkingmachines/Inkling-2-Mini)
 
 Use one client and identical arrival traces. Record the actual attention and expert implementations for prefill
 and decode, including fallback counts. Cross-check the [vLLM][vllm-metrics] and [SGLang][sglang-metrics]
@@ -2191,17 +2210,16 @@ Record how many accepted tokens each burst delivered.
 
 ### Primary envelope and performance hypotheses
 
-Use two primary workloads. For deployment, serve full-checkpoint Mini coding sessions with long prefixes, tool
-pauses, bursty resumptions and concurrent new arrivals on one NVIDIA worker group. Measure fixed-version service
-first, then the same sessions under weight churn. For RL, collect complete groups of multi-turn trajectories
-under repeated learner updates. Compare synchronous and bounded-lag policies separately. Keep short chat,
-low reuse and saturated generation as controls.
+For deployment, serve full-checkpoint Gemma coding sessions with long prefixes, tool pauses, bursty resumptions and
+concurrent new arrivals on one worker. In M3 repeat with Mini before and during weight churn. For RL, collect complete
+groups of multi-turn trajectories under repeated learner updates. Compare synchronous and bounded-lag policies
+separately. Keep short chat, low reuse and saturated generation as controls.
 
-Before Phase 0 exits, commit an experiment manifest containing exact hardware/device count/interconnect, checkpoint
-and tokenizer revisions, context/output-length distributions, arrival process, concurrency, pause/reuse distributions,
-sampling and quality policy, TTFT/ITL/E2E SLOs, fairness bounds and memory limits. For RL, fix the learner,
-cohort, group size and completion rule, number of groups `K`, grading and retry policy, maximum lag, update
-cadence, retained versions and trainer/transfer topology. Choose absolute bounds before tuning.
+At G0, record an experiment manifest containing exact hardware, device count, interconnect, checkpoint and tokenizer
+revisions, context/output-length distributions, arrival process, concurrency, pause/reuse distributions, sampling and
+quality policy, TTFT/ITL/E2E SLOs, fairness bounds and memory limits. For RL, fix the learner, cohort, group size and
+completion rule, number of groups `K`, grading and retry policy, maximum lag, update cadence, retained versions and
+trainer/transfer topology. Choose absolute bounds before tuning.
 
 ### Counting useful work
 
@@ -2223,6 +2241,8 @@ cadence, retained versions and trainer/transfer topology. Choose absolute bounds
 
 | Hypothesis | Mechanism and comparison | Success measure |
 |---|---|---|
+| Chunking protects decode latency. | Replay identical dummy costs and arrivals with FIFO and deadline-aware scheduling. | Fewer simulated deadline misses within the same memory and fairness bounds. |
+| Dense fusion reduces Gemma traffic. | Toggle projected rows, fused projections and residual fusion separately on each GPU. | Lower complete step latency with matching scores and bounded scratch. |
 | Routed experts and selected rows reduce step cost. | Compare grouped products and selected-row scoring with bounded dense references. Measure actual traffic, occupancy and temporary storage. | Lower full-step latency and memory at matched arithmetic. Verify routing and scores first. |
 | Overlap reduces host-induced GPU idle time. | Toggle device token feedback, lookahead and qualified graph replay independently. | Lower idle gaps and better SLO goodput or ITL within cancellation and wasted-work budgets. |
 | State-aware scheduling improves agent serving. | Prefix/session retention and mixed token execution; independently disable retention and mixed execution under the same memory budget. | More sessions meeting all SLOs per allocated GPU-second, bounded starvation and lower end-to-end agent latency. |
@@ -2252,13 +2272,18 @@ bring-up. The adoption screen guides engineering decisions. It leaves the tuner'
 
 ### Where to Spend the First Optimization Effort
 
-At one decode row with 4,096 positions, logical payloads per step include about 0.30 GB of live BF16 KV,
-0.92 GB of BF16 head weights, 2.58 GB of major BF16 attention projections over 48 visits and 1.84 GB of
-selected expert weights with block scales across 44 NVFP4 and four MXFP8 visits. These figures count uses.
-Caching, fusion, padding and rereads change actual HBM traffic. Profile the
-[projections](crates/ryft-models/src/inkling/decoder/mod.rs), grouped experts, vocabulary head and
-[loop controllers](https://vllm.ai/blog/2026-11-20-inkling2-mini)
-before prioritizing shared-prefix attention or speculation.
+For Gemma at batch one, start from the bytes of active weights read per step. The rough `31B × 2 bytes` proxy at 9.5 ms
+implies 6.53 TB/s. This is a B200 diagnostic, not a measured bandwidth or a requirement for RTX PRO 6000. Replace it
+with actual tensor extents excluding unused parameters. Measure bandwidth counters, reloads, launches, attention, small
+matrix products, head projection, sampling and host gaps. At 16 rows, repeat the breakdown under mixed arrivals and
+measure prefill interference before prioritizing kernel work.
+
+For Mini at one decode row with 4,096 positions, logical payloads per step include about 0.30 GB of live BF16 KV, 0.92
+GB of BF16 head weights, 2.58 GB of major BF16 attention projections over 48 visits and 1.84 GB of selected expert
+weights with block scales across 44 NVFP4 and four MXFP8 visits. These figures count uses. Caching, fusion, padding and
+rereads change actual HBM traffic. Profile the [projections](crates/ryft-models/src/inkling/decoder/mod.rs), grouped
+experts, vocabulary head and [loop controllers](https://vllm.ai/blog/2026-11-20-inkling2-mini) before prioritizing
+shared-prefix attention or speculation.
 
 Measure attention's share of the critical path. For example, tripling the speed of a serial component that
 takes 10% of a step saves only 6.7% of the step at fixed work. Recheck the complete step under changing load.
@@ -2271,7 +2296,7 @@ on an RTX PRO 6000. Measure it again on B200. Enable optimizations only inside d
 
 ### Quantitative targets and cost budgets
 
-Treat the following as engineering targets. Check baseline variance in Phase 0 and register thresholds before
+Treat the following as engineering targets. Check baseline variance on each target and register thresholds before
 tuning. Require repeated-run uncertainty to support an improvement. Report missed targets and the limiting cost.
 
 - **Competitive deployment.** Reach at least 95% of the best validated baseline's session goodput at matched
@@ -2302,7 +2327,7 @@ Kernel microbenchmarks and a complete model-step trace must agree with the end-t
 
 ### Workload matrix
 
-- pinned full-checkpoint Inkling 2 Mini text generation as the first acceptance surface;
+- pinned full-checkpoint Gemma 4 31B text generation as the first acceptance surface;
 - short interactive chat;
 - long prompt/short answer;
 - long-context multi-turn coding agent with high prefix reuse;
@@ -2315,7 +2340,7 @@ Kernel microbenchmarks and a complete model-step trace must agree with the end-t
 - overload and recovery with slow readers, returning sessions and a concurrent learner,
 - joint weight-churn/retention sweeps, including expiry, cold-prefix reconstruction, and old-version drain bursts;
 - speculative-friendly and speculation-hostile traces;
-- multimodal requests within the first milestone, plus dense and recurrent models for later extensibility checks.
+- multimodal requests within the first milestone, plus routed and recurrent models for later extensibility checks.
 
 ### Metrics
 
@@ -2343,8 +2368,8 @@ Kernel microbenchmarks and a complete model-step trace must agree with the end-t
   configuration under a common declared quality and probability-policy constraint, hardware/resource budget, and SLO.
   Publish quality tests, tolerances, output-length differences, and all configuration differences. Do not equate BF16
   parity with leadership over optimized production configurations or accept speedups caused by degraded outputs.
-- Reduced-shape and conformance models are correctness/development tools and never support competitive performance
-  claims; external-engine comparisons use the complete pinned Inkling 2 Mini checkpoint.
+- Reduced and conformance models test correctness and host costs. Use the complete pinned Gemma 4 31B checkpoint
+  for external comparisons in M1 and M2 and the corresponding Mini checkpoint in M3.
 - Warm and cold results are separate; compilation, model load, and prefix-cache warmup are reported.
 - Compare optimized supported configurations, not deliberately weak defaults.
 - Publish Pareto curves across concurrency/profile choices and all failure/unsupported cases.
@@ -2377,7 +2402,7 @@ Kernel microbenchmarks and a complete model-step trace must agree with the end-t
 | Risk | Consequence | Mitigation |
 |---|---|---|
 | XLA static semantics fight dynamic state | Copies, profile explosion, host sync | Rust-owned preallocated pools; static physical ABIs; aliased custom calls; explicit profile families. |
-| Contracts stabilize before physical proof | Expensive executor/state redesign | Phase 0 actual-provider probe; provisional internal interfaces; minimal real-model integration before framework expansion. |
+| Contracts stabilize before physical proof | Expensive executor/state redesign | Keep Phase 0 interfaces provisional. Test the physical ABI in G1 before expanding the backend. |
 | Donation silently becomes copy protection | Catastrophic KV bandwidth/memory regression | Exclusive serving buffers and hard validation; donation is optimization, never state correctness. |
 | Whole-buffer ownership serializes independent pages | GPU bubbles despite async APIs | Probe outstanding disjoint-page launches; explicit access dependencies; measured overlap and ownership granularity. |
 | Submission is mistaken for successful publication | Corrupt state or early reuse | Retain launch receipts and commit each sequence in parent order. Fault-inject partial writes and failed reconstruction. |
@@ -2398,54 +2423,53 @@ Kernel microbenchmarks and a complete model-step trace must agree with the end-t
 | A trained drafter lags a changing policy | Acceptance collapses during RL and speculation costs throughput | Weight-free proposer first; acceptance tracked against policy lag; controller disables speculation below break-even. |
 | Single crate erodes the backend boundary | XLA types leak into policy code and block a second backend | `xla` module rule; CI builds with no features and with `conformance` only. |
 | Broad compatibility delays a useful engine | Never reaches competitive quality | Narrow beachhead and explicit capability matrix; expand only after milestone gates. |
-| Conformance model creates unrealistic shortcuts | Mini integration forces a scheduler or state rewrite | Same executor/profile/state contracts, a real-XLA conformance path, prohibited type checks/special cases, and ordered substitution gates. |
+| Conformance model creates unrealistic shortcuts | Gemma or Mini integration forces a scheduler or state rewrite | Same executor/profile/state contracts, a real-XLA conformance path, prohibited type checks/special cases, and ordered substitution gates. |
 | Rust creates false confidence | Safe host code but slow kernels/poor scheduling | Measure GPU, memory, launch, network, and queue behavior independently; compare Pareto frontiers. |
 | External ecosystem moves faster | Permanent feature catch-up | Stable semantic provider APIs; reuse external kernels/protocol adapters; focus Ryft differentiation. |
 
 ## 20. Feasibility and sequencing
 
-The shortest path runs through one aggregated worker and one model shared with the learner. I2 tests real
-checkpoint text and a reduced learner update. I5 establishes the first operating envelope for continuous
-multimodal generation. Use the same scheduler for tiny recurrent and Mini state before adding a second
-production architecture.
+First ship a reproducible CPU scheduler benchmark. Its results can rule out incorrect admission, unbounded queues and
+expensive planning. They cannot establish GPU feasibility. Replace the dummy executor with a tiny compiled one, then run
+a complete Gemma step before investing in provider specialization. Reuse the traces to compare predicted and measured
+costs, including failure paths. Keep per-device cost tables outside scheduler policy.
 
-Resolve the largest performance uncertainties with a complete step trace. Check that routed computation,
-prediction rows and state updates bound work and memory. Then determine whether overlap, reuse and fusion help
-under real arrivals. Evaluate deployment by session goodput and RL by group consumption under policy churn.
-A faster kernel earns a place in a warmed profile only when the workload benefits.
+Measure deployment by session goodput, then evaluate RL independently by group consumption under policy churn. A faster
+kernel earns a place in a warmed profile only when the workload benefits.
 
 ## 21. Implementation size estimate
 
-For the current [Phase 0 work remaining](#remaining-phase-0-work), use the step estimates in section 17.
-The table here preserves the original scope across phases.
+Budget **36,211 non-blank lines for the CPU phase** and **86,535 more for Gemma on both GPU targets**. Together M1
+accounts for **122,746 lines** across 68 paths, including 36,396 production, 74,112 test and 12,238 documentation lines.
+The [Phase 0 breakdown](#remaining-phase-0-work) is included once. The full roadmap totals **458,426 lines** across 185
+paths, of which 43 exist at `ac4e307ed` and 142 are proposed.
 
-Allow roughly **461,000 non-blank lines** across the roadmap, including **145,000 for M1** (Phases 0 and 1).
-The [phase and file estimates](plan-inference-estimates.csv) allocate the phase totals across 180 expected paths
-(49 existing and 131 proposed at `4acd5c9fe`). M1 touches 82 of them. Filter by phase or sum by repository path
-to combine work across phases. Each row estimates incremental work in that phase. The harness is shared across
-phases and counted once outside M1.
+The [file estimates](plan-inference-estimates.csv) allocate incremental work by phase. Sum by path across phases for
+total ownership. Count non-test Rust and manifest entries as production, handwritten fixtures and benchmark tests as
+tests, and rustdoc and guides as documentation. These are planning estimates. The precise sums support reconciliation
+and do not imply that the effort is known to the nearest line.
 
-Production covers non-test Rust and supporting manifest entries. Tests include test modules, integration tests,
-fixtures written by hand and examples. Documentation covers rustdoc, guides and runbooks. The allocation starts
-from the single-worker estimates below, assigns each shared slice once and distributes the remaining phase scope
-by relative module complexity. Existing model paths allow for integration and qualification. The figures describe
-the planned scope, not measured additions or a precise count of lines remaining. Reconcile them at the Phase 0 exit.
+| Phase | Scope | Production | Tests | Docs | Total |
+|---|---|---:|---:|---:|---:|
+| 0 | Rust scheduler, state, dummy executor and CPU benchmarks | 10,321 | 22,372 | 3,518 | 36,211 |
+| 1 | Gemma BF16, XLA, CUDA, streaming, paging, scoring and images | 26,075 | 51,740 | 8,720 | 86,535 |
+| 2 | Gemma assistant, tiering, retention, quantization and mixed batches | 23,440 | 41,730 | 7,990 | 73,160 |
+| 3 | Mini, packed experts, DSpark, updates, provenance and rollouts | 14,500 | 32,150 | 5,180 | 51,830 |
+| 4 | Parallel profiles, grammars, adapters, lifecycle and other models | 23,170 | 39,480 | 8,040 | 70,690 |
+| 5 | Service, protocols, quotas, observability and bindings | 28,000 | 28,000 | 10,000 | 66,000 |
+| 6 | Router, membership, placement, transfers and distributed tiers | 25,000 | 31,000 | 8,000 | 64,000 |
+| Harness | Shared comparison client, workload replay and reporting | 6,000 | 2,000 | 2,000 | 10,000 |
+| **Total** | **All phases and shared harness** | 156,506 | 248,472 | 53,448 | 458,426 |
 
-| Phase | Scope                                                                        | Production | Test | Docs |
-|-------|------------------------------------------------------------------------------|-----------:|-----:|-----:|
-| 0     | Conformance, provisional contracts, attention, expert and scoring probes     |        14k |  26k |   5k |
-| 1     | Model state, vision, engine, kernels, XLA and reduced learner integration   |        30k |  60k |  10k |
-| 2     | Prefix reuse, deadlines and fairness, cascade attention, loopback handoff    |        17k |  27k |   6k |
-| 3     | Weight publication, rollouts, provenance                                     |         8k |  12k |   3k |
-| 4     | TP/EP, fork and rollback, grammars, speculation, adapters, second model      |        33k |  59k |  11k |
-| 5     | `ryft-serving`: API, protocols, quotas, observability, Python bindings       |        28k |  28k |  10k |
-| 6     | Membership, router, conditional placement, handoff transport, tiers          |        25k |  31k |   8k |
-| —     | Benchmark harness ([section 18](#18-benchmark-and-acceptance-strategy))      |         6k |   2k |   2k |
-|       | **Total**                                                                    |       161k | 245k |  55k |
+The previous roadmap allocated 145,000 lines to M1. More scheduler and state testing now precedes device work.
+Phase 1 reuses the Gemma model, cache, renderer, compiler and existing provider contracts. It includes 6,315
+production lines for neutral engine integration, 16,980 for its XLA module and 2,780 for model, sequence, experiment,
+kernel and XLA crate changes. Measure and tune each GPU separately using the same implementation. The packed expert,
+recurrent state and learner costs move to Phase 3. The assistant and tiering move to Phase 2.
 
-By file ownership, Phase 1 allocates about 3k production lines to models, 10.7k to the neutral engine and 14.1k to
-its `xla` module, including providers. The remaining 2.2k spans XLA, kernels and experiments. Across phases, the
-handoff contract, speculation runtime and conditional placement together account for about 11k production lines.
+Phase 0 includes its CPU benchmark. Phase 1 includes local Gemma fixtures and the minimal measurement adapter. Reuse the
+existing external Fleet protocol for M1. The separate 10,000-line shared harness automates cross-engine replay and
+reporting across phases. Budget 132,746 lines if building the entire shared harness alongside M1.
 
 ### Basis
 
@@ -2458,9 +2482,9 @@ Test and documentation ratios are measured in this repository. Each is lines per
 | `ryft-kernels`                                                |                 2.5 |                    0.3 |
 | `ryft-xla` compilation, arrays, sessions, kernels, operations |             1.7–3.4 |              0.07–0.45 |
 
-The estimate applies about 1.0 to service code, 1.2 to 1.6 to scheduling and distributed policy, and 1.8 to 2.0 to
-state, executor and kernel code. Documentation is rustdoc at about 0.3 per production line plus about 7k lines of
-Markdown.
+Use the ratios as checks on the per-file budgets. Phase 0 carries about 2.17 test lines per production line for failure
+injection and replay. Phase 1 carries about 1.98 for differential tests, device integration and two target
+configurations. The roadmap includes 5,520 Markdown lines in the documentation column.
 
 Component sizes were checked against physical line counts of comparable parts of vLLM, SGLang, Dynamo, TokenSpeed,
 TGI, mistral.rs, llguidance, xgrammar and Baseten's DeepSeek engine. These are approximate and come from
@@ -2483,21 +2507,24 @@ repository sizes.
 
 ### Range and what moves it
 
-Production lands between about 120k and 225k lines. M1 lands between about 32k and 58k.
+For planning, vary the production budgets by −25% to +40% to allow for reuse or new integration work. This gives roughly
+7.7–14.4k lines in Phase 0, 27–51k through M1 and 117–219k across the roadmap. These are sensitivity ranges. Re-estimate
+after the CPU benchmark and after G1 on each GPU.
 
 - **Router scope.** Phase 6 is the least certain. General-purpose routers are three to seven times larger than the
   25k assumed here. The estimate holds only if the router serves Ryft workers and one state-event protocol.
 - **Grammar engine.** The plan wraps an existing engine. Writing one adds 20k to 45k production lines.
 - **Native kernels.** Kernel lines cover semantic operations, provider integration and wrapping. Hand-written native
   kernels for each platform are outside the estimate.
-- **Service surface.** Phase 5 assumes one OpenAI-compatible API and the parsers Mini and Qwen need. Each additional
-  protocol or tool-call dialect adds to it.
-- **Test ratio in backend code.** The XLA modules in this repository run up to 3.4 test lines per production line.
-  If the `xla` module follows them instead of the 2.0 assumed, its tests grow by about 15k lines in Phase 1 alone.
+- **Service surface.** Phase 5 assumes one OpenAI-compatible API and the parsers Gemma, Mini and Qwen need. Each
+  additional protocol or tool-call dialect adds to it.
+- **Backend tests.** At 3.4 test lines per production line instead of two, the Phase 1 XLA module alone would require
+  roughly 24k additional test lines.
 
 ### Not included
 
-- The training workstream and training kernels in the [model and training plan](plan-inkling-2-mini.md).
+- Apple Silicon optimization and full training work in the [Mini plan](plan-inkling-2-mini.md) and
+  [Gemma plan](plan-gemma-4.md).
 - Megakernel implementation, optional compiler synthesis and distributed tuner development. Count the decode-profile
   integration and service comparison here. Estimate conditional work separately if a measured gap justifies it.
 - Upstream XLA patches, Python benchmark scripts and generated fixtures.
@@ -2508,9 +2535,9 @@ Replace the ratios with measured counts at the Phase 0 exit and revise the later
 ### Single-worker service prerequisites
 
 This plan owns the embedded engine, including all future work in `ryft-inference`. Implement it under the
-[crate boundaries](#6-crate-boundaries) and [milestones](#17-first-milestone-and-execution-plan) above.
-After S1 through S3, run the [service comparison](#service-qualification-for-the-kernel-comparison)
-with the engine and measurement harness. A kernel benchmark alone cannot qualify a serving implementation.
+[crate boundaries](#6-crate-boundaries) and [milestones](#17-first-milestone-and-execution-plan) above. S1 through S4
+describe the later Mini and learner [service comparison](#service-qualification-for-the-kernel-comparison). Reuse the M1
+engine and measurement harness. M1 requires only the embedded Gemma and CPU acceptance checks.
 
 - [ ] **S1.** Implement the backend-neutral request lifecycle, virtual-clock executor, admission,
       scheduling, page leases, prefix reuse, transactions, sampling and streaming. Demonstrate cancellation,
@@ -2582,27 +2609,17 @@ control regression guardrail. Report host-induced steady-state gaps against 5% a
 10%. Require no per-token compilation, implicit shape synchronization, full-logit readback or pool-sized
 copies in steady state. Keep service qualification open for any unmet required criterion.
 
-#### Scope and estimates
+#### Scope and Estimates
 
-These are overlapping slices of the roadmap estimate above. Do not add them to the whole-plan or M1
-totals. The per-file estimates use paths relative to the indicated crate. `Planned` identifies a future
-file in the embedded engine. Preserve module ownership and use `mod.rs` for modules with children.
-The single-worker estimates allow 55–180% for S1–S3 and 65–155% for the integration work. Reconcile
-the estimates with the checkout when work begins. The S3 Python tools and requirements appear here for
-service planning only and are excluded from the roadmap CSV. The model rows retain the original allowances
-even where a component has landed. Reuse those components and reassess their integration cost at I1.
+These service tasks reuse the roadmap allocations. The [phase and file estimates](plan-inference-estimates.csv) replace
+the earlier overlapping Mini service tables. Count each increment once even when several gates require it.
 
-| Item | Deliverable                        | Files | Production |  Tests |  Docs |   Total |
-|------|------------------------------------|------:|-----------:|-------:|------:|--------:|
-| S1   | Embedded engine and state          |    16 |     11,383 | 22,213 | 3,501 |  37,097 |
-| S2   | Model and single-worker backend    |    32 |     16,140 | 30,435 | 4,495 |  51,070 |
-| S3   | Updates, learner and baselines     |    24 |      5,808 | 18,699 | 2,005 |  26,512 |
-|      | Shared prerequisites               |    64 |     33,331 | 71,347 | 10,001 | 114,679 |
-| S4   | Engine integration for the profile |     8 |        345 |  1,050 |   155 |   1,550 |
-|      | Combined, counting each path once  |    65 |     33,676 | 72,397 | 10,156 | 116,229 |
-
-S4 covers the serving side of the [Phase 4 comparison](#post-m1-kernel-optimization). Seven of its eight files
-overlap the prerequisites. Reuse the existing kernel benchmarks. The estimate excludes new standalone experiments.
+| Gate | Where the work is budgeted |
+|---|---|
+| S1 | Phase 0 scheduler, lifecycle and state plus Phase 1 sampling and streaming |
+| S2 | Phase 1 shared executor, Phase 2 verification and Phase 3 Mini-specific integration |
+| S3 | Phase 3 learner and updates plus shared measurement harness. External Python tools are excluded. |
+| S4 | 1,550 lines within Phase 4 for the [profile comparison](#post-m1-kernel-optimization) below |
 
 <details>
 <summary>crates/ryft-inference · 8 files · 1,550 lines</summary>
@@ -2621,133 +2638,15 @@ overlap the prerequisites. Reuse the existing kernel benchmarks. The estimate ex
 
 </details>
 
-#### Shared service work by file
-
-<details>
-<summary>crates/ryft-xla · 5 files · 2,381 lines</summary>
-
-| Path                          | Status   | Items | Prod | Tests | Docs | Total |
-|-------------------------------|----------|-------|-----:|------:|-----:|------:|
-| `CHANGELOG.md`                | Existing | S2    |    0 |     0 |    6 |     6 |
-| `src/arrays/retained.rs`      | Existing | S2    |  140 |   330 |   40 |   510 |
-| `src/arrays/transfers.rs`     | Existing | S2    |  175 |   380 |   45 |   600 |
-| `src/compilation/analysis.rs` | Existing | S2    |  145 |   310 |   40 |   495 |
-| `src/execution.rs`            | Existing | S2    |  225 |   480 |   65 |   770 |
-| Total                         |          |       |  685 | 1,500 |  196 | 2,381 |
-
-</details>
-
-<details>
-<summary>crates/ryft-pjrt · 2 files · 319 lines</summary>
-
-| Path              | Status   | Items | Prod | Tests | Docs | Total |
-|-------------------|----------|-------|-----:|------:|-----:|------:|
-| `CHANGELOG.md`    | Existing | S2    |    0 |     0 |    4 |     4 |
-| `src/programs.rs` | Existing | S2    |   95 |   195 |   25 |   315 |
-| Total             |          |       |   95 |   195 |   29 |   319 |
-
-</details>
-
-<details>
-<summary>crates/ryft-experiments · 15 files · 9,502 lines</summary>
-
-| Path                                     | Status   | Items | Prod | Tests | Docs | Total |
-|------------------------------------------|----------|-------|-----:|------:|-----:|------:|
-| `Cargo.toml`                             | Existing | S3    |   18 |     6 |    0 |    24 |
-| `README.md`                              | Existing | S3    |    0 |     0 |  310 |   310 |
-| `src/bin/inkling_2_training.rs`          | Existing | S3    |  145 |   235 |   40 |   420 |
-| `src/inkling_2.rs`                       | Existing | S3    |  495 |   985 |  120 | 1,600 |
-| `src/inkling_2_decode/client.rs`         | New      | S3    |    0 |   840 |    0 |   840 |
-| `src/inkling_2_decode/cohorts.rs`        | New      | S3    |    0 | 1,220 |    0 | 1,220 |
-| `src/inkling_2_decode/learner.rs`        | New      | S3    |    0 | 1,340 |    0 | 1,340 |
-| `src/inkling_2_decode/metrics.rs`        | New      | S3    |    0 |   880 |    0 |   880 |
-| `src/inkling_2_decode/mod.rs`            | Existing | S3    |    0 |    20 |    0 |    20 |
-| `src/inkling_2_decode/traces.rs`         | New      | S3    |    0 |   845 |    0 |   845 |
-| `tools/inkling_2_baselines.py`           | New      | S3    |    0 |   750 |    0 |   750 |
-| `tools/inkling_2_baselines_test.py`      | New      | S3    |    0 |   465 |    0 |   465 |
-| `tools/inkling_2_requirements.txt`       | New      | S3    |    0 |    18 |    0 |    18 |
-| `tools/inkling_2_service_report.py`      | New      | S3    |    0 |   435 |    0 |   435 |
-| `tools/inkling_2_service_report_test.py` | New      | S3    |    0 |   335 |    0 |   335 |
-| Total                                    |          |       |  658 | 8,374 |  470 | 9,502 |
-
-</details>
-
-<details>
-<summary>crates/ryft-inference · 29 files · 90,079 lines</summary>
-
-| Path                         | Status  | Items      |   Prod |  Tests |  Docs |  Total |
-|------------------------------|---------|------------|-------:|-------:|------:|-------:|
-| `CHANGELOG.md`               | Planned | S1         |      0 |      0 |    18 |     18 |
-| `Cargo.toml`                 | Planned | S1         |     70 |     18 |     8 |     96 |
-| `README.md`                  | Planned | S1, S2, S3 |      0 |      0 |   480 |    480 |
-| `src/conformance.rs`         | Planned | S1, S3     |    975 |  2,745 |   190 |  3,910 |
-| `src/engines.rs`             | Planned | S1, S3     |  1,980 |  3,540 |   555 |  6,075 |
-| `src/executors.rs`           | Planned | S1         |    930 |  1,670 |   280 |  2,880 |
-| `src/lib.rs`                 | Planned | S1         |     90 |     65 |   165 |    320 |
-| `src/publication.rs`         | Planned | S3         |  1,230 |  2,340 |   340 |  3,910 |
-| `src/requests.rs`            | Planned | S1         |  1,100 |  2,070 |   365 |  3,535 |
-| `src/rollouts.rs`            | Planned | S3         |  1,650 |  3,210 |   475 |  5,335 |
-| `src/sampling.rs`            | Planned | S1         |    820 |  1,650 |   215 |  2,685 |
-| `src/scheduling.rs`          | Planned | S1, S3     |  2,120 |  4,195 |   550 |  6,865 |
-| `src/speculation.rs`         | Planned | S2         |    830 |  1,660 |   235 |  2,725 |
-| `src/states/mod.rs`          | Planned | S1         |  1,220 |  2,440 |   335 |  3,995 |
-| `src/states/pages.rs`        | Planned | S1         |  1,270 |  2,680 |   350 |  4,300 |
-| `src/states/prefixes.rs`     | Planned | S1         |    960 |  1,830 |   225 |  3,015 |
-| `src/states/transactions.rs` | Planned | S1, S3     |  1,070 |  2,265 |   345 |  3,680 |
-| `src/xla/attention.rs`       | Planned | S2         |    980 |  1,870 |   250 |  3,100 |
-| `src/xla/decode.rs`          | Planned | S2         |    870 |  1,585 |   265 |  2,720 |
-| `src/xla/execution.rs`       | Planned | S2, S3     |  1,695 |  2,880 |   440 |  5,015 |
-| `src/xla/experts.rs`         | Planned | S2         |  1,120 |  2,150 |   265 |  3,535 |
-| `src/xla/mod.rs`             | Planned | S2         |    380 |    610 |   125 |  1,115 |
-| `src/xla/prefill.rs`         | Planned | S2         |    755 |  1,310 |   190 |  2,255 |
-| `src/xla/profiles.rs`        | Planned | S2         |    910 |  1,830 |   240 |  2,980 |
-| `src/xla/sampling.rs`        | Planned | S2         |    510 |    945 |   115 |  1,570 |
-| `src/xla/scoring.rs`         | Planned | S2         |    690 |  1,310 |   175 |  2,175 |
-| `src/xla/speculation.rs`     | Planned | S2         |    790 |  1,420 |   190 |  2,400 |
-| `src/xla/states.rs`          | Planned | S2         |  1,460 |  2,690 |   380 |  4,530 |
-| `src/xla/weights.rs`         | Planned | S2, S3     |  1,630 |  2,830 |   400 |  4,860 |
-| Total                        |         |            | 28,105 | 53,808 | 8,166 | 90,079 |
-
-</details>
-
-<details>
-<summary>crates/ryft-models · 11 files · 12,375 lines</summary>
-
-| Path                            | Status   | Items |  Prod | Tests |  Docs |  Total |
-|---------------------------------|----------|-------|------:|------:|------:|-------:|
-| `CHANGELOG.md`                  | Existing | S2    |     0 |     0 |    12 |     12 |
-| `README.md`                     | Existing | S2    |     0 |     0 |    95 |     95 |
-| `src/experts.rs`                | Existing | S2    |   250 |   525 |    65 |    840 |
-| `src/inkling/configuration.rs`  | Existing | S2    |    95 |   185 |    28 |    308 |
-| `src/inkling/decoder/mod.rs`    | Existing | S2    |   685 | 1,420 |   215 |  2,320 |
-| `src/inkling/drafter.rs`        | Existing | S2    |   810 | 1,390 |   185 |  2,385 |
-| `src/inkling/importer.rs`       | Existing | S2    |   285 |   640 |    85 |  1,010 |
-| `src/inkling/mod.rs`            | Existing | S2    |    80 |   120 |    45 |    245 |
-| `src/scoring.rs`                | Existing | S2    |   440 |   860 |    95 |  1,395 |
-| `src/inkling/vision.rs`         | Existing | S2    |   970 | 1,950 |   240 |  3,160 |
-| `src/renderers/inkling_2.rs`            | Existing | S2    |   170 |   380 |    55 |    605 |
-| Total                           |          |       | 3,785 | 7,470 | 1,120 | 12,375 |
-
-</details>
-
-<details>
-<summary>Workspace root · 2 files · 23 lines</summary>
-
-| Path         | Status   | Items | Prod | Tests | Docs | Total |
-|--------------|----------|-------|-----:|------:|-----:|------:|
-| `Cargo.toml` | Existing | S1    |    3 |     0 |    0 |     3 |
-| `README.md`  | Existing | S1    |    0 |     0 |   20 |    20 |
-| Total        |          |       |    3 |     0 |   20 |    23 |
-
-</details>
-
 ## 22. Decisions to validate early
 
-The embedded crate boundary, model semantics, ownership protocol and units of success are fixed. The following
-parameters depend on implementation evidence.
+Keep the scheduler independent of models and backends. Use the Phase 0 traces to choose admission, fairness and
+queue limits. Confirm physical contracts and retune cost estimates on each GPU before stabilizing the backend API.
 
 | Choice | Evidence required | Default until qualified |
 |---|---|---|
+| Scheduler policy | Identical CPU replays with mixed lengths, cancellations and overload | FIFO admission and round-robin decode with bounded prefill chunks |
+| GPU profiles | Matched BF16 traces and peak memory on each device | Independent B200 and RTX PRO 6000 capacities and tuning records |
 | Worker topology and packing | Measured per-rank peaks during decode, publication and training | One aggregated worker, packed inputs and a single realization per launch |
 | Provider and bucket set | Real layer parity, step traces, padding, scratch, cold compile and fallback coverage | Small warmed family with explicit unsupported combinations |
 | Pool mutation and lookahead | Alias and copy traces, overlap and fault tests under [P0](#p0--physical-feasibility-and-first-competitive-profiles) | Unique owner, serialized submission and uncaptured execution |
@@ -2760,8 +2659,10 @@ parameters depend on implementation evidence.
 
 ## 23. Primary sources
 
-### First milestone and subsequent models
+### First Milestone and Subsequent Models
 
+- [Gemma 4 31B instruction-tuned checkpoint][gemma-target] and [assistant][gemma-assistant]
+- [Gemma model inventory](plan-gemma-4.md) and [performance controls](plan-inference-performance-metrics.md)
 - [Thinking Machines Lab’s Inkling 2 Mini release](https://thinkingmachines.ai/news/inkling-2-mini/)
 - [Pinned model configuration and artifacts](https://huggingface.co/thinkingmachines/Inkling-2-Mini/tree/ed40e7da625f594fc9c4990f5f66be24873c22d7)
 - [Model inventory, training kernels and acceptance fixtures](plan-inkling-2-mini.md)
@@ -2868,6 +2769,9 @@ parameters depend on implementation evidence.
 - [Compiler input formats](https://github.com/modular/modular/blob/da0db31d422e19ad5952d8d106b6da1d6899cf0a/GraphCompiler/include/GraphCompiler/Driver/Common/DriverInputFormat.h)
 - [Native tensor ownership and borrowing API](https://max.modular.com/api/c/tensor/)
 
+[mini-taps]: https://github.com/vllm-project/vllm/blob/4c616217b466d94c2dcce8fd2d0c346cc48a2bed/vllm/models/inkling2/nvidia/loop.py#L347-L397
+[gemma-target]: https://huggingface.co/google/gemma-4-31B-it/tree/439edf5652646a0d1bd8b46bfdc1d3645761a445
+[gemma-assistant]: https://huggingface.co/google/gemma-4-31B-it-assistant/tree/627c5ec1458b9086b841a91e0512fd31fd2fbbf1
 [author]: crates/ryft-macros/src/lib.rs
 [tile-pipelines]: crates/ryft-kernels/src/authoring/pipelines.rs
 [blackwell]: crates/ryft-cuda/src/kernels/cutile/blackwell.rs
