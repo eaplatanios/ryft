@@ -102,6 +102,12 @@ jobs:
           read -ra packages <<< "$PACKAGES"
           args=(--locked "${packages[@]/#/--package=}")
           if [[ "$GROUP" == Backends ]]; then
+            # The XLA and Mosaic test binaries can exhaust the runner's memory if compiled together.
+            export CARGO_BUILD_JOBS=1
+            # Keep a memory trace even if the runner stops before /usr/bin/time prints its summary.
+            stdbuf -oL free --mebi --seconds 30 &
+            monitor=$!
+            trap 'kill "$monitor" 2>/dev/null || true' EXIT
             # A long XLA compilation can block unrelated tuning tests until their wall-time budgets expire.
             export RUST_TEST_THREADS=1
           fi

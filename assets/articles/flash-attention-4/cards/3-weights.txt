@@ -1,0 +1,27 @@
+title: The two functions that Ryft differentiates
+footer: `cotangent = bf16` rounds the gradient that flows back into each product.
+
+===== rust
+/// Computes the probabilities of a tile.
+#[kernel(inline)]
+fn weights(
+    query: &Array,
+    key: &Array,
+    normalizer: &Array,
+    mask: &Array,
+) -> Array {
+    let product =
+        key.dot::<f32>(query, contracting = ([1], [1]), cotangent = bf16);
+    let infinity = 1.0f32 / 0.0f32;
+    (product - select(mask, normalizer, infinity)).exp()
+}
+
+/// Multiplies the probabilities by the values.
+#[kernel(inline)]
+fn apply_weights(weight: &Array, value: &Array) -> Array {
+    weight.dot::<f32>(
+        value,
+        contracting = ([0], [0]),
+        cotangent = bf16,
+    ) as bf16
+}

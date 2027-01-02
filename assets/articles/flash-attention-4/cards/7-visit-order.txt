@@ -1,0 +1,20 @@
+title: Forward visits keys, backward visits queries
+footer: The numbers give the order of the visits on a B200. On a DGX Spark, backward starts with the last tile.
+
+===== order of the visits
+Forward, query tile 2             Backward, key tile 1
+
+keys       0  1  2  3             keys       0  1  2  3
+queries 0  ■  ·  ·  ·             queries 0  ■  ·  ·  ·
+        1  ■  ■  ·  ·                     1  ■  1  ·  ·
+        2  3  2  1  ·                     2  ■  2  ■  ·
+        3  ■  ■  ■  ■                     3  ■  3  ■  ■
+
+completes O for its queries       keeps dK and dV until the last visit,
+                                  adds a part of dQ in every visit
+===== rust
+let (query_cotangent, dk, dv) = tile_gradients::<DERIVED, _>(
+    query, key, value, normalizer, mask, cotangent, total_cotangent,
+);
+key_sum += dk;
+value_sum += dv;

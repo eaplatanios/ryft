@@ -1,0 +1,15 @@
+title: Derived and handwritten gradients give the same PTX
+footer: Also the same at 8,192 and 32,768 tokens, and on DGX Spark. You can check this without a GPU.
+
+===== rust
+// The gradient of the scores, written by hand for comparison.
+let score_cotangent =
+    (probability * (probability_cotangent + denominator_cotangent)) as bf16;
+===== prints
+sm_100a, 2048 tokens, backward pack factor 2
+  ...
+    Preprocess PTX matches for derived and explicit gradients
+  ...
+    Backward PTX matches for derived and explicit gradients
+===== prints after swapping the two factors
+Error: "sm_100a, 2048 tokens, Backward PTX differs at line 1106"
