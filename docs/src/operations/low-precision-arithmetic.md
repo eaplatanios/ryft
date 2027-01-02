@@ -112,6 +112,8 @@ to the finite range of the narrow type before rounding them.
 With `F8E8M0FNU` scales the standard recipe uses a power of two to bring the largest magnitude into the highest exponent
 range of the narrow type. It clamps the scale to $[2^{-126}, 2^{127}]$. This is the Open Compute Project microscaling
 recipe used by formats such as `MXFP8`. The program uses `F8E4M3FN` scales throughout.
+For the CUDA implementations of both recipes, see
+[Choosing a Block Quantizer for XLA](../kernels/cuda.md#choosing-a-block-quantizer-for-xla).
 
 | Block | Largest magnitude | Scale | Elements | Dequantized |
 |---|---|---|---|---|

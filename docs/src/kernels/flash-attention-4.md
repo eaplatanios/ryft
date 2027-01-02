@@ -33,13 +33,14 @@ synchronized host time. A profiler can show how much of that interval the GPU sp
 | `derived` | Portable definitions with Ryft pullbacks for the tile and final normalization |
 
 The [compiler][compiler] also accepts `explicit+exact` and `derived+exact` to disable the B200 polynomial
-approximation for some forward exponentials. The visits, accumulator layout and GPU schedules stay
-the same. The [tour defaults to derived gradients](cuda.md#comparing-two-schedules-for-attention)
+approximation for some forward exponentials. The hardware exponential still rounds approximately.
+The visits, accumulator layout and GPU schedules stay the same.
+The [tour defaults to derived gradients](cuda.md#comparing-two-schedules-for-attention)
 and can compare the emitted PTX with `explicit`.
 
 ## Measure a Pass on Shared Inputs
 
-Use a B200 or DGX Spark with the CUDA driver and `ptxas`. Set `CASE` to a directory of prepared inputs.
+Use a B200 or DGX Spark with a CUDA 13 driver and `ptxas`. Set `CASE` to a directory of prepared inputs.
 This mode uses the first visible GPU and the dimensions in the directory name. It skips the three synthetic
 workloads, so `TARGET` and `PTX` have no effect.
 
@@ -93,6 +94,7 @@ profile_attention() {
 profile_attention first python "$dir/reference.py"
 profile_attention ryft "$benchmark"
 profile_attention second python "$dir/reference.py"
+unset CASE
 ```
 
 The driver uses scale 1 and causal masking, just like the benchmark. It writes the same sampled
@@ -184,6 +186,11 @@ transaction barriers and tensor memory. Continue in [the schedules][schedules].
 
 ## Lowering Your Own Definitions
 
+Start with [`Workload::for_target`](../api/ryft_cuda/kernels/ptx/attention/struct.Workload.html#method.for_target).
+Use 128 channels and four query heads per key/value head. The number of key/value heads must be a power of two.
+The token count must be a positive multiple of 256 on B200 or 64 on DGX Spark. Each array must fit in 32-bit
+element indices.
+
 Follow [`Formulas::lower`][compiler] from a workload to the three portable definitions.
 For batches with padding, the compiler traces one sequence. It passes the verified definitions
 to `Workload::lower` on the complete workload. The resulting `LoweredPass` exposes the
@@ -214,9 +221,18 @@ equal ones, so the instructions of one line can be far apart, and some lines hav
 `forward` follows one product from Rust to the machine code. In your own program, `Ptx::origin` returns the Rust
 line of a PTX line.
 
-`Kernels::prepare` checks the target, byte counts
-and lengths before allocation. Graph capture is `unsafe` because the assembler and its cache must be trusted.
-Keep the context current and reserve the stream for this pass until it finishes or is dropped.
+### Replaying a Pass
+
+For one pass, use `Kernels::run`. To measure repeated passes on the same inputs, separate setup from execution.
+
+1. `Kernels::prepare` checks the target, byte counts and lengths, allocates the workspace and uploads the inputs.
+2. `PreparedPass::capture` records the launches without running them. This call is `unsafe`. Trust the assembler
+   and its cache, keep the context current and reserve the stream for this pass until it finishes or is dropped,
+   including on error paths.
+3. Each `CapturedPass::replay` overwrites the previous outputs and waits for completion. Time this call to measure
+   synchronized host latency.
+4. After a successful last replay, `CapturedPass::finish` downloads O, dQ, dK and dV in that order as little-endian
+   `BF16`. It returns an error if you skipped replay or the last replay failed.
 
 ## DGX Spark
 
@@ -255,8 +271,9 @@ The diagram uses eight slots to illustrate two sequences of length three and fiv
 | Logarithm of the normalizer | Over the keys of the tokens of the sequence | Negative infinity                 |
 
 - The **lengths array** has one `U32` from zero to `T` for each sequence. A sequence of length zero has only
-  padding. The lengths are data, so the same kernels and the same graph serve every batch with this number of
-  sequences and this `T`. They must not change while the graph runs, because the warps would wait for different
+  padding. Reuse the compiled kernels for batches with the same number of sequences and the same `T`. A captured
+  pass owns fixed inputs, so prepare and capture again for new data or lengths. Lengths must not change while
+  the graph runs, because the warps would wait for different
   numbers of messages. The kernels do not check them. The benchmark rejects a length above `T`.
 - **Input padding must be finite.** If the contents are unknown, fill the padding
   with zeros before the launch. NaN or infinity in the padding of V reaches the outputs of real tokens, and in the

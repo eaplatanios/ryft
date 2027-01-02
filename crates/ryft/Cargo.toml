@@ -166,11 +166,14 @@ path = "examples/kernels/flash_attention_4.rs"
 required-features = ["ptx"]
 
 [[example]]
+<<<<<<< HEAD
 name = "kernels_grouped"
 path = "examples/kernels/grouped.rs"
 required-features = ["models", "mosaic"]
 
 [[example]]
+=======
+>>>>>>> 2277d5d5d21a471799f02636f0c992bcb89fa74b
 name = "kernels_guided_attention"
 path = "examples/kernels/guided_attention/main.rs"
 required-features = ["mosaic"]

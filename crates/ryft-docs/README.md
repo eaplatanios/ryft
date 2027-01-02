@@ -218,7 +218,9 @@ asset. The archive of a recent commit holds about 145 MB.
 The size of an artifact is the sum of its file sizes. The Pages artifact and the book together must stay within the
 budget of the profile, which leaves room under the 1 GB limit of GitHub Pages. The book is measured when a site that
 `build` produced is in the same work directory, and is otherwise reported as not measured. A build that exceeds the
-budget fails. Never delete a crate or trim an index to fit.
+budget fails. To save space, the Pages build omits optional quotes around simple CSS class names on rustdoc links,
+syntax highlighting spans and headings. The downloadable archive keeps rustdoc's quoting. Never delete a crate or
+trim an index to fit.
 
 Finally the check runs `cargo package --locked --no-verify` for every publishable package together, so that Cargo
 resolves their unpublished workspace dependencies, and adds `--allow-dirty` when the working tree differs from `HEAD`.

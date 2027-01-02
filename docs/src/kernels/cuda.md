@@ -265,6 +265,33 @@ artifact from another producer in an XLA program, see the
 [XLA integration](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#xla-integration) of
 `ryft-cuda`, whose `runtime_provider` carries the same kind of obligation for every program the session runs.
 
+## Choosing a Block Quantizer for XLA
+
+For a [block-scaled product](../operations/low-precision-arithmetic.md#block-scaling) on `sm_100a`, enable
+`cuda` and `xla` on `ryft`. Compile the quantizer's `SOURCE` with
+`nvcc -std=c++17 --ptx -arch=sm_100a --ftz=false`, pass the PTX bytes to its constructor and select it with
+`BlockScaledDotConfiguration::with_quantizer`. The [CUDA runtime provider][runtime-provider] requires trusted
+images and excludes graph capture.
+
+- [`Mxfp8Quantizer`][mxfp8] encodes a matrix twice, in blocks of 32 along rows and along columns. Both encodings
+  keep the original element order. For a contiguous, unpartitioned `BF16` matrix of shape `[1, M, K]` with `M`
+  and `K` divisible by 128, the packer writes the scales in the order cuBLASLt reads them. For example, contracting
+  `[1, 256, 512]` with `[1, 128, 512]` along the last axis of both inputs can use cuBLASLt even when the forward
+  product requests `BF16` accumulation and output. It accumulates in `F32` and writes `BF16`.
+- With `Nvfp4Quantizer`, choose a [`Nvfp4Recipe`][nvfp4-recipe] before training and save that choice with your
+  checkpoint. The default `Portable` recipe follows the portable rounding rule. `Native` uses a stochastic conversion
+  instruction, so replaying the same random state across recipes can give different codes.
+- To match Transformer Engine 2.22 on finite inputs using Ryft's own CUDA kernels, select
+  `Nvfp4Recipe::TransformerEngine`. Packing an activation with its Hadamard transform requires a whole `BF16`
+  matrix with both dimensions divisible by 128. For square weight tiles, use replicated `BF16` or `F32` weights
+  with both dimensions divisible by 16. The packer rounds them to `BF16` first. For stochastic rounding, the state
+  supplies a Philox seed and offset. Only the separate `TransformerEngineQuantizer` needs the
+  [`transformer-engine` feature](../reference/crates.md) and the NVIDIA library.
+
+[runtime-provider]: ../api/ryft_cuda/xla/fn.runtime_provider.html
+[mxfp8]: ../api/ryft_cuda/xla/struct.Mxfp8Quantizer.html
+[nvfp4-recipe]: ../api/ryft_cuda/xla/enum.Nvfp4Recipe.html
+
 ## Writing PTX in Rust
 
 PTX is the text form of a GPU program. Use `ryft::cuda::kernels::ptx` to generate it when you want to schedule

@@ -72,9 +72,9 @@ impl Nvfp4Quantizer {
     }
 }
 
-/// Arithmetic that an [`Nvfp4Quantizer`] uses to round stochastically. Both recipes store the same block scales and
-/// round activations and weights to the nearest code in the same way. Within a recipe, the same [`RandomState`] replays
-/// the same stochastic rounding.
+/// Scale arithmetic and rounding for [`Nvfp4Quantizer`]. [`Self::Portable`] and [`Self::Native`] share the same
+/// block scales and nearest rounding. [`Self::TransformerEngine`] also changes how the quantizer computes scales.
+/// Within a recipe, the same [`RandomState`] replays the same stochastic rounding.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Nvfp4Recipe {
     /// The rounding of [`BlockQuantize`]. Every element divides by the global scale and by its block scale and uses one

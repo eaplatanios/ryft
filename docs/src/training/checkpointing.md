@@ -188,6 +188,13 @@ earlier runs in the same directory. Use a separate directory for each run. If yo
 cached history. At the end of the run, `checkpointer.close()?` waits for outstanding work and reports any error that a
 save left behind.
 
+To save several named values together, call
+[`save_checkpointables_async_with`](../api/ryft_checkpoints/management/struct.Checkpointer.html#method.save_checkpointables_async_with).
+Its closure runs on the calling thread only after the policy accepts the step, the previous save succeeds and the
+destination passes its checks. Copy the training state to the host and record the loader position there. Only the
+returned `OwnedCheckpointables` move to the worker, so the next update can reuse the device buffers. If any shared
+writer fails to prepare its values, none of the writers starts the save.
+
 ### Saving Device Arrays
 
 The default context reads host arrays. With XLA, the arrays live on a device, so the program builds a

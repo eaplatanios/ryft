@@ -409,14 +409,19 @@ positive multiples of 32. For quantized backward products without a Hadamard tra
 matrices directly. The kernel widens each value to `f32` as it reads it, avoiding a full-size copy. Both encodings are
 live together, so peak memory still depends on the projection shape and the compiler's buffer reuse. Unsupported shapes,
 placements and stochastic rounding use the portable operations. Recompile the PTX when updating the source to include
-both entry points.
+all three entry points.
+
+Both encodings keep the elements in input order. For a `bf16` matrix with dimensions divisible by 128, the kernel
+packs 128 × 128 tiles and writes the scales in the order cuBLASLt reads them. A column-blocked product can then
+read the elements and scales directly.
 
 A product that accumulates in `f32`, like each quantized backward product, contracts the packed inputs with cuBLASLt
 directly. The product writes its result at the final data type, so a `bf16` cotangent needs no full-size `f32`
 intermediate. For `[1, M, K] × [1, N, K] → [1, M, N]`, use positive extents with `K` a multiple of 128 and `N` a
-multiple of 8 for `bf16` or 4 for `f32`. Other products use `ScaledDot` with the same packed inputs. The session loads
-`libcublasLt` when it first executes such a product. The handler makes the same checks as for the
-[NVFP4 products](#fused-nvfp4-quantization).
+multiple of 8 for `bf16` or 4 for `f32`. When all three extents are multiples of 128, a forward product that requests
+`bf16` accumulation and output also uses cuBLASLt. It accumulates in `f32` and writes `bf16`. Other products use
+`ScaledDot` with the same packed inputs. The session loads `libcublasLt` when it first executes such a product.
+The handler makes the same checks as for the [NVFP4 products](#fused-nvfp4-quantization).
 
 ### Fused NVFP4 Quantization
 
@@ -984,8 +989,11 @@ cargo bench --locked -p ryft-cuda --features ptx,kernels --bench flash_attention
 ```
 
 The schedules adapt FlashAttention-4 4.0.0b45. See the
-[BSD 3-Clause license](src/kernels/ptx/attention/LICENSE-FLASH-ATTENTION-4)
-and [changes to the original kernels](src/kernels/ptx/attention/DIFFERENCES-FLASH-ATTENTION-4.md).
+[BSD 3-Clause license][attention-license] and [changes to the original kernels][attention-changes].
+
+[attention-license]: https://docs.rs/crate/ryft-cuda/latest/source/src/kernels/ptx/attention/LICENSE-FLASH-ATTENTION-4
+[attention-changes]:
+  https://docs.rs/crate/ryft-cuda/latest/source/src/kernels/ptx/attention/DIFFERENCES-FLASH-ATTENTION-4.md
 
 ## Verification
 

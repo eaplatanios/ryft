@@ -123,7 +123,8 @@ Start with [Installation](getting-started/installation.md) to set up a project f
   [run and differentiate the program](kernels/using-kernels-in-programs.md) on the host. To see how a GPU overlaps
   matrix products and data transfers, follow the
   [attention schedule](kernels/mosaic-gpu.md#scheduling-attention-and-its-pullback)
-  or [write PTX in Rust](kernels/cuda.md#writing-ptx-in-rust).
+  or [write PTX in Rust](kernels/cuda.md#writing-ptx-in-rust). In [FlashAttention-4](kernels/flash-attention-4.md),
+  compare the PTX that two GPU schedules generate for the same attention formulas.
 - [Sessions and Platforms](xla/sessions-and-platforms.md) shows which platform and devices a session selected and how
   to ask for a specific one.
 
