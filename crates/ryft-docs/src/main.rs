@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::{Artifact, DOCS_RS_URL, FACADE_PACKAGE};
 use crate::book::SITE_PREFIX;
+use crate::consumers::Partition;
 use crate::inventory::Group;
 use crate::process::{COMMAND_TIMEOUT, run};
 
@@ -646,6 +647,9 @@ pub(crate) struct Options {
     /// The case identifiers that `--case` selects. An empty list selects every case.
     cases: Vec<String>,
 
+    /// The part of an example group to check on this runner.
+    partition: Option<Partition>,
+
     /// The work directory as given, before [`Options::work_directory`] resolves and validates it.
     work_directory: PathBuf,
 
@@ -735,6 +739,7 @@ commands:
 
 options (a command ignores the options that it does not read):
   --case <id>             select a case in the requested group (repeatable, skips doctests)
+  --partition <name>      check base or extended consumer projects, or workspace examples and doctests
   --work-dir <path>       directory outside the repository for staged sources, builds and the site
   --tools <path>          Cargo install root that holds the pinned mdBook tools
   --timeout <seconds>     seconds per external command, including output collection (default 600)
@@ -783,6 +788,7 @@ environment:
         let mut options = Self {
             command: Subcommand::Tools,
             cases: Vec::new(),
+            partition: None,
             work_directory: std::env::var_os("RYFT_DOCS_WORK_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| std::env::temp_dir().join("ryft-docs")),
@@ -839,6 +845,17 @@ environment:
             }
             match name.as_str() {
                 "--case" => options.cases.push(value()?),
+                "--partition" => {
+                    options.partition = Some(match value()?.as_str() {
+                        "base" => Partition::Base,
+                        "extended" => Partition::Extended,
+                        "workspace" => Partition::Workspace,
+                        other => {
+                            let message = format!("unknown example partition `{other}`");
+                            return Err(Error::Usage { message });
+                        }
+                    });
+                }
                 "--work-dir" => options.work_directory = PathBuf::from(value()?),
                 "--tools" => options.tools = PathBuf::from(value()?),
                 "--timeout" => {
@@ -907,6 +924,16 @@ environment:
             [] => return Err(Error::Usage { message: "missing command".to_string() }),
             other => return Err(Error::Usage { message: format!("unknown command `{}`", other.join(" ")) }),
         };
+        if let Some(partition) = options.partition {
+            if !options.cases.is_empty() {
+                return Err(Error::Usage { message: "`--partition` excludes `--case`".to_string() });
+            }
+            match options.command {
+                Subcommand::Check(CheckTarget::Group(_)) => {}
+                Subcommand::Check(CheckTarget::Install(_)) if partition != Partition::Workspace => {}
+                _ => return Err(Error::Usage { message: "invalid partition for this command".to_string() }),
+            }
+        }
         if options.run_environment_required && options.cases.is_empty() {
             let message = "`--run-environment-required` runs only the cases that `--case` names".to_string();
             return Err(Error::Usage { message });
@@ -944,6 +971,11 @@ environment:
     /// Returns the selected case identifiers. An empty slice selects every case.
     pub(crate) fn cases(&self) -> &[String] {
         &self.cases
+    }
+
+    /// Returns the selected part of the example group, or `None` for the entire group.
+    pub(crate) fn partition(&self) -> Option<Partition> {
+        self.partition
     }
 
     /// Returns the Cargo install root that holds the pinned mdBook tools.
@@ -1687,6 +1719,28 @@ pub(crate) mod tests {
             metadata.packages()[0].dependencies().iter().map(MetadataDependency::key).collect::<Vec<_>>(),
             ["renamed", "gamma"],
         );
+    }
+
+    #[test]
+    fn test_options_parse_partition() {
+        assert_eq!(parse(&["check", "host"]).unwrap().unwrap().partition(), None);
+        for (name, partition) in
+            [("base", Partition::Base), ("extended", Partition::Extended), ("workspace", Partition::Workspace)]
+        {
+            let options = parse(&["check", "xla-cpu", "--partition", name]).unwrap().unwrap();
+            assert_eq!(options.partition(), Some(partition));
+        }
+        let options = parse(&["check", "install", "host", "--partition=extended"]).unwrap().unwrap();
+        assert_eq!(options.partition(), Some(Partition::Extended));
+
+        for arguments in [
+            &["check", "host", "--partition", "base", "--case", "example"][..],
+            &["check", "host", "--partition", "unknown"],
+            &["check", "install", "xla-cpu", "--partition", "workspace"],
+            &["check", "api", "--partition", "base"],
+        ] {
+            assert!(matches!(parse(arguments), Err(Error::Usage { .. })));
+        }
     }
 
     #[test]

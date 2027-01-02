@@ -1,0 +1,15 @@
+title: How the gradients flow back through a tile
+footer: The correction is the same for all tiles of a row, so it is computed once.
+
+===== forward
+Q, K ──▶ probabilities ──▶ P ──▶ weighted_values ──▶ sums ───┐
+               │                        ▲                    ├─▶ normalize ─▶ O
+               │                        │                    │
+               │                        V                    │
+               └──▶ sum of P, added up over all tiles ───────┘
+===== gradients
+dQ, dK ◀── probabilities ◀── dP ◀── weighted_values ◀── dO ──┐
+                 ▲                         │                 ├── normalize ◀── dO
+                 │                         ▼                 │
+                 │                        dV                 │
+                 └─── correction −sum(O * dO) ◀──────────────┘

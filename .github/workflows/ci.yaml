@@ -58,7 +58,8 @@ jobs:
                   "ryft-cuda", "ryft-rocm", "ryft-docs", "ryft-sequences",
               ],
               "Native Bindings": ["ryft-xla-sys", "ryft-mlir", "ryft-pjrt"],
-              "Backends": ["ryft-xla", "ryft-mosaic", "ryft-triton"],
+              "XLA": ["ryft-xla"],
+              "Mosaic and Triton": ["ryft-mosaic", "ryft-triton"],
               "Facade": ["ryft", "ryft-checkpoints", "ryft-datasets"],
               "Macro Integration": ["ryft-macros-tests"],
           }
@@ -101,7 +102,17 @@ jobs:
           cargo --version
           read -ra packages <<< "$PACKAGES"
           args=(--locked "${packages[@]/#/--package=}")
-          if [[ "$GROUP" == Backends ]]; then
+          if [[ "$GROUP" == XLA ]]; then
+            # Keep the native feature that ryft-triton enabled when these packages shared a runner.
+            args+=(--features=ryft-xla-sys/triton)
+          fi
+          if [[ "$GROUP" == XLA || "$GROUP" == "Mosaic and Triton" ]]; then
+            # Each large test binary gets its own runner. Avoid competing with another rustc on that runner.
+            export CARGO_BUILD_JOBS=1
+            # Keep a memory trace even if the runner stops before /usr/bin/time prints its summary.
+            stdbuf -oL free --mebi --seconds 30 &
+            monitor=$!
+            trap 'kill "$monitor" 2>/dev/null || true' EXIT
             # A long XLA compilation can block unrelated tuning tests until their wall-time budgets expire.
             export RUST_TEST_THREADS=1
           fi
@@ -109,7 +120,7 @@ jobs:
             # The facade enables XLA by default. Adding `checkpoints` makes the checkpoint tests run with XLA as well.
             args+=(--features=ryft/checkpoints,ryft/datasets,ryft/hugging-face,ryft/optimizers,ryft/sequences)
           fi
-          if [[ "$GROUP" == Backends || "$GROUP" == Facade ]]; then
+          if [[ "$GROUP" == XLA || "$GROUP" == "Mosaic and Triton" || "$GROUP" == Facade ]]; then
             # Linking the entire native library into each example can exhaust the runner's disk.
             /usr/bin/time -v cargo test "${args[@]}" --tests
             /usr/bin/time -v cargo test "${args[@]}" --doc

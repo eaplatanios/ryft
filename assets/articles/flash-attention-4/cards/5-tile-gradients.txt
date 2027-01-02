@@ -1,0 +1,25 @@
+title: The derived backward pass of a tile
+footer: Four lists: inputs, which gradients we want, gradients of the outputs, outputs we already have.
+
+===== rust
+// Recompute the probabilities from the saved log normalizers.
+let probability = weights(query, key, normalizer, mask)?;
+let rounded = probability.convert_element_type(DataType::BF16)?;
+
+// Go back through the product with the values. This gives dP and dV.
+let [probability_cotangent, value_cotangent] =
+    weighted_values::inline_pullback_for_accumulation(
+        &[&rounded, value],
+        [0, 1],
+        &[(0, numerator_cotangent)],
+        &[],
+    )?;
+
+// Go back through the exponential and the scores. This gives dQ and dK.
+let [query_cotangent, key_cotangent] =
+    probabilities::inline_pullback_for_accumulation(
+        &[query, key, normalizer, mask],
+        [0, 1],
+        &[(0, &probability_cotangent), (1, denominator_cotangent)],
+        &[(0, &probability)],
+    )?;

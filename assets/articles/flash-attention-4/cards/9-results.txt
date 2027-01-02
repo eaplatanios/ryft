@@ -1,0 +1,13 @@
+title: One forward and backward pass
+footer: GPU time. One causal sequence, 32 query heads, 8 key/value heads, 128 channels. FlashAttention-4 4.0.0b45.
+
+===== milliseconds, lower is better
+GPU          tokens      Ryft    FlashAttention-4    difference
+
+DGX Spark     2,048      2.00                2.32        −13.9%
+DGX Spark     8,192      24.2                27.4        −11.5%
+DGX Spark    32,768       361                 401        −10.0%
+
+B200          2,048     0.176               0.183         −3.7%
+B200          8,192      1.78                1.80         −0.8%
+B200         32,768      25.1                25.2           tie

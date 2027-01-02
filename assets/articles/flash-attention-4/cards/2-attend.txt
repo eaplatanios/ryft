@@ -1,0 +1,37 @@
+title: One visit of the forward pass
+footer: The shift moves only when the largest score has grown by more than 8 in base two.
+
+===== rust
+#[kernel(inline)]
+pub(crate) fn attend(
+    query: &Array,
+    key: &Array,
+    value: &Array,
+    mask: &Array,
+    shift: &Array,
+    sums: &Array,
+    total: &Array,
+) -> (Array, Array, Array) {
+    // Hidden keys get a score of negative infinity, so their weight is zero.
+    let hidden = -1.0f32 / 0.0f32;
+    let scores = select(
+        mask,
+        query.dot::<f32>(key, contracting = ([1], [1])),
+        hidden,
+    );
+
+    // The factor 1.442695 is log2(e), which converts the growth to base two.
+    let maximum = shift.maximum(scores.max_keep_dims([1]));
+    let next = select(
+        (shift - maximum) * 1.442695f32 >= -8.0f32,
+        shift,
+        maximum,
+    );
+
+    // Bring the earlier sums to the new shift and add the tile.
+    let factor = (shift - next).exp();
+    let weight = (scores - next).exp();
+    let next_sums = sums * factor + (weight as bf16).dot::<f32>(value);
+    let next_total = total * factor + weight.sum_keep_dims([1]);
+    (next, next_sums, next_total)
+}

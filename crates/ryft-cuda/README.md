@@ -419,10 +419,9 @@ A product that accumulates in `f32`, like each quantized backward product, contr
 directly. The product writes its result at the final data type, so a `bf16` cotangent needs no full-size `f32`
 intermediate. For `[1, M, K] × [1, N, K] → [1, M, N]`, use positive extents with `K` a multiple of 128 and `N` a
 multiple of 8 for `bf16` or 4 for `f32`. When all three extents are multiples of 128, a forward product that requests
-`bf16` accumulation and output also uses cuBLASLt. It accumulates in `f32` and writes `bf16`.
-Other products use `ScaledDot` with the same packed inputs. The session loads
-`libcublasLt` when it first executes such a product. The handler makes the same checks as for the
-[NVFP4 products](#fused-nvfp4-quantization).
+`bf16` accumulation and output also uses cuBLASLt. It accumulates in `f32` and writes `bf16`. Other products use
+`ScaledDot` with the same packed inputs. The session loads `libcublasLt` when it first executes such a product.
+The handler makes the same checks as for the [NVFP4 products](#fused-nvfp4-quantization).
 
 ### Fused NVFP4 Quantization
 

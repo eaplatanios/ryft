@@ -358,6 +358,8 @@ jobs:
       #  this job on a hosted runner, or in a job of its own with the registry as an artifact.
       - name: Check the Install Path Against the Staged Registry
         shell: bash
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
         run: |
           cargo run --locked -p ryft-docs -- check install host --registry "$WORK/api/docs-rs/registry" \
             --timeout 2700 --work-dir "$WORK"
@@ -715,6 +717,8 @@ jobs:
       # package must come from there, not from a path or a Git repository.
       - name: Check the Install Path Against crates.io
         shell: bash
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
         run: |
           cargo run --locked -p ryft-docs -- check install host --release --timeout 2700 \
             --work-dir "$RUNNER_TEMP/ryft-docs"

@@ -1,7 +1,10 @@
 # Benchmarking FlashAttention-4 Kernels
 
-The [single-file tour][tour] derives gradients for a tile of grouped-query attention. The
-[benchmark][benchmark] runs the same causal definitions on B200 and DGX Spark. Use it to compare
+Start with [Deriving the Gradients of a FlashAttention-4 Kernel][tutorial] and its [illustrations][cards] to follow one
+query through the forward and backward passes. The [single-file Rust example][tour] checks the gradients on the CPU.
+Run it with `--compare` to see whether the derived and handwritten gradients produce identical PTX.
+
+The [benchmark][benchmark] runs the same causal definitions on B200 and DGX Spark. Use it to compare
 three ways of computing the gradients, to measure a complete forward and backward pass, or to
 try batches with padding on B200. See the [timings for both GPUs](#derived-gradients-on-b200-and-dgx-spark).
 
@@ -478,6 +481,8 @@ See the [comparison protocol][protocol] for factors that affected the measuremen
 
 On DGX Spark, both passes together took 0.86, 0.88 and 0.90 of the time of FlashAttention-4 for these lengths.
 
+[tutorial]: https://github.com/eaplatanios/ryft/blob/main/assets/articles/flash-attention-4/article.md
+[cards]: https://github.com/eaplatanios/ryft/tree/main/assets/articles/flash-attention-4/cards
 [tour]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/flash_attention_4.rs
 [gram]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/ptx_matrix_product.rs
 [benchmark]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/benchmarks/flash_attention_4/main.rs

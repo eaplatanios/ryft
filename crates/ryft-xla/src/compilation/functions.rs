@@ -11498,9 +11498,11 @@ mod tests {
         let input_type = ArrayType::new(DataType::F32, Shape::new(Vec::new())).with_sharding(sharding).unwrap();
         let callee: CompiledFunction<ArrayType, ArrayType> = compile(
             |x| {
-                let mut value = x;
-                for index in 0..CALLEE_OPERATIONS {
-                    value = if index % 2 == 0 { value.sin().unwrap() } else { value.cos().unwrap() };
+                // The square needs the primal during differentiation. The negations keep the use-def chain deep
+                // while letting XLA fold pairs away after Ryft has transformed the callee.
+                let mut value = x.clone() * x;
+                for _ in 1..CALLEE_OPERATIONS {
+                    value = -value;
                 }
                 value
             },
@@ -11510,7 +11512,10 @@ mod tests {
         )
         .unwrap();
         let outer: CompiledFunction<ArrayType, ArrayType> = compile(
-            move |x| callee.call(x).unwrap().sin().unwrap(),
+            move |x| {
+                let value = callee.call(x).unwrap();
+                value.clone() + value
+            },
             input_type.clone(),
             &session,
             CompilationOptions::new(mesh.clone()),
@@ -11522,24 +11527,16 @@ mod tests {
         let gradient: CompiledFunction<ArrayType, ArrayType> = outer.gradient(&session).unwrap();
         assert_eq!(gradient.output_types(), std::slice::from_ref(&input_type));
 
-        // A reference chain evaluated in `f64` pins the gradient's value. Each step contributes its local derivative
-        // at the value before the step, and the appended outer `sin` contributes the final `cos` factor.
-        let (mut expected_value, mut expected_gradient) = (0.5f64, 1.0f64);
-        for index in 0..CALLEE_OPERATIONS {
-            let (next, derivative) = if index % 2 == 0 {
-                (expected_value.sin(), expected_value.cos())
-            } else {
-                (expected_value.cos(), -expected_value.sin())
-            };
-            expected_value = next;
-            expected_gradient *= derivative;
-        }
-        expected_gradient *= expected_value.cos();
+        // The 599 negations leave -x². Doubling it in the caller gives -2x² with derivative -4x.
         let input =
             Array::from_host_buffer(&session, input_type, mesh, None, values_to_bytes::<f32>(&[0.5]).as_slice())
                 .unwrap();
+        let (value, tangent) = jvp.executable().execute(&session, (input.clone(), input.clone())).unwrap();
+        assert_eq!(read_first_shard::<f32>(client, &value)[0], -0.5);
+        assert_eq!(read_first_shard::<f32>(client, &tangent)[0], -1.0);
+
         let output = gradient.executable().execute(&session, input).unwrap();
-        assert!((read_first_shard::<f32>(client, &output)[0] as f64 - expected_gradient).abs() < 1e-3);
+        assert_eq!(read_first_shard::<f32>(client, &output)[0], -2.0);
     }
 
     #[test]

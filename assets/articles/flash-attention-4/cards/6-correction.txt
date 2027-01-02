@@ -1,0 +1,15 @@
+title: The term that is easy to forget
+footer: Sums before rounding. Without the correction, the score gradients would add up to −0.022.
+
+===== pullback of sums / totals at an output O with a total of one
+gradient of sums   =  dO
+gradient of totals = −sum(O * dO)
+===== query 4 with a correction of 0.022
+key    probability        dP    dP + 0.022    score gradient
+  0          0.199    −0.281        −0.259            −0.052
+  1          0.113    −0.250        −0.228            −0.026
+  2          0.219    −0.219        −0.197            −0.043
+  3          0.229     0.219         0.241             0.055
+  4          0.240     0.250         0.272             0.065
+
+sum          1.000                                     0.000
