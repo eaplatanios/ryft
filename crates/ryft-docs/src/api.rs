@@ -1558,27 +1558,31 @@ fn decode_crate_names(text: &str) -> Option<Vec<String>> {
     Some(names)
 }
 
-/// Rustdoc repeats these tags millions of times. HTML allows a single class name made of letters, digits, hyphens
-/// and underscores to go unquoted. Match only the forms that rustdoc emits and leave other attributes intact.
-fn compact_classes(text: &mut String) -> bool {
+/// Rustdoc repeats these tags millions of times. Omit optional quotes on simple HTML attribute values to leave
+/// room for released guides on Pages. Stop at the first unfamiliar attribute in each opening tag.
+fn compact_attributes(text: &mut String) -> bool {
+    const TAGS: [&str; 6] = ["<a ", "<span ", "<h3 ", "<h4 ", "<div ", "<section "];
+    const ATTRIBUTES: [&str; 3] = ["class=\"", "id=\"", "href=\""];
+
     let mut compact = String::new();
     let mut copied = 0;
-    for (offset, prefix) in text.match_indices(" class=\"") {
-        let before = &text[..offset];
-        if !["<a", "<span", "<h3", "<h4"].iter().any(|tag| before.ends_with(tag)) {
-            continue;
+    for (offset, _) in text.match_indices('<') {
+        let tag = &text[offset..];
+        let Some(mut rest) = TAGS.iter().find_map(|prefix| tag.strip_prefix(prefix)) else { continue };
+        while let Some(quoted) = ATTRIBUTES.iter().find_map(|prefix| rest.strip_prefix(prefix)) {
+            let Some((value, after)) = quoted.split_once('"') else { break };
+            if !value.is_empty()
+                && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_./#:%".contains(&byte))
+                && after.starts_with(['>', ' '])
+            {
+                let start = text.len() - quoted.len();
+                compact.push_str(&text[copied..start - 1]);
+                compact.push_str(value);
+                copied = start + value.len() + 1;
+            }
+            let Some(next) = after.strip_prefix(' ') else { break };
+            rest = next;
         }
-        let start = offset + prefix.len();
-        let Some((class, rest)) = text[start..].split_once('"') else { continue };
-        if class.is_empty()
-            || !class.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-            || !rest.starts_with(['>', ' '])
-        {
-            continue;
-        }
-        compact.push_str(&text[copied..start - 1]);
-        compact.push_str(class);
-        copied = start + class.len() + 1;
     }
     if copied == 0 {
         return false;
@@ -1600,17 +1604,17 @@ fn resolve_links(documentation: &Path, artifact: Artifact) -> Result<BTreeSet<(S
     for page in files_under(documentation, "html")? {
         let mut text = std::fs::read_to_string(&page).map_err(Error::io(&page))?;
         let resolved = resolve_blanket_links(&mut text);
-        let compacted = artifact == Artifact::Pages && compact_classes(&mut text);
-        if resolved || compacted {
-            std::fs::write(&page, &text).map_err(Error::io(&page))?;
-        }
-
         let relative = page.strip_prefix(documentation).unwrap().display().to_string();
         for link in text.split("href=\"").skip(1).filter_map(|rest| rest.split('"').next()) {
             // A fragment names an implementation by its signature, which may contain `::`.
             if link.split('#').next().is_some_and(|target| target.contains("::")) {
                 links.insert((relative.clone(), link.to_string()));
             }
+        }
+        // The link scan above depends on rustdoc's original quoting.
+        let compacted = artifact == Artifact::Pages && compact_attributes(&mut text);
+        if resolved || compacted {
+            std::fs::write(&page, &text).map_err(Error::io(&page))?;
         }
     }
     Ok(links)
@@ -3235,21 +3239,37 @@ mod tests {
     }
 
     #[test]
-    fn test_compact_classes() {
+    fn test_compact_attributes() {
         let mut text =
             r#"<h3 class="code-header"><a class="trait" href="trait.A.html">A</a></h3><span class="kw-2">let</span>"#
                 .to_string();
-        assert!(compact_classes(&mut text));
+        assert!(compact_attributes(&mut text));
         assert_eq!(
             text,
-            r#"<h3 class=code-header><a class=trait href="trait.A.html">A</a></h3><span class=kw-2>let</span>"#
+            r#"<h3 class=code-header><a class=trait href=trait.A.html>A</a></h3><span class=kw-2>let</span>"#
         );
-        assert!(!compact_classes(&mut text));
+        assert!(!compact_attributes(&mut text));
 
-        let other =
-            r#"<a class="src rightside"><span class=""><h4 class="a=b"><div class="block">&lt;a class="fn"&gt;"#;
+        let mut text = concat!(
+            r#"<section id="method.read" class="method"><div class="docblock">"#,
+            r#"<a class="src rightside" href="../src/lib.rs.html#12-30">Source</a>"#,
+            r##"<a href="#method.read" title="Read a value">Read</a></div></section>"##,
+        )
+        .to_string();
+        let original = Page::parse(&text);
+        assert!(compact_attributes(&mut text));
+        assert!(text.contains("<section id=method.read class=method><div class=docblock>"));
+        assert!(text.contains(r#"<a class="src rightside" href=../src/lib.rs.html#12-30>"#));
+        let compact = Page::parse(&text);
+        assert_eq!(compact.links(), original.links());
+        assert_eq!(compact.identifiers(), original.identifiers());
+
+        let other = concat!(
+            r#"<a class="src rightside"><span class=""><h4 class="a=b"><p class="block">&lt;a class="fn"&gt;"#,
+            r#"<a href="a b"><a href="a&amp;b"><a href="a?x=1"><a title="A" href="a"><a href="a"/>"#,
+        );
         let mut text = other.to_string();
-        assert!(!compact_classes(&mut text));
+        assert!(!compact_attributes(&mut text));
         assert_eq!(text, other);
     }
 
@@ -3267,9 +3287,17 @@ mod tests {
         std::fs::write(documentation.join("alpha/nested/index.html"), "<a href=\"Self::insert\">e</a>").unwrap();
         std::fs::write(documentation.join("alpha/script.js"), "href=\"gamma::Item\"").unwrap();
 
+        let index = documentation.join("alpha/index.html");
+        let original = std::fs::read_to_string(&index).unwrap();
+        let complete = resolve_links(documentation, Artifact::Complete).unwrap();
+        assert_eq!(std::fs::read_to_string(&index).unwrap(), original);
+
         // A fragment may contain `::`, a link that repeats is found once and only HTML pages are read.
+        let pages = resolve_links(documentation, Artifact::Pages).unwrap();
+        assert_eq!(pages, complete);
+        assert!(std::fs::read_to_string(&index).unwrap().contains("href=struct.Item.html>"));
         assert_eq!(
-            resolve_links(documentation, Artifact::Pages).unwrap(),
+            pages,
             BTreeSet::from([
                 ("alpha/index.html".to_string(), "beta::Item".to_string()),
                 ("alpha/nested/index.html".to_string(), "Self::insert".to_string()),
