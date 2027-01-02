@@ -1939,7 +1939,7 @@ mod tests {
             file: format!("{index}-0-0"),
             owner: 0,
             local: Some(TileSource::Host(vec![index; 2])),
-            slice: vec![0..2],
+            slice: vec![Range { start: 0, end: 2 }],
             source: 0..2,
             block_bytes: 2,
         };

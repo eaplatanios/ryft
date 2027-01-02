@@ -129,6 +129,7 @@ use std::fmt::Write;
 use std::io::SeekFrom;
 use std::iter::once;
 use std::ops::Range;
+use std::panic::resume_unwind;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -175,8 +176,8 @@ pub const CONCURRENT_WRITE_BYTE_LIMIT: usize = 8 << 20;
 /// of their time waiting for storage, so this limit is independent of the processor's core count.
 pub const DEFAULT_WRITE_CONCURRENCY: usize = 32;
 
-/// Largest number of chunks of an array that a read fetches from an object store at once. Each one needs a buffer for
-/// the requested part of its chunk.
+/// Largest number of chunks of an array, or of metadata files, to fetch from an object store at once. Each chunk needs a
+/// buffer for its requested part.
 const READ_CONCURRENCY: usize = 16;
 
 /// Minimum length of a non-final multipart upload part on stores such as S3.
@@ -455,10 +456,13 @@ impl ZarrFormat {
         let specifications = arrays.iter().map(ArraySpecification::from).collect::<Vec<_>>();
         let layouts = self.prepare_group(directory, &specifications, shard_shape, primary)?;
         if primary {
-            for layout in &layouts {
+            let is_sequential = directory.filesystem().supports_shared_writes()
+                || MemoryBudget::Write.limit(directory.context()) != usize::MAX;
+            let concurrency = if is_sequential { 1 } else { self.write_concurrency };
+            map_concurrently(layouts.len(), concurrency, |index| {
                 directory.context().validate_not_canceled()?;
-                layout.write_metadata(directory)?;
-            }
+                layouts[index].write_metadata(directory)
+            })?;
         }
         self.writer(directory, Arc::new(layouts), shared)
     }
@@ -767,18 +771,27 @@ impl ZarrCheckpoint {
                 .collect(),
         };
 
+        let context = directory.context();
+        let is_sequential =
+            directory.filesystem().supports_shared_writes() || MemoryBudget::Read.limit(context) != usize::MAX;
+        let concurrency = if is_sequential { 1 } else { READ_CONCURRENCY };
+        let metadata = map_concurrently(nodes.len(), concurrency, |index| {
+            context.validate_not_canceled()?;
+            let (name, node_name) = &nodes[index];
+            let node = directory.join(node_name);
+            if name.is_none() && !node.is_directory()? {
+                return Ok(None);
+            }
+            read_json::<Value>(&node.join(ZARR_METADATA_FILE_NAME)).map(Some)
+        })?;
+
         let mut arrays = Vec::with_capacity(nodes.len());
         let mut storages = Vec::with_capacity(nodes.len());
         let mut indices = HashMap::with_capacity(nodes.len());
         let mut offset = 0u64;
-        for (name, node_name) in nodes {
-            directory.context().validate_not_canceled()?;
-            let node = directory.join(&node_name);
-            if name.is_none() && !node.is_directory()? {
-                continue;
-            }
-
-            let (descriptor, storage) = ZarrArrayStorage::open(node, name, offset)?;
+        for ((name, node_name), metadata) in nodes.into_iter().zip(metadata) {
+            let Some(metadata) = metadata else { continue };
+            let (descriptor, storage) = ZarrArrayStorage::new(directory.join(&node_name), &metadata, name, offset)?;
             if indices.insert(descriptor.name().to_string(), arrays.len()).is_some() {
                 return Err(CheckpointError::InvalidFile {
                     path: group_path.to_string(),
@@ -1253,11 +1266,15 @@ struct ZarrArrayStorage {
 }
 
 impl ZarrArrayStorage {
-    /// Reads the array metadata and reports validation errors against the node's `zarr.json` file.
-    fn open(node: FileSystemPath, name: Option<&str>, offset: u64) -> Result<(ArrayDescriptor, Self), CheckpointError> {
+    /// Interprets the array metadata and reports validation errors against the node's `zarr.json` file.
+    fn new(
+        node: FileSystemPath,
+        metadata: &Value,
+        name: Option<&str>,
+        offset: u64,
+    ) -> Result<(ArrayDescriptor, Self), CheckpointError> {
         let path = node.join(ZARR_METADATA_FILE_NAME);
-        let metadata = read_json(&path)?;
-        Self::from_metadata(node, &metadata, name, offset)
+        Self::from_metadata(node, metadata, name, offset)
             .map_err(|message| CheckpointError::InvalidFile { path: path.to_string(), message })
     }
 
@@ -2246,6 +2263,49 @@ fn read_fits(physical_bytes: u64, logical_bytes: usize, capacity: usize) -> bool
     physical_bytes <= capacity as u64 && padding <= logical_bytes as u64
 }
 
+/// Calls `function` with each index below `count` and returns the results in this order. Up to `concurrency` threads
+/// share the calls, including the caller. No more calls start after the first failure, which becomes the result.
+fn map_concurrently<T: Send>(
+    count: usize,
+    concurrency: usize,
+    function: impl Fn(usize) -> Result<T, CheckpointError> + Sync,
+) -> Result<Vec<T>, CheckpointError> {
+    let next = AtomicUsize::new(0);
+    let failure = OnceLock::new();
+    let run = || {
+        let mut results = Vec::new();
+        while failure.get().is_none() {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= count {
+                break;
+            }
+            match function(index) {
+                Ok(result) => results.push((index, result)),
+                Err(error) => drop(failure.get_or_init(|| error)),
+            }
+        }
+        results
+    };
+
+    let mut results = thread::scope(|scope| {
+        // The caller and the other threads take over the calls of a thread that does not start.
+        let spawn = |_| Builder::new().name("ryft-checkpoint-zarr".to_string()).spawn_scoped(scope, &run).ok();
+        let threads = (1..concurrency.min(count)).map_while(spawn).collect::<Vec<_>>();
+        let mut results = run();
+        for thread in threads {
+            results.extend(thread.join().unwrap_or_else(|panic| resume_unwind(panic)));
+        }
+        results
+    });
+
+    if let Some(error) = failure.into_inner() {
+        return Err(error);
+    }
+
+    results.sort_unstable_by_key(|&(index, _)| index);
+    Ok(results.into_iter().map(|(_, result)| result).collect())
+}
+
 /// Creates one child directory per array in the existing group and calls `produce` in specification order. The `write`
 /// callback receives the path and bytes for each metadata file or chunk. It can write borrowed bytes immediately or
 /// take ownership of the bytes before handing them to a worker.
@@ -2378,6 +2438,7 @@ fn encode_node_name(name: &str) -> Result<String, String> {
 mod tests {
     use std::fs::{read, remove_file};
     use std::path::{Path, PathBuf};
+    use std::sync::Barrier;
 
     use pretty_assertions::assert_eq;
     use serde_json::from_slice;
@@ -3809,6 +3870,30 @@ mod tests {
         assert_eq!(first.finish(), Ok(()));
         assert_eq!(second.finish(), Ok(()));
         assert_eq!(ZarrCheckpoint::open(&directory).unwrap().read_bytes("a", 0..4), Ok(vec![1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn test_map_concurrently() {
+        assert_eq!(map_concurrently(0, 4, Ok), Ok(vec![]));
+        assert_eq!(map_concurrently(9, 1, |index| Ok(2 * index)), Ok((0..9).map(|index| 2 * index).collect()));
+
+        // Neither call returns before the other one starts, so this only finishes if two threads run at once.
+        let barrier = Barrier::new(2);
+        let wait = |index| {
+            barrier.wait();
+            Ok(index)
+        };
+        assert_eq!(map_concurrently(2, 2, wait), Ok(vec![0, 1]));
+
+        // Only the calls before the failure run on a single thread.
+        let count = AtomicUsize::new(0);
+        let fail = |index| {
+            count.fetch_add(1, Ordering::Relaxed);
+            if index == 2 { Err(CheckpointError::InvalidArgument { message: "full".to_string() }) } else { Ok(()) }
+        };
+        let error = CheckpointError::InvalidArgument { message: "full".to_string() };
+        assert_eq!(map_concurrently(5, 1, fail), Err(error));
+        assert_eq!(count.into_inner(), 3);
     }
 
     #[test]
