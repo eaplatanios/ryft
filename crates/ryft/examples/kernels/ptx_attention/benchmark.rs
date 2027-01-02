@@ -83,15 +83,14 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use ryft::cuda::kernels::ptx::{Assembler, Target};
+use ryft::cuda::kernels::ptx::attention::{
+    Array, CHANNELS, HEADS_PER_GROUP, Kernel, LoweredPass, Mask, Workload, ZERO_BLOCK_BYTES, ZERO_KERNEL,
+};
+use ryft::cuda::kernels::ptx::{Assembler, Device, Target};
 use ryft::cuda::{CudaKernelLauncher, CudaVersion};
 use sha2::{Digest, Sha256};
 
 use super::compiler::Formulas;
-use super::device::Device;
-use super::graph::{Kernel, LoweredPass};
-use super::preprocess::{ZERO_BLOCK_BYTES, ZERO_KERNEL};
-use super::workload::{Array, Arrays, CHANNELS, HEADS_PER_GROUP, Mask, Workload};
 
 /// Names of the input files.
 const INPUTS: [(Array, &str); 4] =
@@ -248,7 +247,6 @@ fn replay(
 ) -> Result<(Vec<f64>, Vec<Vec<u8>>), Box<dyn Error>> {
     let milliseconds = |start: Instant| start.elapsed().as_secs_f64() * 1e3;
     let (pass, duration) = traced;
-    let workload = pass.workload();
     let trace = duration.as_secs_f64() * 1e3;
     let start = Instant::now();
     let kernels = pass.assemble(assembler)?;
@@ -272,21 +270,14 @@ fn replay(
     // SAFETY: The context is still current, and nothing captures its stream.
     unsafe { launcher.shutdown()? };
 
-    let arrays = Arrays::new(&workload, |size_bytes| device.allocate(size_bytes))?;
-    for (array, bytes) in inputs {
-        device.write(arrays.get(*array), bytes)?;
-    }
-
+    let prepared = kernels.prepare(device, &borrow_inputs(inputs))?;
     let start = Instant::now();
-    // SAFETY: The arrays belong to this workload. The device keeps its context current on this thread and outlives the
-    // graph, and only this function uses its stream.
-    let mut graph = unsafe { kernels.capture(device.stream(), &arrays)? };
+    // SAFETY: We trust the assembler and its cache and have exclusive use of the device through the last replay.
+    let mut graph = unsafe { prepared.capture()? };
     let capture = milliseconds(start);
     let mut launch = || -> Result<f64, Box<dyn Error>> {
         let start = Instant::now();
-        // SAFETY: The requirements of the capture still hold, and each replay completes before the next one starts.
-        unsafe { graph.launch()? };
-        graph.synchronize()?;
+        graph.replay()?;
         Ok(milliseconds(start))
     };
 
@@ -298,13 +289,16 @@ fn replay(
     }
 
     let times = (0..protocol.calls).map(|_| launch()).collect::<Result<Vec<_>, _>>()?;
-    graph.shutdown()?;
+    let outputs = graph.finish()?;
 
     let first = first.unwrap_or(times[0]);
     println!("SETUP trace={trace:.3} compile={compile:.3} load={load:.3} graph={capture:.3} first_replay={first:.3}");
 
-    let outputs = OUTPUTS.map(|(array, _)| device.read(arrays.get(array), workload.size_bytes(array)));
-    Ok((times, outputs.into_iter().collect::<Result<_, _>>()?))
+    Ok((times, outputs.into()))
+}
+
+pub(super) fn borrow_inputs(inputs: &[(Array, Vec<u8>)]) -> Vec<(Array, &[u8])> {
+    inputs.iter().map(|(array, bytes)| (*array, bytes.as_slice())).collect()
 }
 
 /// Reads the shape in the name of the folder `case` for a workload on the GPU `target`.
@@ -324,7 +318,7 @@ fn parse_case(target: Target, case: &Path) -> Result<Workload, Box<dyn Error>> {
     match numbers.as_deref() {
         Some(&[ref sequences @ .., members, channels, heads, tokens]) if members != 0 => {
             let workload = Workload::for_target(target, tokens, heads, heads / members, channels)?;
-            sequences.first().map_or(Ok(workload), |sequences| workload.with_lengths(*sequences))
+            Ok(sequences.first().map_or(Ok(workload), |sequences| workload.with_lengths(*sequences))?)
         }
         _ => Err(format!("`{name}` does not have the form `m4-c128-h32-2048` or `s4-m4-c128-h32-2048`").into()),
     }
@@ -388,11 +382,11 @@ mod tests {
     fn test_parse_case() {
         assert_eq!(
             parse_case(Target::Sm100a, Path::new("/inputs/m4-c128-h32-8192")).unwrap(),
-            Workload::new(8192, 32, 8, 128).unwrap(),
+            Workload::for_target(Target::Sm100a, 8192, 32, 8, 128).unwrap(),
         );
         assert_eq!(
             parse_case(Target::Sm100a, Path::new("s4-m4-c128-h32-8192")).unwrap(),
-            Workload::new(8192, 32, 8, 128).unwrap().with_lengths(4).unwrap(),
+            Workload::for_target(Target::Sm100a, 8192, 32, 8, 128).unwrap().with_lengths(4).unwrap(),
         );
         for name in ["m4-c128-h32", "4-m4-c128-h32-2048", "m0-c128-h32-2048", "m4-c128-h32-2048-1", "m4-h32-c128-2048"]
         {
@@ -403,7 +397,7 @@ mod tests {
 
     #[test]
     fn test_sample() {
-        let workload = Workload::new(256, 32, 8, 128).unwrap();
+        let workload = Workload::for_target(Target::Sm100a, 256, 32, 8, 128).unwrap();
         for (array, heads, expected) in
             [(Array::Output, 32, vec![0, 1, 2, 3, 28, 29, 30, 31]), (Array::KeyCotangent, 8, vec![0, 7])]
         {

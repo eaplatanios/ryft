@@ -298,7 +298,15 @@ pub(super) struct CudaDriver {
 impl CudaDriver {
     /// Loads the driver at the minimum CUDA version requested by the integration.
     pub(super) fn load(cuda_version: CudaVersion) -> Result<Self, Error> {
-        Ok(Self { api: ffi::Api::load(cuda_version)? })
+        Self::load_with(cuda_version, |error| error)
+    }
+
+    /// Allows device discovery to distinguish a missing library from failures after the driver has loaded.
+    pub(super) fn load_with<E: From<Error>>(
+        cuda_version: CudaVersion,
+        library_error: impl FnOnce(Error) -> E,
+    ) -> Result<Self, E> {
+        Ok(Self { api: ffi::Api::load(cuda_version, library_error)? })
     }
 
     /// Borrows the driver table that retains the graph entry points.
@@ -1684,6 +1692,17 @@ pub(super) mod tests {
         CudaDriver { api: ffi::tests::stub_api(get_error_name, get_error_string) }
     }
 
+    /// Simulates a thread with no current context and a visible Blackwell GPU.
+    #[cfg(feature = "ptx")]
+    pub(crate) fn device_driver() -> CudaDriver {
+        let driver = test_driver();
+        STATE.with_borrow_mut(|state| {
+            state.handles[0] = 0;
+            state.capability = [10, 0];
+        });
+        driver
+    }
+
     /// Configures the graph fixture for a synthetic cubin with a pointer followed by a 32-bit scalar.
     pub(crate) fn graph_driver(artifact: &CudaKernelArtifact) -> CudaDriver {
         let driver = test_driver();
@@ -1714,6 +1733,86 @@ pub(super) mod tests {
         });
     }
 
+    /// Resolves the optional standalone device functions for a single simulated allocation.
+    #[cfg(feature = "ptx")]
+    fn resolve_device(name: &[u8]) -> Option<*mut c_void> {
+        unsafe extern "C" fn device_count(count: *mut i32) -> i32 {
+            // SAFETY: The caller provides a writable count.
+            unsafe { *count = 1 };
+            record("cuDeviceGetCount")
+        }
+
+        unsafe extern "C" fn device_get(device: *mut i32, ordinal: i32) -> i32 {
+            // SAFETY: The caller provides a writable device handle.
+            unsafe { *device = ordinal };
+            record("cuDeviceGet")
+        }
+
+        unsafe extern "C" fn context_create(context: *mut *mut ffi::CUctx_st, _: u32, _: i32) -> i32 {
+            let result = record("cuCtxCreate");
+            if result == ffi::SUCCESS {
+                STATE.with_borrow_mut(|state| state.handles[0] = 11);
+                // SAFETY: The caller provides a writable context handle.
+                unsafe { *context = 11 as *mut _ };
+            }
+            result
+        }
+
+        unsafe extern "C" fn context_destroy(_: *mut ffi::CUctx_st) -> i32 {
+            STATE.with_borrow_mut(|state| state.handles[0] = 0);
+            record("cuCtxDestroy")
+        }
+
+        unsafe extern "C" fn stream_create(stream: *mut *mut ffi::CUstream_st, _: u32) -> i32 {
+            // SAFETY: The caller provides a writable stream handle.
+            unsafe { *stream = 42 as *mut _ };
+            record("cuStreamCreate")
+        }
+
+        unsafe extern "C" fn allocate(address: *mut u64, _: usize) -> i32 {
+            // SAFETY: The caller provides a writable device address.
+            unsafe { *address = 4096 };
+            record("cuMemAlloc")
+        }
+
+        unsafe extern "C" fn fill(address: u64, value: u8, size: usize, stream: *mut ffi::CUstream_st) -> i32 {
+            if (address, value, size, stream.addr()) != (4096, 0, 4, 42) {
+                return 1;
+            }
+            record("cuMemsetD8Async")
+        }
+
+        unsafe extern "C" fn free(address: u64) -> i32 {
+            if address != 4096 {
+                return 1;
+            }
+            record("cuMemFree")
+        }
+
+        unsafe extern "C" fn upload(_: u64, _: *const c_void, _: usize) -> i32 {
+            record("cuMemcpyHtoD")
+        }
+
+        unsafe extern "C" fn download(_: *mut c_void, _: u64, _: usize) -> i32 {
+            record("cuMemcpyDtoH")
+        }
+
+        Some(match name {
+            b"cuDeviceGetCount" => device_count as *mut c_void,
+            b"cuDeviceGet" => device_get as *mut c_void,
+            b"cuCtxCreate" => context_create as *mut c_void,
+            b"cuCtxDestroy" => context_destroy as *mut c_void,
+            b"cuStreamCreate" => stream_create as *mut c_void,
+            b"cuStreamSynchronize" => resolve_graph(name)?,
+            b"cuMemAlloc" => allocate as *mut c_void,
+            b"cuMemsetD8Async" => fill as *mut c_void,
+            b"cuMemFree" => free as *mut c_void,
+            b"cuMemcpyHtoD" => upload as *mut c_void,
+            b"cuMemcpyDtoH" => download as *mut c_void,
+            _ => return None,
+        })
+    }
+
     /// Negotiates each test entry point with its actual CUDA function type.
     pub(crate) unsafe extern "C" fn resolve(
         name: *const c_char,
@@ -1724,6 +1823,16 @@ pub(super) mod tests {
     ) -> i32 {
         // SAFETY: The bootstrap resolver supplies a NUL-terminated name.
         let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+        #[cfg(feature = "ptx")]
+        if version == 11_000 && flags == 0 {
+            let Some(pointer) = resolve_device(name) else { return 1 };
+            // SAFETY: Both output slots are writable and the signatures match the requested ABI.
+            unsafe {
+                *function = pointer;
+                *status = 0;
+            }
+            return ffi::SUCCESS;
+        }
         let expected = if name.starts_with(b"cuMulticast") { 12_030 } else { 12_000 };
         if version != expected || flags != 0 {
             return 1;

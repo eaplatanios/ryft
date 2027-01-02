@@ -7,8 +7,7 @@
 //! - The explicit form writes the same products and cotangents by hand.
 //!
 //! The order of the tiles, the interleaved query heads and the layout of the accumulators are written by hand in both.
-//! Differentiation of a complete array program does not produce them. [`forward`] and [`conversion`] have one form,
-//! which contains no gradient.
+//! Differentiation of a complete array program does not produce them. [`forward`] contains no gradient.
 //!
 //! The schedules for B200 and DGX Spark have other tiles, so [`forward`] and [`backward`] return another definition for
 //! each of the two. On DGX Spark, the one of [`backward`] keeps dK and dV for all visits and stores them once.
@@ -22,64 +21,15 @@
 
 use std::error::Error;
 
+use ryft::cuda::kernels::ptx::attention::{Mask, ProductMemory, Workload};
 use ryft::kernels::{KernelDefinition, KernelOperation};
 use ryft::{
     Array, ArrayIrType, ArrayIrValue, ArrayType, CapturePlacementContext, ConvertElementType, DataType, NamedAxes,
     ProgramError, ProjectedValue, StagingContext, Tracer, kernel,
 };
 
-use super::workload::{self, Mask, ProductMemory, Workload};
-
 /// Array inside a kernel that is being traced.
 pub(super) type Tile<C> = ProjectedValue<ArrayType, Tracer<C>>;
-
-/// Roles of the parameters of [`forward`]. With [`Mask::Lengths`], the length of the sequence follows them, as in the
-/// next two definitions.
-pub(super) const FORWARD_PARAMETERS: [workload::Array; 5] = [
-    workload::Array::Query,
-    workload::Array::Key,
-    workload::Array::Value,
-    workload::Array::LogNormalizer,
-    workload::Array::Output,
-];
-
-/// Roles of the parameters of [`backward`] on B200. The normalizers are in base two and the row sums are negated.
-pub(super) const BACKWARD_PARAMETERS: [workload::Array; 9] = [
-    workload::Array::Query,
-    workload::Array::Key,
-    workload::Array::Value,
-    workload::Array::RowNormalizer,
-    workload::Array::OutputCotangent,
-    workload::Array::RowSum,
-    workload::Array::QueryAccumulator,
-    workload::Array::KeyAccumulator,
-    workload::Array::ValueAccumulator,
-];
-
-/// Roles of the parameters of [`backward`] on DGX Spark. One block owns all contributions to its keys and values, so
-/// their cotangents need no accumulator.
-pub(super) const DIRECT_BACKWARD_PARAMETERS: [workload::Array; 9] = [
-    workload::Array::Query,
-    workload::Array::Key,
-    workload::Array::Value,
-    workload::Array::RowNormalizer,
-    workload::Array::OutputCotangent,
-    workload::Array::RowSum,
-    workload::Array::QueryAccumulator,
-    workload::Array::KeyCotangent,
-    workload::Array::ValueCotangent,
-];
-
-/// Roles of the parameters of [`statistics`]. The fourth one receives the cotangent of the unnormalized sums, which is
-/// the output cotangent again because the output is already normalized.
-pub(super) const STATISTICS_PARAMETERS: [workload::Array; 6] = [
-    workload::Array::Output,
-    workload::Array::OutputCotangent,
-    workload::Array::LogNormalizer,
-    workload::Array::OutputCotangent,
-    workload::Array::RowNormalizer,
-    workload::Array::RowSum,
-];
 
 /// Source of the cotangents in a definition.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -91,31 +41,22 @@ pub(super) enum Derivation {
     Derived,
 }
 
-/// Returns the definition of the forward kernel with the parameters [`FORWARD_PARAMETERS`].
+/// Returns the definition of the forward kernel for one sequence.
 pub(super) fn forward(workload: &Workload) -> Result<KernelDefinition, Box<dyn Error>> {
-    let [tokens, query_heads, key_value_heads] =
-        [workload.tokens(), workload.query_heads(), workload.key_value_heads()].map(|extent| extent as usize);
-    let queries = ArrayType::new_static(DataType::BF16, [tokens, query_heads * 128]);
-    let keys = ArrayType::new_static(DataType::BF16, [tokens, key_value_heads * 128]);
+    let [queries, keys, values] = workload.forward_inputs();
     let build = match (workload.mask(), workload.product_memory()) {
-        (Mask::Lengths { .. }, _) => return Ok(padded_attention::definition(&queries, &keys, &keys, &length())?),
+        (Mask::Lengths { .. }, _) => return Ok(padded_attention::definition(&queries, &keys, &values, &length())?),
         (Mask::Causal, ProductMemory::TensorMemory) => grouped_attention::definition::<128>,
         (Mask::Causal, ProductMemory::Registers) => grouped_attention::definition::<64>,
     };
 
-    Ok(build(&queries, &keys, &keys)?)
+    Ok(build(&queries, &keys, &values)?)
 }
 
-/// Returns the definition of the backward kernel with the parameters [`BACKWARD_PARAMETERS`] or
-/// [`DIRECT_BACKWARD_PARAMETERS`].
+/// Returns the definition of the backward kernel for one sequence.
 pub(super) fn backward(workload: &Workload, derivation: Derivation) -> Result<KernelDefinition, Box<dyn Error>> {
-    let [tokens, query_heads, key_value_heads] =
-        [workload.tokens(), workload.query_heads(), workload.key_value_heads()].map(|extent| extent as usize);
-    let queries = ArrayType::new_static(DataType::BF16, [tokens, query_heads * 128]);
-    let keys = ArrayType::new_static(DataType::BF16, [tokens, key_value_heads * 128]);
-    let statistics = ArrayType::new_static(DataType::F32, [workload.row_heads() as usize, workload.rows() as usize]);
-    let query_accumulator = ArrayType::new_static(DataType::F32, [tokens * query_heads, 128]);
-    let key_accumulator = ArrayType::new_static(DataType::F32, [tokens * key_value_heads, 128]);
+    let [queries, keys, values, normalizers, cotangents, sums, query_accumulator] = workload.backward_inputs();
+    let key_accumulator = workload.key_value_accumulator_type();
 
     if let Mask::Lengths { .. } = workload.mask() {
         let build = match (workload.pack_factor(), derivation) {
@@ -130,10 +71,10 @@ pub(super) fn backward(workload: &Workload, derivation: Derivation) -> Result<Ke
         return Ok(build(
             &queries,
             &keys,
-            &keys,
-            &statistics,
-            &queries,
-            &statistics,
+            &values,
+            &normalizers,
+            &cotangents,
+            &sums,
             &query_accumulator,
             &key_accumulator,
             &key_accumulator,
@@ -147,7 +88,7 @@ pub(super) fn backward(workload: &Workload, derivation: Derivation) -> Result<Ke
             Derivation::Derived => direct_backward::definition::<1>,
         };
 
-        return Ok(build(&queries, &keys, &keys, &statistics, &queries, &statistics, &query_accumulator)?);
+        return Ok(build(&queries, &keys, &values, &normalizers, &cotangents, &sums, &query_accumulator)?);
     }
 
     let build = match (workload.pack_factor(), derivation) {
@@ -160,21 +101,19 @@ pub(super) fn backward(workload: &Workload, derivation: Derivation) -> Result<Ke
     Ok(build(
         &queries,
         &keys,
-        &keys,
-        &statistics,
-        &queries,
-        &statistics,
+        &values,
+        &normalizers,
+        &cotangents,
+        &sums,
         &query_accumulator,
         &key_accumulator,
         &key_accumulator,
     )?)
 }
 
-/// Returns the definition of the row statistics with the parameters [`STATISTICS_PARAMETERS`].
+/// Returns the definition of the row statistics for one sequence.
 pub(super) fn statistics(workload: &Workload, derivation: Derivation) -> Result<KernelDefinition, Box<dyn Error>> {
-    let [tokens, query_heads] = [workload.tokens(), workload.query_heads()].map(|extent| extent as usize);
-    let outputs = ArrayType::new_static(DataType::BF16, [tokens, query_heads * 128]);
-    let normalizers = ArrayType::new_static(DataType::F32, [query_heads, tokens]);
+    let [outputs, cotangents, normalizers] = workload.statistics_inputs();
     if let Mask::Lengths { .. } = workload.mask() {
         let build = match (workload.pack_factor(), derivation) {
             (1, Derivation::Explicit) => padded_statistics::definition::<1, 0>,
@@ -185,7 +124,7 @@ pub(super) fn statistics(workload: &Workload, derivation: Derivation) -> Result<
             (_, Derivation::Derived) => padded_statistics::definition::<4, 1>,
         };
 
-        return Ok(build(&outputs, &outputs, &normalizers, &length())?);
+        return Ok(build(&outputs, &cotangents, &normalizers, &length())?);
     }
 
     let build = match (workload.pack_factor(), derivation) {
@@ -197,37 +136,7 @@ pub(super) fn statistics(workload: &Workload, derivation: Derivation) -> Result<
         (_, Derivation::Derived) => row_statistics::definition::<4, 1>,
     };
 
-    Ok(build(&outputs, &outputs, &normalizers)?)
-}
-
-/// Returns the definition of the conversion of an accumulator, whose parameters are the accumulator and its result.
-/// Nothing in it depends on a [`Derivation`].
-pub(super) fn conversion(
-    workload: &Workload,
-    [accumulator, cotangent]: [workload::Array; 2],
-) -> Result<KernelDefinition, Box<dyn Error>> {
-    let (tokens, heads) = (workload.tokens() as usize, workload.shape(cotangent)[1] as usize);
-    let sums = ArrayType::new_static(DataType::F32, [tokens * heads, 128]);
-    let cotangents = ArrayType::new_static(DataType::BF16, [tokens, heads * 128]);
-    if let Mask::Lengths { .. } = workload.mask() {
-        let build = match (accumulator, workload.pack_factor()) {
-            (workload::Array::QueryAccumulator, 1) => padded_tile::definition::<128, 2>,
-            (workload::Array::QueryAccumulator, 2) => padded_tile::definition::<64, 2>,
-            (workload::Array::QueryAccumulator, _) => padded_tile::definition::<32, 2>,
-            _ => padded_tile::definition::<128, 1>,
-        };
-
-        return Ok(build(&sums, &cotangents, &length())?);
-    }
-
-    let build = match (accumulator, workload.pack_factor()) {
-        (workload::Array::QueryAccumulator, 1) => rounded_tile::definition::<128, 2>,
-        (workload::Array::QueryAccumulator, 2) => rounded_tile::definition::<64, 2>,
-        (workload::Array::QueryAccumulator, _) => rounded_fragments::definition,
-        _ => rounded_tile::definition::<128, 1>,
-    };
-
-    Ok(build(&sums, &cotangents)?)
+    Ok(build(&outputs, &cotangents, &normalizers)?)
 }
 
 /// Returns the type of the length of a sequence.
@@ -900,92 +809,12 @@ fn direct_backward<const DERIVED: usize>(
     value_cotangents.store(value_sum as bf16);
 }
 
-/// Rounds one tile of an accumulator and puts its values into the order of the array. The 128 rows of a tile belong to
-/// TOKENS tokens of `128 / TOKENS` interleaved heads. A tile consists of HALVES groups of rows, and the channels of a
-/// row of HALVES interleaved groups of columns. The function `packed_backward` stores its tiles like this.
-///
-/// The parameter is TOKENS and not the number of heads, so that the stride of the row heads is an extent divided by a
-/// constant. The verifier recognizes such a tiling. It would have to visit every point of the grid for another stride,
-/// and rejects grids with more than 10,000 points in that case.
-///
-/// The array is an `inout` argument because the grid needs its number of heads. The kernel does not read it.
-#[kernel(
-    grid(row_head = cotangents.shape()[1] / (16384 / TOKENS), tile = cotangents.shape()[0] / TOKENS),
-    requires = (TOKENS == 64 || TOKENS == 128) && (HALVES == 1 || HALVES == 2)
-        && cotangents.shape()[0] % 128 == 0 && cotangents.shape()[1] % (16384 / TOKENS) == 0
-        && sums.shape()[0] == cotangents.shape()[0] * cotangents.shape()[1] / 128 && sums.shape()[1] == 128,
-)]
-fn rounded_tile<const TOKENS: usize, const HALVES: usize>(
-    #[input(
-        data_type = F32,
-        rank = 2,
-        block = [128, 128],
-        index = [row_head * (cotangents.shape()[0] / TOKENS) + tile, 0],
-    )]
-    sums: &Array,
-    #[inout(data_type = BF16, rank = 2, block = [TOKENS, 16384 / TOKENS], index = [tile, row_head])]
-    cotangents: &mut Array,
-) {
-    let stripes = sums.load().reshape([HALVES, 32 / HALVES, HALVES, 128 / HALVES, 4]);
-    let rows = stripes.transpose([0, 3, 2, 1, 4]).reshape([TOKENS, 16384 / TOKENS]);
-    cotangents.store(rows as bf16);
-}
-
-/// Rounds one tile of an accumulator like `rounded_tile`, for a sequence with padding. The result is zero for a tile
-/// without tokens, whatever the accumulator contains there.
-#[kernel(
-    grid(row_head = cotangents.shape()[1] / (16384 / TOKENS), tile = cotangents.shape()[0] / TOKENS),
-    requires = (TOKENS == 32 || TOKENS == 64 || TOKENS == 128) && (HALVES == 1 || HALVES == 2)
-        && cotangents.shape()[0] % 128 == 0 && cotangents.shape()[1] % (16384 / TOKENS) == 0
-        && sums.shape()[0] == cotangents.shape()[0] * cotangents.shape()[1] / 128 && sums.shape()[1] == 128,
-)]
-fn padded_tile<const TOKENS: usize, const HALVES: usize>(
-    #[input(
-        data_type = F32,
-        rank = 2,
-        block = [128, 128],
-        index = [row_head * (cotangents.shape()[0] / TOKENS) + tile, 0],
-    )]
-    sums: &Array,
-    #[inout(data_type = BF16, rank = 2, block = [TOKENS, 16384 / TOKENS], index = [tile, row_head])]
-    cotangents: &mut Array,
-    #[input(data_type = U32, rank = 0)] length: &Array,
-) {
-    let first = (tile as u32) * scalar::<u32>(TOKENS);
-    let has_tokens = first.broadcast([128, 128], []) < length.load().broadcast([128, 128], []);
-    let stripes = select(has_tokens, sums.load(), 0.0f32).reshape([HALVES, 32 / HALVES, HALVES, 128 / HALVES, 4]);
-    let rows = stripes.transpose([0, 3, 2, 1, 4]).reshape([TOKENS, 16384 / TOKENS]);
-    cotangents.store(rows as bf16);
-}
-
-/// Like `rounded_tile` for two consecutive tiles of `direct_backward`, whose rows belong to 32 tokens of four heads.
-#[kernel(
-    grid(row_head = cotangents.shape()[1] / 512, tile = cotangents.shape()[0] / 32),
-    requires = cotangents.shape()[0] % 32 == 0 && cotangents.shape()[1] % 512 == 0
-        && sums.shape()[0] == cotangents.shape()[0] * cotangents.shape()[1] / 128 && sums.shape()[1] == 128,
-)]
-fn rounded_fragments(
-    #[input(
-        data_type = F32,
-        rank = 2,
-        block = [128, 128],
-        index = [row_head * (cotangents.shape()[0] / 32) + tile, 0],
-    )]
-    sums: &Array,
-    #[inout(data_type = BF16, rank = 2, block = [32, 512], index = [tile, row_head])] cotangents: &mut Array,
-) {
-    let digits = sums.load().reshape([2, 8, 2, 2, 2, 4, 8, 4]);
-    let rows = digits.transpose([0, 5, 2, 6, 4, 1, 7, 3]).reshape([32, 512]);
-    cotangents.store(rows as bf16);
-}
-
 #[cfg(test)]
 mod tests {
     use ryft::Typed;
     use ryft::cuda::kernels::ptx::Target;
+    use ryft::cuda::kernels::ptx::attention::Exponentials;
 
-    use crate::bindings::{ConversionBindings, Exponentials, ForwardBindings, StatisticsBindings};
-    use crate::postprocess::QUERY_ARRAYS;
     use crate::tests::widen;
 
     use super::*;
@@ -1172,19 +1001,24 @@ mod tests {
     // The bindings accept the other definitions for products in registers.
     #[test]
     fn test_definitions_registers() {
-        for (tokens, heads) in [(64, 1), (192, 2), (2048, 8), (8192, 8), (32768, 8)] {
+        for (tokens, heads) in [(64, 1), (192, 2), (512, 8), (2048, 8), (8192, 8), (32768, 8)] {
             let workload = workload(tokens, heads);
-            let definition = forward(&workload).unwrap();
-            ForwardBindings::new(definition.verify().unwrap(), &workload, Exponentials::Hardware).unwrap();
-
+            let forward = forward(&workload).unwrap();
             let [explicit, derived] = [Derivation::Explicit, Derivation::Derived].map(|derivation| {
-                let definition = statistics(&workload, derivation).unwrap();
-                StatisticsBindings::new(definition.verify().unwrap(), &workload).unwrap()
+                let statistics = statistics(&workload, derivation).unwrap();
+                let backward = backward(&workload, derivation).unwrap();
+                workload
+                    .lower(
+                        forward.verify().unwrap(),
+                        statistics.verify().unwrap(),
+                        backward.verify().unwrap(),
+                        Exponentials::Hardware,
+                    )
+                    .unwrap()
             });
-            assert_eq!(explicit, derived);
-
-            let definition = conversion(&workload, QUERY_ARRAYS).unwrap();
-            ConversionBindings::new(definition.verify().unwrap(), &workload, QUERY_ARRAYS).unwrap();
+            for ((stage, explicit), (_, derived)) in explicit.programs().zip(derived.programs()) {
+                assert!(explicit.emit(None).unwrap().text() == derived.emit(None).unwrap().text(), "{stage:?}");
+            }
 
             // The two sources of the cotangents are different definitions, although they give the same kernel.
             let keys = [Derivation::Explicit, Derivation::Derived]
@@ -1279,7 +1113,7 @@ mod tests {
             check("value cotangent", &value_cotangent, &dv);
 
             let inputs = vec![&accumulator, &query];
-            let [query_cotangent] = run(conversion(&workload, QUERY_ARRAYS).unwrap(), inputs).try_into().unwrap();
+            let [query_cotangent] = run(workload.query_conversion().unwrap(), inputs).try_into().unwrap();
             check("query cotangent", &query_cotangent, &dq);
         }
     }

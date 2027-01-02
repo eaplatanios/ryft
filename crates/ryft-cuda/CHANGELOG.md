@@ -17,6 +17,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   offset of the library's Philox generator. The recipe contracts with cuBLASLt and returns an error for requests that
   it cannot serve. Weights are packed in square tiles with the library's tile arithmetic after rounding to `bf16`, and
   the quantizer declares `bf16` as their precision.
+- Added `kernels::ptx::attention` with the `ptx` and `kernels` features. Lower verified forward, row statistics and
+  backward definitions for B200 or DGX Spark, inspect the resulting PTX and replay the assembled pass in a CUDA graph.
+- Added `kernels::ptx::Device` for PTX callers that need a CUDA context, stream and device memory.
 
 ### Changed
 

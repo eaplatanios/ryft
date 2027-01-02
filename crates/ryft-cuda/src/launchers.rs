@@ -924,7 +924,7 @@ pub(crate) mod tests {
     }
 
     /// Constructs a launcher backed by a deterministic test driver for `cuda_version`.
-    #[cfg(feature = "xla")]
+    #[cfg(any(feature = "xla", all(feature = "ptx", feature = "kernels")))]
     pub(crate) fn test_launcher_for_version(cuda_version: CudaVersion) -> CudaKernelLauncher {
         CudaKernelLauncher::with_driver_for_version(
             cuda_version,

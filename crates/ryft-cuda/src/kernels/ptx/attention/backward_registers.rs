@@ -77,17 +77,26 @@
 use std::array::from_fn;
 use std::ops::Sub;
 
-use ryft::cuda::kernels::ptx::{
-    Axis, BF16, Coordinate, Cursor, Error, Global, KernelBuilder, KernelSignature, MatrixOrder, Pipeline, Pointer,
-    PointerParameter, ProductSide, Program, RegisterMatrix, RegisterRows, Shared, SharedMatrixLayout, SpecialRegister,
-    TensorMapParameter, TensorTiles, TransactionBarrier, Value, WarpLayout,
+use crate::kernels::ptx::attention::backward::{
+    BackwardFormulas, FlashAttention, ScorePosition, key_value_head, masked_visits, query_accumulator_tile,
+    statistics_row, visits,
 };
-use ryft::cuda::{CudaKernelArgument, CudaKernelLauncher, CudaTensorMapSwizzle};
-
-use super::backward::{BackwardFormulas, FlashAttention, ScorePosition, masked_visits, query_accumulator_tile, visits};
-use super::backward::{key_value_head, statistics_row};
-use super::forward_registers::{PANEL_CHANNELS, REGISTERS, on_loader, round};
-use super::workload::{Array, Arrays, CHANNELS, HEADS_PER_GROUP, Workload};
+use crate::kernels::ptx::attention::forward_registers::{PANEL_CHANNELS, REGISTERS, on_loader, round};
+use crate::kernels::ptx::attention::workload::{Array, Arrays, CHANNELS, HEADS_PER_GROUP, Workload};
+use crate::kernels::ptx::builder::KernelBuilder;
+use crate::kernels::ptx::errors::Error;
+use crate::kernels::ptx::instructions::bulk_copies::TensorTiles;
+use crate::kernels::ptx::instructions::registers::{Axis, SpecialRegister};
+use crate::kernels::ptx::instructions::transaction_barriers::{Cursor, TransactionBarrier};
+use crate::kernels::ptx::matrix_products::{MatrixOrder, SharedMatrixLayout};
+use crate::kernels::ptx::pipelines::Pipeline;
+use crate::kernels::ptx::programs::Program;
+use crate::kernels::ptx::register_matrices::{ProductSide, RegisterMatrix, RegisterRows};
+use crate::kernels::ptx::roles::WarpLayout;
+use crate::kernels::ptx::signatures::{KernelSignature, PointerParameter, TensorMapParameter};
+use crate::kernels::ptx::types::{BF16, Global, Shared};
+use crate::kernels::ptx::values::{Coordinate, Pointer, Value};
+use crate::{CudaKernelArgument, CudaKernelLauncher, CudaTensorMapSwizzle, Error as CudaError};
 
 /// Warps of a block.
 const WARPS: u32 = 8;
@@ -160,7 +169,7 @@ pub(super) fn arguments<'o>(
     workload: &Workload,
     launcher: &CudaKernelLauncher,
     arrays: &Arrays<'o>,
-) -> Result<Vec<CudaKernelArgument<'o>>, ryft::cuda::Error> {
+) -> Result<Vec<CudaKernelArgument<'o>>, CudaError> {
     let (queries, keys) = (workload.query_map(HEADS_PER_GROUP, ROWS), workload.key_value_map(KEYS));
     let maps = [
         (Array::Query, &queries),
@@ -635,10 +644,9 @@ fn scores_layout(keys: MatrixOrder) -> SharedMatrixLayout {
 mod tests {
     use std::collections::HashSet;
 
-    use ryft::cuda::kernels::ptx::Target;
-
-    use crate::backward::tests::{check_exact_program, check_program};
-    use crate::forward_registers::tests::synchronization;
+    use crate::kernels::ptx::attention::backward::tests::{check_exact_program, check_program};
+    use crate::kernels::ptx::attention::forward_registers::tests::synchronization;
+    use crate::kernels::ptx::targets::Target;
 
     use super::*;
 

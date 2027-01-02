@@ -52,9 +52,8 @@
 //!
 //! # The Kernels
 //!
-//! The example translates FlashAttention-4 4.0.0b45 (see `LICENSE-FLASH-ATTENTION-4`).
-//! `DIFFERENCES-FLASH-ATTENTION-4.md` lists the original of each module and what the kernels here do in another way.
-//! You do not need it to understand them.
+//! The schedules in [`ryft::cuda::kernels::ptx::attention`] adapt FlashAttention-4 4.0.0b45.
+//! See `LICENSE-FLASH-ATTENTION-4` and `DIFFERENCES-FLASH-ATTENTION-4.md` for attribution and changes.
 //!
 //! [`ryft::cuda::kernels::ptx`] records a kernel instruction by instruction while a Rust function runs. The program is
 //! then checked, converted to PTX and assembled by `ptxas`. In the large kernels, the warps of a block have different
@@ -62,21 +61,20 @@
 //! this then overlaps, so the tensor cores rarely wait. Most of the code makes sure that no role uses data too early.
 //!
 //! The main line of this guide is attention with a causal mask on B200, in which each token attends to itself and to
-//! earlier tokens. Read the files in this order:
+//! earlier tokens. Start with `definitions.rs` in this example. `tile_gradients` derives the backward formulas.
+//! Then follow [`compiler::Formulas::lower`] into [`Workload::lower`]. The example keeps the reference in `graph.rs`
+//! and the file and timing protocol in `benchmark.rs`.
 //!
-//! 1. `ptx_matrix_product.rs`, a separate example. It introduces roles, transaction barriers and tensor memory.
-//! 2. `workload` owns the shapes, grids and tensor maps. Read the documentation and skip the functions.
+//! To follow the implementation of the schedules, read `ptx_matrix_product.rs` first. It introduces roles,
+//! transaction barriers and tensor memory. Continue in `crates/ryft-cuda/src/kernels/ptx/attention/`.
+//!
+//! 1. `workload` owns the shapes, grids and tensor maps.
+//! 2. `bindings` checks the definition of each stage. `compiler` passes the matched formulas to the schedule.
 //! 3. `preprocess` prepares the statistics of each row and clears the accumulators. It has one role and no barrier.
 //! 4. `postprocess` converts the accumulators. Its threads exchange values through shared memory.
 //! 5. `forward` has several roles, a ring of buffers, and products that overlap with the exponentials.
 //! 6. `backward` has the same ideas, with two blocks that share each product.
-//! 7. `graph` owns the order of the launches. Its tests contain a reference in `f64`.
-//!
-//! The second part is about formulas from automatic differentiation:
-//!
-//! 8. `definitions` states the same computation as portable kernels. `tile_gradients` derives the backward formulas.
-//! 9. `compiler` and the documentation of `bindings` show how a definition gets the schedule of a kernel, and what is
-//!    rejected.
+//! 7. `graph` owns the order of the launches. `execution` manages their workspace across replays.
 //!
 //! The rest is optional:
 //!
@@ -84,8 +82,7 @@
 //!   last sections, and the code for it says `Mask::Lengths`.
 //! - [DGX Spark](#dgx-spark) has kernels of its own, `forward_registers` and `backward_registers`.
 //! - `dataflow` and the code of `bindings` matter only if you change what a definition may look like.
-//! - `device` provides the context, stream and memory that a framework normally owns. Other PTX examples share it.
-//! - `benchmark` replays the graph and exchanges files with other implementations.
+//! - [`Device`] provides the context, stream and memory that a framework normally owns. Other PTX examples share it.
 //!
 //! # Lowering Your Own Definitions
 //!
@@ -93,7 +90,7 @@
 //! lines lower a causal pass for the DGX Spark and inspect the programs before assembly.
 //!
 //! ```rust,ignore
-//! use bindings::Exponentials;
+//! use ryft::cuda::kernels::ptx::attention::Exponentials;
 //! use definitions::Derivation;
 //!
 //! let workload = Workload::for_target(Target::Sm121, 2048, 32, 8, 128)?;
@@ -174,9 +171,9 @@
 //! `forward` follows one product from Rust to the machine code. In your own program, `Ptx::origin` returns the Rust
 //! line of a PTX line.
 //!
-//! Rust checks end where the driver takes over. Tracing, checking and assembling a kernel are safe, and an error names
-//! the Rust line. The driver cannot check that the arrays of a launch have the sizes that the kernel expects, so the
-//! capture and the launch of the graph are `unsafe`. `graph` states what their caller promises.
+//! [`Kernels::prepare`](ryft::cuda::kernels::ptx::attention::Kernels::prepare) checks the target, byte counts
+//! and lengths before allocation. Graph capture is `unsafe` because the assembler and its cache must be trusted.
+//! Keep the context current and reserve the stream for this pass until it finishes or is dropped.
 //!
 //! # DGX Spark
 //!
@@ -321,27 +318,22 @@
 //! it.
 //!
 //! ```bash
+//! cargo test --release -p ryft-cuda --no-default-features --features ptx,kernels --lib kernels::ptx::attention::
 //! cargo test --release -p ryft --no-default-features --features ptx --example kernels_ptx_attention
 //! ```
 //!
-//! These are the tests without a GPU. For those on a GPU, which also need `ptxas`, append
-//! `-- --ignored --test-threads=1` and `--skip registers` on B200, or `registers test_run_case` on DGX Spark.
+//! For GPU tests, install `ptxas`. On B200, append `-- --ignored --test-threads=1 --skip registers` to both commands.
+//! On DGX Spark, replace the library filter `kernels::ptx::attention::` with `kernels::ptx::attention::` followed
+//! by the module to test (`forward_registers` or `backward_registers`), and append `-- --ignored --test-threads=1`.
+//! Also run the library tests with filters `attention::preprocess::tests::test_program_registers` and
+//! `attention::postprocess::tests::test_query_program_registers`. For the example, append
+//! `-- --ignored --test-threads=1 registers test_run_case`.
 
-mod backward;
-mod backward_registers;
 mod benchmark;
-mod bindings;
 mod compiler;
-mod dataflow;
 mod definitions;
-#[path = "../ptx_device.rs"]
-mod device;
-mod forward;
-mod forward_registers;
+#[cfg(test)]
 mod graph;
-mod postprocess;
-mod preprocess;
-mod workload;
 
 use std::env;
 use std::error::Error;
@@ -349,12 +341,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use ryft::cuda::kernels::ptx::{Assembler, Target, VerifiedProgram};
+use ryft::cuda::kernels::ptx::attention::{Kernel, Workload};
+use ryft::cuda::kernels::ptx::{Assembler, Device, Target, VerifiedProgram};
 
 use benchmark::Protocol;
-use device::{Device, NoDevice};
-use graph::Kernel;
-use workload::Workload;
 
 fn main() -> ExitCode {
     match run() {
@@ -375,8 +365,8 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     let device = match Device::new() {
         Ok(device) => Ok(device),
-        Err(error) if error.is::<NoDevice>() => Err(error),
-        Err(error) => return Err(error),
+        Err(error) if error.is_unavailable() => Err(error),
+        Err(error) => return Err(error.into()),
     };
 
     let target = match (env::var_os("TARGET"), &device) {
@@ -464,15 +454,7 @@ fn write_ptx(folder: &Path, workload: &Workload, program: &VerifiedProgram) -> R
 
 #[cfg(test)]
 mod tests {
-    use ryft::cuda::{CudaKernelArgument, CudaKernelLaunch, CudaKernelLauncher, CudaVersion};
-
-    use super::workload::{Array, Arrays};
     use super::*;
-
-    /// Returns the bytes of an `F32` array.
-    pub(super) fn float_bytes(values: &[f32]) -> Vec<u8> {
-        values.iter().flat_map(|value| value.to_le_bytes()).collect()
-    }
 
     /// Returns the exact values of a `BF16` array.
     pub(super) fn widen(bytes: &[u8]) -> Vec<f64> {
@@ -485,44 +467,5 @@ mod tests {
         assert_eq!(parse_target("sm_100a"), Ok(Target::Sm100a));
         assert_eq!(parse_target("sm_121"), Ok(Target::Sm121));
         assert_eq!(parse_target("sm_90a").unwrap_err(), "`TARGET` must be `sm_100a` or `sm_121`, got `sm_90a`");
-    }
-
-    /// Launches one kernel and returns `results`. They start with a pattern that no kernel writes, so values that the
-    /// kernel skips differ from the expected ones.
-    pub(super) fn launch<const N: usize>(
-        workload: Workload,
-        kernel: Kernel,
-        arguments: impl for<'o> FnOnce(
-            &Workload,
-            &CudaKernelLauncher,
-            &Arrays<'o>,
-        ) -> Result<Vec<CudaKernelArgument<'o>>, ryft::cuda::Error>,
-        inputs: &[(Array, Vec<u8>)],
-        results: [Array; N],
-    ) -> Result<[Vec<u8>; N], Box<dyn Error>> {
-        let image = Assembler::from_env().assemble(&kernel.verify(&workload)?, kernel.grid(&workload))?;
-        assert_eq!((image.usage().spill_store_bytes(), image.usage().spill_load_bytes()), (0, 0));
-
-        let device = Device::new()?;
-        let arrays = Arrays::new(&workload, |size_bytes| device.allocate(size_bytes))?;
-        for array in results {
-            device.write(arrays.get(array), &vec![0xa5; workload.size_bytes(array)])?;
-        }
-        for (array, bytes) in inputs {
-            device.write(arrays.get(*array), bytes)?;
-        }
-
-        let mut launcher = CudaKernelLauncher::new(CudaVersion::CUDA_13_0)?;
-        let launch = CudaKernelLaunch::new(device.stream(), arguments(&workload, &launcher, &arrays)?);
-
-        // SAFETY: The image comes from a verified program, and the arrays belong to its workload. The device keeps its
-        // context current on this thread and outlives the launch.
-        unsafe {
-            launcher.launch(image.artifact(), &launch)?;
-            launcher.shutdown()?;
-        }
-
-        let results = results.map(|array| device.read(arrays.get(array), workload.size_bytes(array)));
-        Ok(results.into_iter().collect::<Result<Vec<_>, _>>()?.try_into().unwrap())
     }
 }

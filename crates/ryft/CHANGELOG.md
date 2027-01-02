@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Changed
+
+- The PTX attention example now supplies its portable definitions to `cuda::kernels::ptx::attention`. It shares
+  `cuda::kernels::ptx::Device` with the matrix product example. Both retain their command-line options.
+
 ## [0.0.6] - 2027-01-01
 
 ### Added

@@ -1,23 +1,23 @@
-//! Bindings of the forward pass.
-
 use std::collections::BTreeSet;
 
-use ryft::cuda::kernels::ptx::{
-    Elementwise, ElementwiseArithmetic, ElementwiseSource, Pair, Predicate, Subnormals, Value,
-};
-use ryft::kernels::{KernelParameterAccess, VerifiedKernel};
-use ryft::{ArrayOperation, ComparisonDirection, DataType, InstructionId, MaxOperation, ReductionKind, ValueId};
+use ryft_core::{ArrayOperation, ComparisonDirection, DataType, InstructionId, MaxOperation, ReductionKind, ValueId};
+use ryft_kernels::{KernelParameterAccess, VerifiedKernel};
 
-use super::super::dataflow::{Affine, Dataflow, Result, mismatch, one};
-use super::super::definitions::FORWARD_PARAMETERS;
-use super::super::forward::{self, ForwardFormulas, RowPosition, RowShift};
-use super::super::forward_registers;
-use super::super::workload::{Array, CHANNELS, HEADS_PER_GROUP, Mask, ProductMemory, TILE_ROWS, Tiles, Workload};
-use super::{
+use crate::kernels::ptx::attention::bindings::{
     MATRIX_AXES, Window, bind_length, compared, comparison, cover, in_front_of_length, is_product, is_source,
     matrix_windows, reduced, sampled_visits, validate_product, validate_signature, validate_window, without_padding,
     written,
 };
+use crate::kernels::ptx::attention::dataflow::{Affine, Dataflow, Result, mismatch, one};
+use crate::kernels::ptx::attention::definitions::FORWARD_PARAMETERS;
+use crate::kernels::ptx::attention::forward::{self, ForwardFormulas, RowPosition, RowShift};
+use crate::kernels::ptx::attention::forward_registers;
+use crate::kernels::ptx::attention::workload::{
+    Array, CHANNELS, HEADS_PER_GROUP, Mask, ProductMemory, TILE_ROWS, Tiles, Workload,
+};
+use crate::kernels::ptx::portable::{Elementwise, ElementwiseArithmetic, ElementwiseSource};
+use crate::kernels::ptx::types::{Pair, Subnormals};
+use crate::kernels::ptx::values::{Predicate, Value};
 
 /// Axes of a source with one column, whose elements belong to the rows of the result.
 const QUERY_AXES: [Option<usize>; 2] = [Some(0), None];
@@ -222,6 +222,7 @@ impl ForwardBindings {
         let (slope, offset) = exponent.ok_or_else(|| {
             mismatch("probability", "the exponential of a score with a factor up to one plus an offset")
         })?;
+
         cover(&mut flow, &[&visible, &hidden]);
 
         // The reciprocal is computed once for each row.
@@ -245,6 +246,7 @@ impl ForwardBindings {
         {
             return Err(mismatch("output", "the statistics of the query row"));
         }
+
         cover(&mut flow, &[&log_normalizer, &row_scale, &normalized]);
 
         let windows = matrix_windows(&mut flow, &FORWARD_PARAMETERS, &matrices)?;
@@ -320,16 +322,15 @@ impl ForwardFormulas for ForwardBindings {
 /// Implementation of the exponentials of the forward pass. The definition contains an exponential in every case, and
 /// the caller chooses how the kernel computes it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Exponentials {
-    /// Hardware approximation in every column. The hardware has few units for it, so the forward pass takes 8 to 14%
-    /// longer than with [`Self::Polynomial`].
+pub enum Exponentials {
+    /// Hardware approximation in every column. The B200 has few units for it, so in the attention benchmark the forward
+    /// pass took 8 to 14% longer than with [`Self::Polynomial`].
     Hardware,
 
     /// Cubic polynomial in 16 of 128 columns and the hardware approximation in the others, like FlashAttention-4.
     /// The relative error of the polynomial stays below 1e-4 for finite results. A probability that exceeds the range
-    /// of `f32` becomes an arbitrary number instead of infinity. [`forward::power_of_two`] selects the columns. On DGX
-    /// Spark, neither FlashAttention-4 nor the schedule here approximates any, so this is the same as
-    /// [`Self::Hardware`].
+    /// of `f32` becomes an arbitrary number instead of infinity. On DGX Spark, the schedule uses the hardware
+    /// approximation in every column, so this is the same as [`Self::Hardware`].
     Polynomial,
 }
 
@@ -459,6 +460,7 @@ impl Visibility {
         {
             return Err(flow.unsupported(mask, "a boundary that only depends on the query row and the key"));
         }
+
         Ok((this, distance))
     }
 }
@@ -615,20 +617,28 @@ fn validate_work_tiles(
 
 #[cfg(test)]
 mod tests {
-    use ryft::cuda::kernels::ptx::Target;
-    use ryft::{ArrayType, kernel};
+    // The kernel macro requires literal constants.
+    #![allow(clippy::approx_constant)]
 
-    use crate::definitions::{self, Derivation};
-    use crate::graph::Kernel;
+    use ryft_core::ArrayType;
+    use ryft_macros::kernel;
 
-    use super::super::describe;
+    use crate::kernels::ptx::attention::bindings::backward::tests::backward_definition;
+    use crate::kernels::ptx::attention::bindings::statistics::tests::statistics_definition;
+    use crate::kernels::ptx::attention::bindings::tests::describe;
+    use crate::kernels::ptx::attention::graph::Kernel;
+    use crate::kernels::ptx::targets::Target;
+
     use super::*;
 
     /// Forward definition that is correct if `DEFECT` is zero and `SPLIT` is one. Any other `DEFECT` selects one
     /// change that the schedule does not implement, or that has to change its formulas. If `SPLIT` is two, the queries
     /// of the only key/value head have twice as many rows with half as many channels. Their windows start at the same
     /// positions but contain other elements.
-    #[kernel(grid(head = keys.shape()[1] / 128, pair = queries.shape()[0] / 128 / SPLIT, half = 2))]
+    #[kernel(
+        crate = "ryft_kernels",
+        grid(head = keys.shape()[1] / 128, pair = queries.shape()[0] / 128 / SPLIT, half = 2),
+    )]
     fn altered_forward<const DEFECT: usize, const SPLIT: usize>(
         #[input(
             data_type = BF16,
@@ -684,6 +694,7 @@ mod tests {
             } else {
                 (iota::<u32>(128) + key_tile * 128u32) * 4u32
             };
+
             let columns = key_rows.broadcast([256, 128], [1]);
             let first_row = (last * 2u32 + (half as u32)) * 256u32;
             #[specialize]
@@ -698,6 +709,7 @@ mod tests {
             } else {
                 iota::<u32>(256) + first_row
             };
+
             let rows = query_rows.broadcast([256, 128], [0]);
             #[specialize]
             let mask = if DEFECT == 5 { columns < rows } else { columns <= rows };
@@ -742,6 +754,7 @@ mod tests {
         } else {
             shift + total.log()
         };
+
         let transposed = logarithm.reshape([64, 4]).transpose([1, 0]);
         #[specialize]
         let stored = if DEFECT == 22 { transposed * 2.0f32 } else { transposed };
@@ -753,6 +766,7 @@ mod tests {
         } else {
             normalized.reshape([64, 512])
         };
+
         outputs.store(output);
     }
 
@@ -848,8 +862,8 @@ mod tests {
         let queries = ArrayType::new_static(DataType::BF16, [512, 1024]);
         let keys = ArrayType::new_static(DataType::BF16, [512, 256]);
         let forward = altered_forward::definition::<7, 1>(&queries, &keys, &keys).unwrap();
-        let statistics = definitions::statistics(&workload, Derivation::Derived).unwrap();
-        let backward = definitions::backward(&workload, Derivation::Derived).unwrap();
+        let statistics = statistics_definition::<0, 0>();
+        let backward = backward_definition::<0, 0, 0>(&workload);
         let pass = workload
             .lower(
                 forward.verify().unwrap(),
@@ -858,6 +872,7 @@ mod tests {
                 Exponentials::Hardware,
             )
             .unwrap();
+
         let (stage, program) = pass.programs().next().unwrap();
         assert_eq!(stage, Kernel::Forward);
         let ptx = program.emit(None).unwrap();

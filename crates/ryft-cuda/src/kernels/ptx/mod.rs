@@ -132,9 +132,10 @@
 //!
 //! [`Assembler::assemble`] turns the verified program into an [`AssembledKernel`]. Its [`AssembledKernel::artifact`]
 //! is what [`CudaKernelLauncher`](crate::CudaKernelLauncher) launches with arguments in the order of the signature.
-//! The caller creates the CUDA context, the stream and the device memory, for which this crate has no functions, and
-//! passes them in a [`CudaKernelLaunch`](crate::CudaKernelLaunch). [`ptx_device.rs`] in the examples of `ryft` does so
-//! with the driver API.
+//! Standalone programs can use [`Device`] to create a CUDA context and pass its [stream](Device::stream) and
+//! [allocations](Device::allocate) in a [`CudaKernelLaunch`](crate::CudaKernelLaunch). Frameworks can supply
+//! their own stream and allocations in the current context. With the `kernels` feature, the `attention` module
+//! lowers portable kernels for grouped-query attention to these PTX programs.
 //!
 //! # Rejected schedules
 //!
@@ -267,11 +268,10 @@
 //!     [`KernelBuilder::wait_for_bulk_reads`] returns before the results are complete.
 //!   - The host passes what the kernel assumes. The extents and the element type of [`TensorTiles`] and the swizzle
 //!     of a [`SharedMatrixLayout`] match the tensor map, and the blocks of a cluster fit on the GPU together.
-//!
-//! [`ptx_device.rs`]: https://docs.rs/crate/ryft/latest/source/examples/kernels/ptx_device.rs
 
 mod assembler;
 mod builder;
+mod device;
 mod emission;
 mod errors;
 mod instructions;
@@ -291,10 +291,14 @@ mod values;
 mod verification;
 
 #[cfg(feature = "kernels")]
+pub mod attention;
+
+#[cfg(feature = "kernels")]
 mod portable;
 
 pub use assembler::{AssembledKernel, AssembledUsage, Assembler, AssemblerIdentity};
 pub use builder::{Iteration, KernelBuilder};
+pub use device::{Device, DeviceError};
 pub use emission::{Ptx, PtxOrigin, PtxVersion};
 pub use errors::Error;
 pub use instructions::bulk_copies::TensorTiles;

@@ -17,8 +17,8 @@
 //! Enable `ptx` to write CUDA kernels in Rust, at the level of PTX instructions. A kernel controls its warps, copies,
 //! tensor memory and synchronization directly. `kernels::ptx` checks it and prints it as PTX without a toolkit.
 //! Assembling it requires `ptxas`. Together with `ptx`, the `kernels` feature adds `kernels::ptx::Elementwise`, which
-//! turns elementwise formulas of a verified portable kernel definition into PTX instructions. `collectives` includes
-//! `kernels`.
+//! turns elementwise formulas of a verified portable kernel definition into PTX instructions. It also enables
+//! `kernels::ptx::attention` for grouped-query attention on B200 and DGX Spark. `collectives` includes `kernels`.
 //!
 //! On 64-bit Linux, `collectives` enables a two-device `BF16` all-gather and matrix product. Both `cutile` and `xla`
 //! include `collectives`. The provider owns its storage and streams and loads NCCL 2 and cuBLAS 13 on first use.

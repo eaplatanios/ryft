@@ -962,13 +962,21 @@ To launch a kernel, pass the verified program and its grid to `Assembler::assemb
 13.2 and 13.4) and returns an `AssembledKernel`. Its `artifact()` is a `CudaKernelArtifact` whose arguments follow the
 order of the signature. Set `RYFT_PTXAS` to select the binary. The caller creates the CUDA context, the stream and the
 device memory, passes them in a `CudaKernelLaunch` and calls the unsafe functions `CudaKernelLauncher::launch` and
-`shutdown`, as [the device of the examples][ptx-device] does. The [Gram matrix example][ptx-example] introduces roles,
-transaction barriers and tensor memory. The API reference explains how to [inspect and tune][ptx-tuning] a kernel and
-lists the [limits][ptx-limits] of the module and what it does not check.
+`shutdown`, as the [Gram matrix example][ptx-example] does. [`ptx::Device`][ptx-device] can own the context, stream and
+allocations for you. The example introduces roles, transaction barriers and tensor memory. The API reference explains
+how to [inspect and tune][ptx-tuning] a kernel and lists the [limits][ptx-limits] of the module and what it does not
+check.
 
-The [grouped-query attention example][ptx-attention] uses `Elementwise` to take formulas from a verified portable kernel
-definition. Set `FORMULAS=derived` to use the gradients that automatic differentiation produces with either target's
-schedule. The `ptx` feature of `ryft` includes `Elementwise`. With `ryft-cuda` alone, also enable `kernels`.
+The [grouped-query attention example][ptx-attention] supplies three verified portable kernels to
+[`ptx::attention`][ptx-schedules]. `Workload::lower` checks the definitions against the selected schedule. Inspect
+`LoweredPass::programs` before calling `assemble` to build those same programs. `Kernels::run` runs one pass.
+For repeated measurements, use `Kernels::prepare` and capture the graph once. Execution requires trusted assembler
+output and exclusive use of the stream. Set `FORMULAS=derived` in the example to use automatic differentiation
+on either target. The `ptx` feature of `ryft` includes this support. With `ryft-cuda` alone, also enable `kernels`.
+
+The schedules adapt FlashAttention-4 4.0.0b45. See the
+[BSD 3-Clause license](src/kernels/ptx/attention/LICENSE-FLASH-ATTENTION-4)
+and [changes to the original kernels](src/kernels/ptx/attention/DIFFERENCES-FLASH-ATTENTION-4.md).
 
 ## Verification
 
@@ -980,7 +988,7 @@ and cleanup failures.
 cargo test -p ryft-cuda --lib
 cargo test -p ryft-cuda --features cutile --lib
 cargo test -p ryft-cuda --features cutile,xla --lib xla::
-cargo test -p ryft-cuda --features ptx --lib kernels::ptx::
+cargo test -p ryft-cuda --features ptx,kernels --lib kernels::ptx::
 cargo test -p ryft-cuda --features cutile,xla --doc
 cargo test -p ryft-cuda --features ptx,kernels --doc
 cargo clippy -p ryft-cuda --all-targets --features cutile,xla --no-deps -- -D warnings
@@ -1065,7 +1073,8 @@ RYFT_TEST_EXECUTION_PLATFORM=cuda-13 RYFT_PJRT_RUN_CUTILE_KERNELS=1 \
 [mxfp8]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/mxfp8.rs
 [mxfp8-source]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/mxfp8.cu
 [ptx-attention]: https://docs.rs/crate/ryft/latest/source/examples/kernels/ptx_attention/main.rs
-[ptx-device]: https://docs.rs/crate/ryft/latest/source/examples/kernels/ptx_device.rs
+[ptx-device]: https://docs.rs/ryft-cuda/latest/ryft_cuda/kernels/ptx/struct.Device.html
+[ptx-schedules]: https://docs.rs/ryft-cuda/latest/ryft_cuda/kernels/ptx/attention/index.html
 [ptx-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/ptx_matrix_product.rs
 [ptx-limits]: https://docs.rs/ryft-cuda/latest/ryft_cuda/kernels/ptx/index.html#limits
 [ptx-tuning]: https://docs.rs/ryft-cuda/latest/ryft_cuda/kernels/ptx/index.html#inspection-and-tuning

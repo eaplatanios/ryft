@@ -332,7 +332,7 @@ Pass the maps by value in signature order. Check the element type, tile extents 
 the kernel yourself. For an XLA call, use `CudaKernelParameterBinding::TensorMap` so the runtime can encode the map with
 the address of the current execution's buffer.
 
-The [device helper][ptx-device] owns the context, stream and allocations. The launcher borrows them. Its `launch` call
+[`ptx::Device`][ptx-device] owns the context, stream and allocations. The launcher borrows them. Its `launch` call
 is unsafe. Keep those resources alive until GPU completion, including after a submission error, and call `shutdown`
 after synchronization. To investigate register pressure, compare the request in `VerifiedProgram::resources` with
 `AssembledKernel::usage` and the register count that the driver reports through
@@ -356,9 +356,11 @@ the `tcgen05` instructions there. On a matching GPU the example also replays a C
 
 With `FORMULAS=derived`, automatic differentiation supplies the gradient of one tile and the pullback of the final
 division. [`Elementwise`](../api/ryft_cuda/kernels/ptx/struct.Elementwise.html) extracts elementwise formulas from
-verified portable definitions. Both schedules can use the same formulas while choosing their own warps, copies and
-barriers. The `ptx` feature of `ryft` includes this support. If you depend directly on `ryft-cuda`, enable both `ptx`
-and `kernels` for `Elementwise`.
+verified portable definitions. The example hands its forward, row statistics and backward definitions to
+[`attention::Workload::lower`](../api/ryft_cuda/kernels/ptx/attention/struct.Workload.html#method.lower).
+Both schedules can use the same formulas while choosing their own warps, copies and barriers. A mismatch reports
+the stage, target and reason. Inspect the programs with `LoweredPass::programs` before assembling them. The `ptx`
+feature of `ryft` includes this support. If you depend directly on `ryft-cuda`, enable both `ptx` and `kernels`.
 
 ## Further Examples
 
@@ -381,5 +383,5 @@ cargo run --locked -p ryft --features cutile,cuda-13 --example kernels_cutile
 
 [ptx-square]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#ptx-kernels
 [ptx-gram]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/ptx_matrix_product.rs
-[ptx-device]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/ptx_device.rs
+[ptx-device]: ../api/ryft_cuda/kernels/ptx/struct.Device.html
 [ptx-attention]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/ptx_attention/main.rs

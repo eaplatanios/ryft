@@ -1,13 +1,14 @@
-//! Bindings of the conversions of the accumulators.
+use ryft_core::ArrayOperation;
+use ryft_kernels::{KernelParameterAccess, VerifiedKernel};
 
-use ryft::ArrayOperation;
-use ryft::cuda::kernels::ptx::{Elementwise, ElementwiseArithmetic, ElementwiseSource, Value};
-use ryft::kernels::{KernelParameterAccess, VerifiedKernel};
-
-use super::super::dataflow::{Dataflow, Result, mismatch, one};
-use super::super::postprocess::{ConversionFormulas, TileOrder};
-use super::super::workload::{Array, CHANNELS, Mask, TILE_ROWS, TILE_VALUES, Workload};
-use super::{MATRIX_AXES, bind_length, cover, validate_signature, validate_window, without_padding, written};
+use crate::kernels::ptx::attention::bindings::{
+    MATRIX_AXES, bind_length, cover, validate_signature, validate_window, without_padding, written,
+};
+use crate::kernels::ptx::attention::dataflow::{Dataflow, Result, mismatch, one};
+use crate::kernels::ptx::attention::postprocess::{ConversionFormulas, TileOrder};
+use crate::kernels::ptx::attention::workload::{Array, CHANNELS, Mask, TILE_ROWS, TILE_VALUES, Workload};
+use crate::kernels::ptx::portable::{Elementwise, ElementwiseArithmetic, ElementwiseSource};
+use crate::kernels::ptx::values::Value;
 
 /// Formula of a definition of a conversion that matches the schedule of the PTX kernel.
 #[derive(Clone, Debug, PartialEq)]
@@ -105,17 +106,19 @@ impl ConversionFormulas for ConversionBindings {
 
 #[cfg(test)]
 mod tests {
-    use ryft::cuda::kernels::ptx::Target;
-    use ryft::{ArrayType, DataType, kernel};
+    use ryft_core::{ArrayType, DataType};
+    use ryft_macros::kernel;
 
-    use super::super::super::definitions;
-    use super::super::super::postprocess::{KEY_ARRAYS, QUERY_ARRAYS};
-    use super::super::describe;
+    use crate::kernels::ptx::attention::bindings::tests::describe;
+    use crate::kernels::ptx::attention::definitions;
+    use crate::kernels::ptx::attention::postprocess::{KEY_ARRAYS, QUERY_ARRAYS};
+    use crate::kernels::ptx::targets::Target;
+
     use super::*;
 
     /// Definition of the conversion for two interleaved query heads. It is correct if both constants are zero.
     /// Any other `DEFECT` selects one change. `ROW_HEADS` moves the tiles of four row heads to other ones.
-    #[kernel(grid(row_head = cotangents.shape()[1] / 256, tile = cotangents.shape()[0] / 64))]
+    #[kernel(crate = "ryft_kernels", grid(row_head = cotangents.shape()[1] / 256, tile = cotangents.shape()[0] / 64))]
     fn altered_conversion<const DEFECT: usize, const ROW_HEADS: usize>(
         #[input(
             data_type = F32,
@@ -150,14 +153,16 @@ mod tests {
             } else {
                 rows
             };
+
             value as bf16
         };
+
         cotangents.store(rounded);
     }
 
     /// Definition of the conversion after products in registers. It is correct if `DEFECT` is zero, and otherwise
     /// exchanges two of the digits of a position.
-    #[kernel(grid(row_head = cotangents.shape()[1] / 512, tile = cotangents.shape()[0] / 32))]
+    #[kernel(crate = "ryft_kernels", grid(row_head = cotangents.shape()[1] / 512, tile = cotangents.shape()[0] / 32))]
     fn altered_fragments<const DEFECT: usize>(
         #[input(
             data_type = F32,
@@ -177,6 +182,7 @@ mod tests {
         } else {
             digits.transpose([0, 5, 2, 6, 4, 1, 7, 3])
         };
+
         cotangents.store(rows.reshape([32, 512]) as bf16);
     }
 
