@@ -1,7 +1,8 @@
 //! Raw CUDA Driver API bindings and version-aware dynamic loading.
 //!
 //! Signatures follow the [CUDA 12.0 Driver API](https://docs.nvidia.com/cuda/archive/12.0.1/cuda-driver-api/).
-//! Only the optional [multicast API] uses CUDA 12.3 signatures. Each table retains its ABI even on newer drivers.
+//! The optional [multicast API] uses CUDA 12.3 signatures. Standalone devices use the CUDA 11.0 signature of
+//! `cuCtxCreate`. Each table retains its ABI even on newer drivers.
 //!
 //! [multicast API]: https://docs.nvidia.com/cuda/archive/12.3.0/cuda-driver-api/group__CUDA__MULTICAST.html
 
@@ -84,6 +85,10 @@ pub(crate) const SUCCESS: i32 = 0;
 ///
 /// This must remain tied to the typedefs rather than to the version reported by the loaded driver.
 pub(crate) const ENTRY_POINT_ABI_VERSION: i32 = 12_000;
+
+/// CUDA 11.0 selects the three-argument `cuCtxCreate_v2`, before the addition of execution affinity parameters.
+#[cfg(feature = "ptx")]
+const DEVICE_ABI_VERSION: i32 = 11_000;
 
 /// CUDA API version for the optional multicast functions, including the original five-argument bind by address.
 #[cfg(feature = "cutile")]
@@ -553,8 +558,11 @@ macro_rules! driver_api {
             ///
             /// Returns an error if the driver cannot be loaded or initialized, its version is insufficient, or a
             /// required entry point is absent.
-            pub(crate) fn load(required_version: CudaVersion) -> Result<Self, Error> {
-                let library = load_library()?;
+            pub(crate) fn load<E: From<Error>>(
+                required_version: CudaVersion,
+                library_error: impl FnOnce(Error) -> E,
+            ) -> Result<Self, E> {
+                let library = load_library().map_err(library_error)?;
 
                 // SAFETY: `library` remains owned by `Self` through teardown and each bootstrap typedef matches the
                 // canonical CUDA Driver API symbol of the same name.
@@ -581,7 +589,7 @@ macro_rules! driver_api {
                     || unsafe { load_bootstrap_symbol(&library, b"cuGetProcAddress_v2\0") },
                 )?;
 
-                Self::from_bootstrap(library, bootstrap)
+                Ok(Self::from_bootstrap(library, bootstrap)?)
             }
 
             /// Resolves all required functions for the CUDA ABI represented by the typedefs.
@@ -745,6 +753,44 @@ driver_api! {
 
     /// Encodes a descriptor of a tiled region without accessing the region.
     encode_tiled: CuTensorMapEncodeTiled = "cuTensorMapEncodeTiled",
+}
+
+#[cfg(feature = "ptx")]
+driver_api! {
+    @optional DeviceApi, device_api, DEVICE_ABI_VERSION,
+
+    /// Counts visible GPUs.
+    device_count: unsafe extern "C" fn(*mut i32) -> i32 = "cuDeviceGetCount",
+
+    /// Looks up a visible GPU by ordinal.
+    device_get: unsafe extern "C" fn(*mut i32, i32) -> i32 = "cuDeviceGet",
+
+    /// Creates and activates a private context.
+    context_create: unsafe extern "C" fn(*mut *mut CUctx_st, u32, i32) -> i32 = "cuCtxCreate",
+
+    /// Destroys a private context and releases its remaining allocations.
+    context_destroy: unsafe extern "C" fn(*mut CUctx_st) -> i32 = "cuCtxDestroy",
+
+    /// Creates a private stream.
+    stream_create: unsafe extern "C" fn(*mut *mut CUstream_st, u32) -> i32 = "cuStreamCreate",
+
+    /// Waits for the private stream.
+    stream_synchronize: CuStreamSynchronize = "cuStreamSynchronize",
+
+    /// Reserves device storage.
+    allocate: unsafe extern "C" fn(*mut u64, usize) -> i32 = "cuMemAlloc",
+
+    /// Clears device storage on the private stream.
+    fill: unsafe extern "C" fn(u64, u8, usize, *mut CUstream_st) -> i32 = "cuMemsetD8Async",
+
+    /// Releases device storage.
+    free: unsafe extern "C" fn(u64) -> i32 = "cuMemFree",
+
+    /// Copies a host slice to device storage.
+    upload: unsafe extern "C" fn(u64, *const c_void, usize) -> i32 = "cuMemcpyHtoD",
+
+    /// Copies device storage into a host slice.
+    download: unsafe extern "C" fn(*mut c_void, u64, usize) -> i32 = "cuMemcpyDtoH",
 }
 
 #[cfg(feature = "collectives")]

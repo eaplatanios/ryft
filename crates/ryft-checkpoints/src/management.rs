@@ -79,9 +79,11 @@
 //! yourself or [`Checkpointer::check_for_errors`] to poll. The first function to join the thread reports any error
 //! once. An error after publication can leave a finalized checkpoint in storage.
 //!
-//! [`Checkpointer::save_checkpointables_async`] uses the same worker for [owned entries](OwnedCheckpointables).
-//! Call [`Checkpointer::cancel`] with the step number to request cancellation before publication. A [background
-//! deletion](Checkpointer::delete_async) or [retention cleanup](CheckpointerOptions::with_background_deletion)
+//! [`Checkpointer::save_checkpointables_async`] uses the same worker for [owned entries](OwnedCheckpointables). Use
+//! [`Checkpointer::save_async_with`] or [`Checkpointer::save_checkpointables_async_with`] to copy the live values only
+//! for steps that the policy accepts. Call [`Checkpointer::cancel`] with the step number to request cancellation before
+//! publication. A [background deletion](Checkpointer::delete_async) or
+//! [retention cleanup](CheckpointerOptions::with_background_deletion)
 //! also occupies the worker until [`Checkpointer::wait`] collects its result.
 //!
 //! [`Checkpointer::load_async`] and [`Checkpointer::load_checkpointables_async`] wait for pending changes before
@@ -1527,12 +1529,35 @@ impl<H> Checkpointer<H> {
         checkpointables: OwnedCheckpointables,
         options: SaveOptions,
     ) -> Result<bool, CheckpointError> {
+        self.save_checkpointables_async_with(step, options, || Ok(checkpointables))
+    }
+
+    /// Prepares named values on the calling thread only after the policy accepts the step, the previous worker succeeds
+    /// and the destination check passes. Use this to copy device arrays to host memory for a model and to record the
+    /// position of its data loader in the same checkpoint. The closure can borrow the live values. Only the
+    /// [`OwnedCheckpointables`] that it returns move to the worker.
+    ///
+    /// All shared writers must call this function or [`Self::save_checkpointables_async`] for the same step. A
+    /// preparation error prevents every writer from starting. As with [`Self::save_checkpointables_async`], call
+    /// [`Self::wait`] to collect the result.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from `prepare`, coordination and worker startup as well as the errors of
+    /// [`Self::save_checkpointables_async`].
+    #[inline]
+    pub fn save_checkpointables_async_with(
+        &mut self,
+        step: u64,
+        options: SaveOptions,
+        prepare: impl FnOnce() -> Result<OwnedCheckpointables, CheckpointError>,
+    ) -> Result<bool, CheckpointError> {
         let context = self.context.without_default_handler();
         self.start_save(
             step,
             options,
             None,
-            |_| Ok(checkpointables),
+            |_| prepare(),
             move |checkpointables, path, options| context.save_entries(path, &checkpointables.borrow(), options),
         )
     }
@@ -4174,6 +4199,118 @@ mod tests {
         assert_eq!(reports[1].outcome(), CheckpointOutcome::Skipped);
         assert_eq!(reports[2].operation(), CheckpointOperation::Load);
         assert_eq!(reports[2].step(), Some(7));
+    }
+
+    #[test]
+    fn test_checkpointer_save_checkpointables_async_with() {
+        let root = tempfile::tempdir().unwrap();
+        let options = CheckpointerOptions::new().with_save_decision_policy(FixedIntervalPolicy::new(2).unwrap());
+        let mut writer = Checkpointer::new(root.path(), Context::without_handler(), options).unwrap();
+        let caller = thread::current().id();
+        let mut prepared = Vec::new();
+        let mut prepare = |step| {
+            assert_eq!(thread::current().id(), caller);
+            prepared.push(step);
+            Ok(OwnedCheckpointables::new().with("model", test_context().handler().clone(), number(step)).with(
+                "epoch",
+                JsonHandler::default(),
+                json!(step),
+            ))
+        };
+
+        assert_eq!(writer.save_checkpointables_async_with(1, SaveOptions::new(), || prepare(1)), Ok(false));
+        assert_eq!(writer.save_checkpointables_async_with(2, with_loss(0.25), || prepare(2)), Ok(true));
+        assert_eq!(writer.latest().unwrap().metric("loss"), Some(0.25));
+        let handler = test_context().handler().clone();
+        assert_eq!(writer.load_checkpointable(None, "model", &handler, number_type()), Ok(number(2)));
+        assert_eq!(writer.load_checkpointable(None, "epoch", &JsonHandler::default(), ()), Ok(json!(2)));
+        assert_eq!(writer.save_checkpointables_async_with(2, SaveOptions::new(), || prepare(2)), Ok(false));
+
+        let existing = root.path().join("4");
+        fs::create_dir(&existing).unwrap();
+        assert_eq!(
+            writer.save_checkpointables_async_with(4, SaveOptions::new(), || prepare(4)),
+            Err(CheckpointError::ExistingCheckpoint { path: existing.display().to_string() }),
+        );
+        assert_eq!(prepared, [2]);
+        assert_eq!(steps(&writer), [2]);
+    }
+
+    #[test]
+    fn test_checkpointer_save_checkpointables_async_with_preemption() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path();
+        let barrier = Arc::new(LocalProcessBarrier::new(2));
+        thread::scope(|scope| {
+            for index in 0..2 {
+                let processes = MultiprocessingOptions::new(index, 2)
+                    .unwrap()
+                    .with_barrier(barrier.clone())
+                    .with_barrier_timeout(Some(Duration::from_secs(10)));
+                let context = Context::without_handler().with_multiprocessing_options(processes);
+                scope.spawn(move || {
+                    let signal = PreemptionSignal::new();
+                    let options = CheckpointerOptions::new()
+                        .with_save_decision_policy(PreemptionCheckpointingPolicy)
+                        .with_preemption_signal(signal.clone());
+                    let mut writer = Checkpointer::new(directory, context, options).unwrap();
+                    let mut prepared = Vec::new();
+                    for step in 1..=2u64 {
+                        // Only one process receives the notice. Both have to prepare their values for the same step.
+                        if index == 1 && step == 2 {
+                            signal.notify();
+                        }
+
+                        let accepted = writer.save_checkpointables_async_with(step, SaveOptions::new(), || {
+                            prepared.push(step);
+                            Ok(OwnedCheckpointables::new().with("epoch", JsonHandler::default(), json!(step)))
+                        });
+                        assert_eq!(accepted, Ok(step == 2));
+                    }
+
+                    assert_eq!(writer.wait(), Ok(()));
+                    assert_eq!(prepared, [2]);
+                    assert!(writer.reached_preemption());
+                });
+            }
+        });
+        let path = directory.join("2");
+        assert_eq!(load_checkpointable(path, "epoch", &JsonHandler::default(), ()), Ok(json!(2)));
+    }
+
+    #[test]
+    fn test_checkpointer_save_checkpointables_async_with_shared_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path();
+        let barrier = Arc::new(LocalProcessBarrier::new(2));
+        thread::scope(|scope| {
+            for index in 0..2 {
+                let processes = MultiprocessingOptions::new(index, 2)
+                    .unwrap()
+                    .with_barrier(barrier.clone())
+                    .with_barrier_timeout(Some(Duration::from_secs(10)));
+                let context = Context::without_handler().with_multiprocessing_options(processes);
+                scope.spawn(move || {
+                    let mut writer = Checkpointer::new(directory, context, CheckpointerOptions::new()).unwrap();
+                    let error = CheckpointError::InvalidArgument { message: "cannot stage".to_string() };
+                    let result = writer.save_checkpointables_async_with(1, SaveOptions::new(), || {
+                        if index == 1 { Err(error.clone()) } else { Ok(OwnedCheckpointables::new()) }
+                    });
+                    let expected = if index == 1 {
+                        error
+                    } else {
+                        CheckpointError::Barrier {
+                            key: "ryft-checkpointer-save".to_string(),
+                            message: format!("process 1 failed: {error}"),
+                        }
+                    };
+                    assert_eq!(result, Err(expected));
+                    assert!(writer.pending.is_none());
+                    assert_eq!(steps(&writer), Vec::<u64>::new());
+                });
+            }
+        });
+        assert!(!directory.join("1").exists());
     }
 
     #[test]

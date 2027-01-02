@@ -1,19 +1,21 @@
-//! Bindings of the backward pass.
+use ryft_core::{ArrayOperation, ComparisonDirection, DataType, InstructionId, ValueId};
+use ryft_kernels::{KernelOperation, KernelParameterAccess, VerifiedKernel};
 
-use ryft::cuda::kernels::ptx::{Elementwise, ElementwiseArithmetic, ElementwiseSource, Pair, Value};
-use ryft::kernels::{KernelOperation, KernelParameterAccess, VerifiedKernel};
-use ryft::{ArrayOperation, ComparisonDirection, DataType, InstructionId, ValueId};
-
-use super::super::backward::{self, BackwardFormulas, Dimension, Operand, Product, ScorePosition};
-use super::super::backward_registers;
-use super::super::dataflow::{Affine, Dataflow, Result, mismatch, one};
-use super::super::definitions::{BACKWARD_PARAMETERS, DIRECT_BACKWARD_PARAMETERS};
-use super::super::postprocess::TileOrder;
-use super::super::workload::{self, Array, CHANNELS, HEADS_PER_GROUP, ProductMemory, TILE_ROWS, TILE_VALUES, Workload};
-use super::{
+use crate::kernels::ptx::attention::backward::{self, BackwardFormulas, Dimension, Operand, Product, ScorePosition};
+use crate::kernels::ptx::attention::backward_registers;
+use crate::kernels::ptx::attention::bindings::{
     MATRIX_AXES, Window, bind_length, compared, comparison, cover, in_front_of_length, is_product, matrix_windows,
     sampled_visits, validate_product, validate_signature, validate_window, written,
 };
+use crate::kernels::ptx::attention::dataflow::{Affine, Dataflow, Result, mismatch, one};
+use crate::kernels::ptx::attention::definitions::{BACKWARD_PARAMETERS, DIRECT_BACKWARD_PARAMETERS};
+use crate::kernels::ptx::attention::postprocess::TileOrder;
+use crate::kernels::ptx::attention::workload::{
+    self, Array, CHANNELS, HEADS_PER_GROUP, ProductMemory, TILE_ROWS, TILE_VALUES, Workload,
+};
+use crate::kernels::ptx::portable::{Elementwise, ElementwiseArithmetic, ElementwiseSource};
+use crate::kernels::ptx::types::Pair;
+use crate::kernels::ptx::values::Value;
 
 /// Number of matrices that the products of a visit read.
 const OPERANDS: usize = Operand::ScoreCotangent as usize + 1;
@@ -230,6 +232,7 @@ impl Mask {
         {
             return Err(flow.unsupported(id, "a boundary that only depends on the key and the query row"));
         }
+
         Ok((this, boundary))
     }
 
@@ -365,6 +368,7 @@ fn products(
                 Dimension::Queries => workload.tiles().backward_rows(),
             })
         });
+
         let axes = [left, right].map(|operand| usize::from(operand.dimensions()[0] != contracted));
         validate_product(flow, id, shapes, axes)?;
         flow.claim(id)?;
@@ -552,19 +556,27 @@ fn score_cotangent_formula(flow: &mut Dataflow, sources: [ValueId; 3], cotangent
 }
 
 #[cfg(test)]
-mod tests {
-    use ryft::cuda::kernels::ptx::Target;
-    use ryft::{
-        ArrayIrType, ArrayIrValue, ArrayType, CapturePlacementContext, NamedAxes, ProgramError, StagingContext, Typed,
-        ValueProjection, kernel,
-    };
+pub(super) mod tests {
+    // The kernel macro requires literal constants and generates one parameter per array.
+    #![allow(clippy::approx_constant, clippy::too_many_arguments)]
 
-    use super::super::super::definitions::{self, Derivation, Tile};
-    use super::super::{describe, matrix};
+    use ryft_core::{
+        Array as HostArray, ArrayIrType, ArrayIrValue, ArrayType, ProgramError, ProjectedValue, StagingContext, Tracer,
+    };
+    use ryft_kernels::KernelDefinition;
+    use ryft_macros::kernel;
+
+    use crate::kernels::ptx::attention::bindings::matrix;
+    use crate::kernels::ptx::attention::bindings::tests::describe;
+    use crate::kernels::ptx::targets::Target;
+
     use super::*;
 
+    /// Array tile in the caller's trace.
+    type Tile<C> = ProjectedValue<ArrayType, Tracer<C>>;
+
     /// Probabilities of scaled scores and their sum for each query row.
-    #[kernel]
+    #[kernel(crate = "ryft_kernels")]
     fn scaled_probabilities(
         #[input(data_type = F32, rank = 2)] scores: &Array,
         #[input(data_type = F32, rank = 2)] normalizers: &Array,
@@ -585,25 +597,22 @@ mod tests {
         mass_cotangent: &Tile<C>,
     ) -> std::result::Result<Tile<C>, ProgramError>
     where
-        C: StagingContext<Type = ArrayIrType, Constant = ArrayIrValue<ryft::Array>, Operation = KernelOperation>
-            + NamedAxes
-            + CapturePlacementContext,
+        C: StagingContext<Type = ArrayIrType, Constant = ArrayIrValue<HostArray>, Operation = KernelOperation>,
     {
-        let definition = scaled_probabilities::definition(&scores.r#type(), &normalizers.r#type());
-        let definition = definition.map_err(ProgramError::custom)?;
-        let verified = definition.verify().map_err(ProgramError::custom)?;
-        let pullback = verified.pullback_with_saved_outputs(&[0], &[0, 1], &[0]).map_err(ProgramError::custom)?;
-        let inputs = [scores, normalizers, probability, probability_cotangent, mass_cotangent];
-        let inputs = inputs.map(|tile| tile.value().clone());
-        let outputs = pullback.inline_for_accumulation(scores.value().context(), &inputs)?;
-        Ok(outputs.into_iter().next().unwrap().into_projected()?)
+        let [score_cotangent] = scaled_probabilities::inline_pullback_for_accumulation(
+            &[scores, normalizers],
+            [0],
+            &[(0, probability_cotangent), (1, mass_cotangent)],
+            &[(0, probability)],
+        )?;
+        Ok(score_cotangent)
     }
 
     /// Backward definition for two interleaved query heads. It is correct if all three constants are zero. Any other
     /// `DEFECT` selects one change that the schedule does not implement, or that has to change its formulas.
     /// The windows of the first two accumulators move down by `QUERY_ROWS` or `KEY_ROWS` for the second subgroup,
     /// which moves all tiles in them.
-    #[kernel(grid(group = keys.shape()[1] / 128, subgroup = 2, tile = keys.shape()[0] / 256))]
+    #[kernel(crate = "ryft_kernels", grid(group = keys.shape()[1] / 128, subgroup = 2, tile = keys.shape()[0] / 256))]
     fn altered_backward<const DEFECT: usize, const QUERY_ROWS: usize, const KEY_ROWS: usize>(
         #[input(data_type = BF16, rank = 2)] queries: &Array,
         #[input(data_type = BF16, rank = 2, block = [256, 128], index = [tile, group])] keys: &Array,
@@ -678,6 +687,7 @@ mod tests {
             } else {
                 iota::<u32>(128) + query_tile * 128u32
             };
+
             let rows = key_rows.broadcast([256, 128], [0]);
             let columns = query_rows.broadcast([256, 128], [1]);
             #[specialize]
@@ -748,6 +758,7 @@ mod tests {
             } else {
                 query_updates.reduce_sum([row_head * tiles + query_tile, 0u32], stripes);
             }
+
             visit += 1u32;
         }
 
@@ -762,7 +773,7 @@ mod tests {
 
     /// Like [`altered_backward`] for a block that owns all contributions to its keys and values. `MOVED` moves the
     /// window of the key cotangents by a number of tiles.
-    #[kernel(grid(group = keys.shape()[1] / 128, tile = keys.shape()[0] / 64))]
+    #[kernel(crate = "ryft_kernels", grid(group = keys.shape()[1] / 128, tile = keys.shape()[0] / 64))]
     fn altered_direct<const DEFECT: usize, const MOVED: usize>(
         #[input(data_type = BF16, rank = 2)] queries: &Array,
         #[input(data_type = BF16, rank = 2, block = [64, 128], index = [tile, group])] keys: &Array,
@@ -832,6 +843,7 @@ mod tests {
             } else {
                 value_sum += value_update;
             }
+
             key_sum += score_cotangent.dot::<f32>(query);
             let query_cotangent = score_cotangent.dot::<f32>(key, contracting = ([0], [0]));
 
@@ -842,6 +854,7 @@ mod tests {
                 let digits = query_cotangent.reshape([4, 2, 8, 2, 8, 4, 2]);
                 digits.transpose([4, 1, 6, 3, 0, 2, 5]).reshape([64, 128])
             };
+
             query_updates.reduce_sum([(group as u32) * tiles + query_tile, 0u32], fragments);
             visit += 1u32;
         }
@@ -870,6 +883,7 @@ mod tests {
             let is_float = matches!(array, Array::RowNormalizer | Array::RowSum | Array::QueryAccumulator);
             ArrayType::new_static(if is_float { DataType::F32 } else { DataType::BF16 }, matrix(&workload, array))
         });
+
         let [q, k, v, n, d, s, dq, _, _] = &types;
         let definition = altered_direct::definition::<DEFECT, MOVED>(q, k, v, n, d, s, dq).unwrap();
         BackwardBindings::new(definition.verify().unwrap(), &workload).map_err(describe)
@@ -880,17 +894,24 @@ mod tests {
         bind_windows::<DEFECT, 0, 0>()
     }
 
+    /// Builds the interleaved backward fixture with independently movable accumulator windows.
+    pub(crate) fn backward_definition<const DEFECT: usize, const QUERY_ROWS: usize, const KEY_ROWS: usize>(
+        workload: &Workload,
+    ) -> KernelDefinition {
+        let types = BACKWARD_PARAMETERS.map(|array| {
+            let is_half = matches!(array, Array::Query | Array::Key | Array::Value | Array::OutputCotangent);
+            ArrayType::new_static(if is_half { DataType::BF16 } else { DataType::F32 }, matrix(workload, array))
+        });
+
+        let [q, k, v, n, d, s, dq, dk, dv] = &types;
+        altered_backward::definition::<DEFECT, QUERY_ROWS, KEY_ROWS>(q, k, v, n, d, s, dq, dk, dv).unwrap()
+    }
+
     /// Matches [`altered_backward`] against the schedule. An error of the verifier has the subject `verify`.
     fn bind_windows<const DEFECT: usize, const QUERY_ROWS: usize, const KEY_ROWS: usize>()
     -> std::result::Result<BackwardBindings, (String, String)> {
         let workload = Workload::new(512, 8, 2, 128).unwrap();
-        let types = BACKWARD_PARAMETERS.map(|array| {
-            let is_half = matches!(array, Array::Query | Array::Key | Array::Value | Array::OutputCotangent);
-            ArrayType::new_static(if is_half { DataType::BF16 } else { DataType::F32 }, matrix(&workload, array))
-        });
-        let [q, k, v, n, d, s, dq, dk, dv] = &types;
-        let definition = altered_backward::definition::<DEFECT, QUERY_ROWS, KEY_ROWS>(q, k, v, n, d, s, dq, dk, dv);
-        let definition = definition.unwrap();
+        let definition = backward_definition::<DEFECT, QUERY_ROWS, KEY_ROWS>(&workload);
         let kernel = definition.verify().map_err(|error| ("verify".to_string(), error.to_string()))?;
         BackwardBindings::new(kernel, &workload).map_err(describe)
     }
@@ -938,6 +959,7 @@ mod tests {
             bind::<4>().unwrap(),
             BackwardBindings { mask: expected.mask.map(|mask| Mask { offset: 1, ..mask }), ..expected.clone() }
         );
+
         let changed = bind::<7>().unwrap();
         assert_ne!(changed.score_cotangent, expected.score_cotangent);
         assert_eq!(BackwardBindings { score_cotangent: expected.score_cotangent.clone(), ..changed }, expected);
@@ -951,16 +973,6 @@ mod tests {
 
     #[test]
     fn test_backward_bindings_new_direct() {
-        // Both sources of the cotangents have to give the same formulas for every shape.
-        for (tokens, heads) in [(64, 1), (192, 2), (512, 8), (2048, 8), (8192, 8), (32768, 8)] {
-            let workload = Workload::for_target(Target::Sm121, tokens, 4 * heads, heads, 128).unwrap();
-            let [explicit, derived] = [Derivation::Explicit, Derivation::Derived].map(|derivation| {
-                let definition = definitions::backward(&workload, derivation).unwrap();
-                BackwardBindings::new(definition.verify().unwrap(), &workload).map_err(describe).unwrap()
-            });
-            assert_eq!(explicit, derived, "{tokens} tokens");
-        }
-
         let expected = bind_direct::<0, 0>().unwrap();
         for (name, result, operation, capability) in [
             ("keys start at one", bind_direct::<1, 0>(), "while", "sums that start at zero"),
@@ -998,6 +1010,7 @@ mod tests {
             let program = backward::schedule(&workload, &bindings.unwrap()).unwrap();
             program.verify(Target::Sm100a).unwrap().emit(None).unwrap().text().to_string()
         });
+
         let [correct, exclusive, subtracted, scaled] = &instructions;
         assert_eq!(correct.matches("add.rn.f32x2").count(), subtracted.matches("sub.rn.f32x2").count());
         assert_eq!(subtracted.matches("add.rn.f32x2").count(), 0);

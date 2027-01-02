@@ -250,6 +250,10 @@ Use `checkpointer.save_async_with(step, options, || Ok(state.clone()))?` to clon
 accepts the step. The closure runs on the caller's thread after the previous save succeeds and Ryft checks the
 destination. If any writer fails to prepare its state, the whole group abandons that save.
 
+To prepare several named values this way, return `OwnedCheckpointables` from the closure of
+`checkpointer.save_checkpointables_async_with(step, options, ...)`. For example, copy the training state to host memory
+and record the position of the data loader, so that the next training step can already reuse the device buffers.
+
 If you pass `state.clone()` to `save_async`, the XLA arrays share their device buffers with the worker. A training step
 can request buffer donation so XLA can reuse input buffers for its outputs. Ryft skips donation for arrays whose buffers
 are still shared. The next step may then need space for both the saved state and its replacement, increasing peak device

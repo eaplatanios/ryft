@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Added `Checkpointer::save_checkpointables_async_with`, which prepares named values for a background save only after
+  the checkpointer accepts the step. It is the counterpart of `Checkpointer::save_async_with` for several values.
+
 ## [0.0.3] - 2027-01-01
 
 ### Changed

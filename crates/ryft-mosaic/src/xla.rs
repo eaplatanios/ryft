@@ -36,11 +36,15 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use ryft_core::{CustomCallOperation, EffectClass, ProgramError};
-use ryft_kernels::{KernelExtension, KernelSchedule, PeerProtocol, VerifiedKernel};
+use ryft_kernels::{
+    DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelDefinition, KernelExtension, KernelSchedule, PeerProtocol,
+    VerifiedKernel,
+};
 use ryft_pjrt::{VERSION as PJRT_VERSION, Value as PjrtValue};
 use ryft_xla::{
-    KernelCallError, KernelCallOperationExtension, KernelCompilerBinding, KernelCustomCallAdapter, KernelDeviceFacts,
-    KernelExecutionFacts, KernelExtension as XlaKernelExtension, KernelTarget, PeerKernelBinding,
+    CompilationOptions, KernelCallError, KernelCallOperationExtension, KernelCompilerBinding, KernelCustomCallAdapter,
+    KernelDeviceFacts, KernelExecutionFacts, KernelExtension as XlaKernelExtension, KernelRegion, KernelTarget,
+    PeerKernelBinding,
 };
 use ryft_xla_sys::mlir::dialects::mosaic::gpu::{
     MOSAIC_GPU_FFI_TARGET, MOSAIC_GPU_RESOURCE_SCHEMA_VERSION, MOSAIC_GPU_SERDE_VERSION,
@@ -128,14 +132,18 @@ impl MosaicGpuCustomCallAdapter {
     }
 
     /// Binds a [peer protocol](PeerProtocol) as in [`Self::bind_peers`], using `multimem` instructions for eligible
-    /// transfers over all devices in the mesh. XLA allocates the corresponding outputs and the private counters in
-    /// collective memory. When all other buffers are local, the runtime can reuse the whole address table. Multicast
-    /// stores accept disjoint windows of any element type if their offsets and length are multiples of 16 bytes, and
-    /// other windows of 32- or 64-bit integers and floats. Reductions accept 32- or 64-bit integers in outputs, because
-    /// the adapter leaves ordinary inputs outside collective memory. Other steps, including floating-point reductions,
-    /// retain their order and ordinary peer accesses. So do multicasts shared by several blocks, for which ordinary
-    /// stores are faster. For direct reductions of equal input shards with a single final rendezvous, only the private
-    /// counters need collective memory. The reduction retains its ordinary source order.
+    /// transfers over all devices in the mesh. Multicast stores accept disjoint windows of any element type if their
+    /// offsets and length are multiples of 16 bytes, and other windows of 32- or 64-bit integers and floats. Reductions
+    /// accept 32- or 64-bit integers in outputs. Other steps, including reductions of inputs and of floats, retain
+    /// their order and ordinary peer accesses. So do multicasts shared by several blocks, for which ordinary stores are
+    /// faster. A direct reduction of equal input shards with a single final rendezvous also qualifies, because the
+    /// rendezvous can use a multicast.
+    ///
+    /// XLA allocates the corresponding outputs and the private counters in collective memory. In every call, the
+    /// devices exchange the addresses of all other buffers that they share. If these are only inputs of at most 32 MiB
+    /// in total on each of more than two devices, the binding avoids this exchange by requesting collective memory for
+    /// them as well. XLA then copies each of them that is an input of the whole program, which needs additional memory
+    /// of the same size.
     ///
     /// This requires PTX 8.1 or later and a CUDA system with multicast memory. The pinned runtime checks the
     /// hardware and establishes the symmetric mappings when preparing the executable. Use [`Self::bind_peers`]
@@ -153,6 +161,7 @@ impl MosaicGpuCustomCallAdapter {
     ) -> Result<PeerKernelBinding<GpuOperation>, KernelCallError> {
         let plan = PeerPlan::new(protocol)
             .and_then(|plan| plan.with_multimem(&target))
+            .map(|plan| plan.with_symmetric_inputs(protocol.kernel().definition().operation()))
             .map_err(|error| KernelCallError::Compiler(Arc::new(error)))?;
         PeerAdapter(plan).bind(protocol, target, options, schedule)
     }
@@ -252,6 +261,7 @@ impl PeerAdapter {
         let counters = u32::try_from(self.0.counter_words()).map_err(|_| KernelCallError::Invalid {
             message: "Mosaic GPU peer counter count exceeds the supported range".into(),
         })?;
+        let inputs = self.0.symmetric_inputs().to_vec();
         let mut outputs = self.0.symmetric_outputs().to_vec();
         if self.0.symmetric_counters() {
             // The private counter result follows all the ordinary outputs.
@@ -271,7 +281,7 @@ impl PeerAdapter {
         // instructions. The device barrier of the custom call precedes all kernels, so the first steps can access the
         // buffers of other devices without a signal. The waits of the protocol or a final rendezvous protect every
         // buffer through the last remote access.
-        unsafe { PeerKernelBinding::new(protocol, binding, counters, &outputs) }
+        unsafe { PeerKernelBinding::new(protocol, binding, counters, &inputs, &outputs) }
     }
 }
 
@@ -284,7 +294,8 @@ impl KernelCustomCallAdapter<CompiledKernel, GpuOperation> for PeerAdapter {
         );
 
         if self.0.symmetric_counters() {
-            key.push_str(&format!("; symmetric outputs {:?}", self.0.symmetric_outputs()));
+            let (inputs, outputs) = (self.0.symmetric_inputs(), self.0.symmetric_outputs());
+            key.push_str(&format!("; symmetric inputs {inputs:?} and outputs {outputs:?}"));
         }
 
         Ok(key.into_bytes())
@@ -319,6 +330,9 @@ impl KernelCustomCallAdapter<CompiledKernel, GpuOperation> for PeerAdapter {
         if self.0.symmetric_counters() {
             modes[inputs] = "3";
             modes[buffers + 1] = "3";
+            for &input in self.0.symmetric_inputs() {
+                modes[input] = "3";
+            }
             for &output in self.0.symmetric_outputs() {
                 modes[inputs + 1 + output] = "3";
             }
@@ -445,6 +459,69 @@ impl TryFrom<&KernelExecutionFacts> for Target {
     }
 }
 
+impl Compiler {
+    /// Proposes native implementations of `kernels` to [`KernelTuner::prepare_contract`]. The kernels are usually
+    /// specializations of one source with different tile sizes, each with a name that is unique in the search.
+    ///
+    /// A kernel with a portable product gets one region for each matrix family, called, for example, `k32 (Tmem)`.
+    /// Calling this method opts into native accumulation order and rounding, and the contract decides how far the
+    /// results can differ from the reference. An [explicit family](Options::with_mma) restricts the search to that
+    /// family. Any other kernel gets a single region under its own name. Every region keeps the remaining options and
+    /// the schedule, including an explicit launch, stage count or scratch limit.
+    ///
+    /// The method does not check admission. The tuner excludes a region that the compiler rejects before running it
+    /// and gives the reason in [`KernelCandidateReport::rejection`](ryft_xla::KernelCandidateReport::rejection). Each
+    /// region counts against the candidate limit of the [budget](ryft_xla::KernelTuningBudget), and so does the
+    /// reference. An admitted region that then fails to lower, compile or execute ends the whole search with an error.
+    /// Use `Target::try_from` to derive `target` from the facts of the devices that run the search. The regions replace
+    /// any kernel compiler binding of `compilation`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a compiler binding cannot be created.
+    ///
+    /// [`KernelTuner::prepare_contract`]: ryft_xla::KernelTuner::prepare_contract
+    #[track_caller]
+    pub fn native_regions<'o>(
+        &self,
+        kernels: &[(&str, &'o KernelDefinition)],
+        target: &Target,
+        options: &Options,
+        schedule: &KernelSchedule,
+        compilation: &CompilationOptions,
+    ) -> Result<Vec<KernelRegion<'o>>, KernelCallError> {
+        let mut regions = Vec::new();
+        for &(name, definition) in kernels {
+            let mut candidates = self.matrix_options(definition, options);
+            let products = !candidates.is_empty();
+            if !products {
+                candidates.push(options.clone());
+            }
+
+            for candidate in candidates {
+                let name = match candidate.mma() {
+                    Some(family) if products => format!("{name} ({family:?})"),
+                    _ => name.to_owned(),
+                };
+
+                let binding = KernelCompilerBinding::new(
+                    *self,
+                    target.clone(),
+                    candidate,
+                    *schedule,
+                    MosaicGpuCustomCallAdapter,
+                    DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS,
+                )?;
+
+                let compilation = compilation.clone().with_kernel_compiler_binding(binding);
+                regions.push(KernelRegion::kernel(name, compilation, definition));
+            }
+        }
+
+        Ok(regions)
+    }
+}
+
 impl From<GpuOperation> for XlaKernelExtension {
     #[inline]
     fn from(extension: GpuOperation) -> Self {
@@ -475,30 +552,36 @@ fn shared_memory_bytes(device: &KernelDeviceFacts) -> usize {
 mod tests {
     use std::collections::BTreeMap;
     use std::num::NonZeroUsize;
+    use std::panic::Location;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
 
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        AddOperation, ArrayIrOperation, ArrayIrType, ArrayOperation, ArrayType, Context, CustomCallAttribute, DataType,
-        Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType, NamedAxis, ProgramError, ReferenceRead,
-        ReferenceWrite, Sharding, TracingContext, TypeError,
+        AddOperation, Array, ArrayIrOperation, ArrayIrType, ArrayOperation, ArrayType, Context, CustomCallAttribute,
+        DataType, Device, DeviceMesh, DiskCache, Dot, DotDimensionNumbers, LogicalMesh, MeshAxis, MeshAxisType,
+        NamedAxis, ParameterProjection, ProgramError, ReferenceRead, ReferenceWrite, Sharding, TracingContext,
+        TypeError, bf16,
     };
     use ryft_kernels::{
-        Grid, KernelCallContext, KernelCallOperation, KernelCompilationError, KernelCompilerConfiguration,
-        KernelDefinition, KernelOperation, KernelParameter, KernelParameterAccess, KernelSchedule, KernelSetting,
-        NoKernelExtension, PeerBinding, PeerKernel, PeerReduction, PeerSignal, PeerStep, PeerWindow,
+        Grid, KernelCallContext, KernelCallOperation, KernelCatalog, KernelCompilationError,
+        KernelCompilerConfiguration, KernelDefinition, KernelNumerics, KernelOperation, KernelParameter,
+        KernelParameterAccess, KernelRequest, KernelSchedule, KernelSetting, NoKernelExtension, PeerBinding,
+        PeerKernel, PeerReduction, PeerSignal, PeerStep, PeerWindow,
     };
     use ryft_macros::kernel;
     use ryft_pjrt::Version as PjrtVersion;
     use ryft_xla::{
-        Constant, CustomCallOperationKernelExtension, KernelCompilerBinding, KernelCustomCall, KernelDeviceFacts,
-        KernelStagingContext, Operation as XlaOperation, Tracer,
+        Constant, CustomCallOperationKernelExtension, KernelCandidateReport, KernelCompilerBinding, KernelCustomCall,
+        KernelDeviceFacts, KernelSelectionOptions, KernelSelectionReport, KernelStagingContext, KernelTuner,
+        KernelTuningBudget, KernelTuningError, Operation as XlaOperation, Platform, PreparedKernel, Session, Tracer,
     };
 
     use crate::kernels::gpu::scheduling::{LoopWork, Schedule, SharedOffset};
     use crate::kernels::gpu::tests::{
-        checked_scalar_definition, copy_definition, dense_definition, projection_definition, tmem_definition,
-        warp_mma_definition,
+        checked_scalar_definition, copy_definition, dense_definition, gpu_session, projection_definition,
+        tmem_definition, warp_mma_definition,
     };
     use crate::kernels::gpu::{
         Accumulation, Compiler, Error as GpuError, ExplicitKernel, Launch, LoopSchedule, Mma, Options, ProductSchedule,
@@ -506,6 +589,80 @@ mod tests {
     };
 
     use super::*;
+
+    /// Each program owns a 128 by 64 output tile and adds `DEPTH` terms to each of its entries per iteration.
+    #[kernel(crate = "ryft_kernels", requires = left.shape()[1] == right.shape()[0])]
+    fn tiled_product<const DEPTH: usize>(
+        #[input(data_type = BF16, rank = 2)] left: &Array,
+        #[input(data_type = BF16, rank = 2)] right: &Array,
+        #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]], tile = [128, 64], boundary = in_bounds)]
+        output: &mut Array,
+    ) {
+        let [row, column] = output.tile_index();
+        let left_tiles = left.tiles([128, DEPTH]).pad(0.0);
+        let right_tiles = right.tiles([DEPTH, 64]).pad(0.0);
+        let mut total = zeros::<f32>([128, 64]);
+        for index in 0..left.shape()[1].div_ceil(DEPTH) {
+            total += left_tiles.load([row, index]).dot::<f32>(right_tiles.load([index, column]));
+        }
+        output.store(total);
+    }
+
+    /// Selects an implementation of a product of two matrices with 256 rows, 128 terms and 256 columns. The entries
+    /// are small integers, so that every order of accumulation gives the same result.
+    fn select_product<'o>(
+        session: &Session,
+        alternatives: impl FnOnce(&CompilationOptions) -> Vec<KernelRegion<'o>>,
+        catalog: &mut KernelCatalog<PreparedKernel>,
+    ) -> Result<KernelSelectionReport, KernelTuningError> {
+        let entry = |row: usize, column: usize| (((row + 1) * (column + 2)) % 127) as i32 - 63;
+        let matrix = |rows: usize, columns: usize| {
+            Array::from_fn_elements(ArrayType::new_static(DataType::BF16, [rows, columns]), |index| {
+                Ok(bf16::from_f32(entry(index / columns, index % columns) as f32))
+            })
+            .unwrap()
+        };
+        let expected = Array::from_fn_elements(ArrayType::new_static(DataType::F32, [256, 256]), |index| {
+            Ok((0..128).map(|term| entry(index / 256, term) * entry(term, index % 256)).sum::<i32>() as f32)
+        })
+        .unwrap();
+
+        let mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![session.target().unwrap().devices()[0].device()])
+            .unwrap();
+        let [left, right] = [[256, 128], [128, 256]].map(|shape| ArrayType::new_static(DataType::BF16, shape));
+        let (_, binder) = tiled_product::specialize::<16>(&left, &right).unwrap();
+        let environment = session.kernel_environment(&mesh).unwrap();
+        let contract = binder.contract("product", 1, environment, KernelNumerics::Exact).unwrap();
+        let compilation = CompilationOptions::new(mesh);
+        let reference = KernelRegion::new("XLA", compilation.clone(), |inputs| {
+            let inputs = inputs.project_parameters::<ArrayType>()?;
+            let numbers = DotDimensionNumbers::matmul();
+            Ok(vec![inputs[0].dot_with_accumulation_type(&inputs[1], &numbers, DataType::F32)?.into_value()])
+        });
+        let budget = KernelTuningBudget::new(16, 2, 11, Duration::from_secs(300)).unwrap();
+        let seeds = [vec![matrix(256, 128), matrix(128, 256)]];
+        let report = KernelTuner::for_session(session).prepare_contract(
+            session,
+            &contract,
+            reference,
+            alternatives(&compilation),
+            &seeds,
+            &KernelSelectionOptions::new(budget, b"tiled-product").with_expected(vec![vec![expected.clone()]]),
+            &AtomicBool::new(false),
+            catalog,
+            catalog.generation() + 1,
+        )?;
+
+        let selected = catalog.select(&contract, KernelRequest::new(catalog.generation(), 1)).unwrap();
+        let outputs = selected.submit(seeds[0].clone(), PreparedKernel::submit_host).unwrap().r#await().unwrap();
+        assert_eq!(outputs[0].as_array().unwrap().copy_to_host().unwrap().storage_bytes(), expected.storage_bytes());
+        Ok(report)
+    }
+
+    /// Returns what the compiler decided about the matrix family of a candidate with a single kernel.
+    fn matrix_setting(candidate: &KernelCandidateReport) -> &KernelSetting {
+        &candidate.compiler_reports()[0].settings()["mma"]
+    }
 
     /// Traces XLA programs without an execution session.
     type TestContext = TracingContext<Constant, XlaOperation>;
@@ -899,7 +1056,7 @@ mod tests {
     #[test]
     fn test_mosaic_gpu_custom_call_adapter_symmetric_scatter_counters() {
         let input =
-            KernelParameter::whole_array(ArrayType::new_static(DataType::U32, [8]), KernelParameterAccess::ReadOnly)
+            KernelParameter::whole_array(ArrayType::new_static(DataType::U32, [16]), KernelParameterAccess::ReadOnly)
                 .unwrap();
         let output =
             KernelParameter::whole_array(ArrayType::new_static(DataType::U32, [4]), KernelParameterAccess::WriteOnly)
@@ -909,10 +1066,10 @@ mod tests {
         let (definition, choice) =
             ExplicitKernel::trace(operation, launch, |kernel, references, _| kernel.exchange(&[], &[&references[1]]))
                 .unwrap();
-        let kernel = PeerKernel::new_with_ranks(definition, vec![], 2).unwrap();
-        let logical = LogicalMesh::new(vec![MeshAxis::new("device", 2, MeshAxisType::Manual).unwrap()]).unwrap();
-        let mesh = DeviceMesh::new(logical, (0..2).map(|id| Device::new(id, 0)).collect()).unwrap();
-        let steps = [0, 4].map(|start| {
+        let kernel = PeerKernel::new_with_ranks(definition, vec![], 4).unwrap();
+        let logical = LogicalMesh::new(vec![MeshAxis::new("device", 4, MeshAxisType::Manual).unwrap()]).unwrap();
+        let mesh = DeviceMesh::new(logical, (0..4).map(|id| Device::new(id, 0)).collect()).unwrap();
+        let steps = [0, 4, 8, 12].map(|start| {
             [
                 PeerStep::LoadReduce {
                     source: PeerWindow::new(0, start),
@@ -934,16 +1091,25 @@ mod tests {
             MosaicGpuCustomCallAdapter::bind_multimem_peers(&protocol, target.clone(), options.clone(), schedule)
                 .unwrap();
         assert_ne!(ordinary.binding().configuration(), symmetric.binding().configuration());
+        let configuration = String::from_utf8_lossy(symmetric.binding().configuration());
+        assert!(configuration.contains("symmetric inputs [0] and outputs []"));
         let plan = PeerPlan::new(&protocol).unwrap().with_multimem(&target).unwrap();
         assert!(plan.symmetric_counters());
         assert!(plan.symmetric_outputs().is_empty());
+
+        // The input that all ranks read joins the counters in collective memory, so that no peer address remains.
+        let symmetric_inputs = plan.clone().with_symmetric_inputs(kernel.definition().operation());
+        assert_eq!(symmetric_inputs.symmetric_inputs(), [0]);
         let verified = kernel.definition().verify().unwrap();
-        let compiled = verified.compile(&Compiler, &target, &options.with_peers(plan.clone()), &schedule).unwrap();
-        let call = PeerAdapter(plan).custom_call(&verified, &compiled).unwrap();
-        assert_eq!(
-            call.attributes().last(),
-            Some(&("parameter_memory_modes".into(), CustomCallAttribute::String("2,3,1,3".into()))),
-        );
+        for (plan, modes) in [(plan, "2,3,1,3"), (symmetric_inputs, "3,3,1,3")] {
+            let options = options.clone().with_peers(plan.clone());
+            let compiled = verified.compile(&Compiler, &target, &options, &schedule).unwrap();
+            let call = PeerAdapter(plan).custom_call(&verified, &compiled).unwrap();
+            assert_eq!(
+                call.attributes().last(),
+                Some(&("parameter_memory_modes".into(), CustomCallAttribute::String(modes.into()))),
+            );
+        }
     }
 
     #[test]
@@ -1163,6 +1329,17 @@ mod tests {
 
         let target = Target::new(10, 3).unwrap().with_ptx_version(8, 8);
         target.admit_execution(&execution_facts("cuda 12090", PJRT_VERSION, true, &["10.3"])).unwrap();
+        target.admit_execution(&execution_facts("cuda 13040", PJRT_VERSION, true, &["10.3"])).unwrap();
+
+        // A kernel for one of the two targets never runs on a device of the other one.
+        for (minor, device) in [(0, "10.3"), (3, "10.0")] {
+            let target = Target::new(10, minor).unwrap();
+            assert!(matches!(
+                target.admit_execution(&execution_facts("cuda 13040", PJRT_VERSION, true, &[device])),
+                Err(KernelCallError::Invalid { message })
+                    if message == format!("Mosaic GPU requires exact device compute capability `10.{minor}`"),
+            ));
+        }
         for (major, minor, version) in [(10, 7, "9.4"), (11, 0, "9.0")] {
             let target = Target::new(major, minor).unwrap();
             let device = format!("{major}.{minor}");
@@ -1218,6 +1395,198 @@ mod tests {
     }
 
     #[test]
+    fn test_compiler_native_regions() {
+        let client = Platform::Cpu.client(None).unwrap();
+        let session = Session::builder().client(client).build().unwrap();
+        let [left, right] = [[256, 128], [128, 256]].map(|shape| ArrayType::new_static(DataType::BF16, shape));
+        let narrow = tiled_product::definition::<4>(&left, &right).unwrap();
+        let wide = tiled_product::definition::<32>(&left, &right).unwrap();
+        let kernels = [("k4", &narrow), ("k32", &wide)];
+        let target = |minor| Target::new(10, minor).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default();
+        let schedule = KernelSchedule::new();
+        let mut catalog = KernelCatalog::new(0);
+
+        // The CPU admits none of the kernels, so the reference wins. Each rejection names the missing CUDA device. The
+        // compiler report still has the decision for each tile variant.
+        let line = line!() + 3;
+        let mut select = |target: &Target, options: &Options, schedule: &KernelSchedule| {
+            let regions =
+                |compilation: &_| Compiler.native_regions(&kernels, target, options, schedule, compilation).unwrap();
+            select_product(&session, regions, &mut catalog).unwrap()
+        };
+        let automatic = select(&target(0), &options, &schedule);
+        assert_eq!(automatic.winner(), "XLA");
+        let [_, native @ ..] = automatic.candidates() else { panic!("expected a reference") };
+        assert_eq!(
+            native.iter().map(KernelCandidateReport::name).collect::<Vec<_>>(),
+            ["k4 (Tmem)", "k4 (Warp)", "k4 (Wgmma)", "k32 (Tmem)", "k32 (Warp)", "k32 (Wgmma)"],
+        );
+        let wgmma = "`wgmma` requires compute capability `9.0`";
+        let decisions = [
+            Err("`tcgen05` requires `M` in [64, 128, 256], positive `K` divisible by 16 below 16384"),
+            Err("`mma.sync` requires whole warps"),
+            Err(wgmma),
+            Ok("tcgen05"),
+            Ok("mma.sync"),
+            Err(wgmma),
+        ];
+        for (candidate, decision) in native.iter().zip(decisions) {
+            assert!(candidate.rejection().unwrap().contains("Mosaic GPU requires CUDA devices"));
+            assert!(candidate.samples().is_empty());
+            assert!(candidate.location().starts_with(&format!("{}:{line}:", Location::caller().file())));
+            match decision {
+                Ok(name) => assert_eq!(matrix_setting(candidate), &KernelSetting::Applied(name.to_owned())),
+                Err(expected) => assert!(matches!(
+                    matrix_setting(candidate),
+                    KernelSetting::Rejected { reason, .. } if reason.contains(expected),
+                )),
+            }
+        }
+
+        // With the facts of a B200, the same settings admit the wide tiles and reject the narrow ones for that reason.
+        let facts = execution_facts("cuda 13040", PJRT_VERSION, true, &["10.0"]);
+        let binding = KernelCompilerBinding::new(
+            Compiler,
+            Target::new(10, 0).unwrap(),
+            options.clone().with_mma(Mma::Warp),
+            schedule,
+            MosaicGpuCustomCallAdapter,
+            DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS,
+        )
+        .unwrap();
+        binding.admit(&wide, &facts).unwrap();
+        assert!(binding.admit(&narrow, &facts).unwrap_err().to_string().contains(decisions[1].unwrap_err()));
+
+        // An explicit family leaves one region per kernel. The launch and the stage count reach the compiler, which
+        // would otherwise choose 128 threads.
+        let launch = Launch::new(192).unwrap();
+        let pinned = options.clone().with_mma(Mma::Tmem).with_launch(launch);
+        let threads =
+            |candidate: &KernelCandidateReport| candidate.compiler_reports()[0].settings()["threads_per_block"].clone();
+        assert_eq!(threads(&native[3]), KernelSetting::Applied("128".to_owned()));
+        let stages = schedule.with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let explicit = select(&target(0), &pinned, &stages);
+        let [_, narrow, wide] = explicit.candidates() else { panic!("expected two kernels") };
+        assert_eq!([narrow.name(), wide.name()], ["k4 (Tmem)", "k32 (Tmem)"]);
+        assert!(matches!(matrix_setting(narrow), KernelSetting::Rejected { .. }));
+        let report = &wide.compiler_reports()[0];
+        assert_eq!(report.requested_schedule(), stages);
+        assert_eq!(report.settings()["pipeline_stages"], KernelSetting::Applied("2".to_owned()));
+        assert_eq!(threads(wide), KernelSetting::Applied("192".to_owned()));
+        let limited = select(&target(0), &pinned, &stages.with_maximum_scratch_bytes(0));
+        assert!(matches!(matrix_setting(&limited.candidates()[2]), KernelSetting::Rejected { .. }));
+
+        // The identity is the cache key of the measurements. It depends on the target, the options and the schedule.
+        assert_eq!(select(&target(0), &options, &schedule).identity(), automatic.identity());
+        let foreign = select(&target(3), &options, &schedule);
+        let identities = [&automatic, &explicit, &limited, &foreign].map(KernelSelectionReport::identity);
+        for (index, identity) in identities.iter().enumerate() {
+            assert!(!identities[..index].contains(identity));
+        }
+    }
+
+    #[test]
+    fn test_compiler_native_regions_without_products() {
+        /// Has the signature of [`tiled_product`] but computes no product.
+        #[kernel(crate = "ryft_kernels")]
+        fn zero_fill(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[output(data_type = F32, shape = [256, 256], tile = [128, 64], boundary = in_bounds)] output: &mut Array,
+        ) {
+            output.store(zeros::<f32>([128, 64]));
+        }
+
+        let session = Session::builder().client(Platform::Cpu.client(None).unwrap()).build().unwrap();
+        let [left, right] = [[256, 128], [128, 256]].map(|shape| ArrayType::new_static(DataType::BF16, shape));
+        let definition = zero_fill::definition(&left, &right).unwrap();
+        let options = Options::default().with_mma(Mma::Tmem).with_launch(Launch::new(64).unwrap());
+        let schedule = KernelSchedule::new().with_maximum_scratch_bytes(40 * 1024);
+        let target = Target::new(10, 0).unwrap();
+        let regions = |compilation: &_| {
+            Compiler
+                .native_regions(&[("zero", &definition)], &target, &options, &schedule, compilation)
+                .unwrap()
+        };
+        let report = select_product(&session, regions, &mut KernelCatalog::new(0)).unwrap();
+
+        // The only region has the given name and settings.
+        let [_, candidate] = report.candidates() else { panic!("expected one kernel") };
+        assert_eq!(candidate.name(), "zero");
+        let report = &candidate.compiler_reports()[0];
+        assert_eq!(report.requested_schedule(), schedule);
+        assert_eq!(report.settings()["threads_per_block"], KernelSetting::Applied("64".to_owned()));
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA GPU and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_compiler_native_regions_gpu() {
+        let directory = std::env::temp_dir().join(format!("ryft-mosaic-native-regions-{}", std::process::id()));
+        let first = gpu_session();
+        let session = || {
+            let cache = DiskCache::open(&directory).unwrap();
+            Session::builder().client(first.client()).disk_cache(cache).build().unwrap()
+        };
+        let [left, right] = [[256, 128], [128, 256]].map(|shape| ArrayType::new_static(DataType::BF16, shape));
+        let definitions = [
+            ("k4", tiled_product::definition::<4>(&left, &right).unwrap()),
+            ("k16", tiled_product::definition::<16>(&left, &right).unwrap()),
+            ("k32", tiled_product::definition::<32>(&left, &right).unwrap()),
+            ("k64", tiled_product::definition::<64>(&left, &right).unwrap()),
+        ];
+        let kernels = definitions.each_ref().map(|(name, definition)| (*name, definition));
+        let mut catalog = KernelCatalog::new(0);
+        let mut select = |options: &Options, schedule: &KernelSchedule| {
+            let session = session();
+            let regions = |compilation: &CompilationOptions| {
+                let facts = KernelExecutionFacts::from_target(session.target().unwrap(), compilation.mesh()).unwrap();
+                let target = Target::try_from(&facts).unwrap();
+                Compiler.native_regions(&kernels, &target, options, schedule, compilation).unwrap()
+            };
+            select_product(&session, regions, &mut catalog).unwrap()
+        };
+        let best = |report: &KernelSelectionReport| {
+            let native = report.candidates()[1..].iter().filter(|candidate| candidate.rejection().is_none());
+            native.map(|candidate| (candidate.median().unwrap(), candidate.name().to_owned())).min()
+        };
+
+        // The narrow tiles break the contraction rules of every family. Each other kernel has a native candidate.
+        let families = [Mma::Tmem, Mma::Warp, Mma::Wgmma];
+        let automatic = select(&Options::default(), &KernelSchedule::new());
+        assert!(!automatic.cache_hit());
+        for candidate in automatic.candidates() {
+            println!("{} median {:?} rejection {:?}", candidate.name(), candidate.median(), candidate.rejection());
+            assert_eq!(candidate.samples().is_empty(), candidate.rejection().is_some());
+            assert!(!candidate.name().starts_with("k4 ") || candidate.rejection().is_some());
+            if candidate.name() == "k4 (Warp)" {
+                assert!(candidate.rejection().unwrap().contains("`mma.sync` requires whole warps"));
+            }
+        }
+        for (name, _) in &kernels[1..] {
+            let native = automatic.candidates().iter().filter(|candidate| candidate.rejection().is_none());
+            assert!(native.map(KernelCandidateReport::name).any(|native| native.starts_with(&format!("{name} "))));
+        }
+        let (automatic_time, name) = best(&automatic).unwrap();
+
+        // A new session over the same directory reuses the measurements.
+        let restored = select(&Options::default(), &KernelSchedule::new());
+        assert!(restored.cache_hit());
+        assert_eq!(restored.winner(), automatic.winner());
+
+        let family = families.into_iter().find(|family| name.ends_with(&format!("({family:?})"))).unwrap();
+        let mut manual = Vec::new();
+        for stages in [1, 2] {
+            let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
+            let report = select(&Options::default().with_mma(family), &schedule);
+            assert!(!report.cache_hit());
+            manual.extend(best(&report).map(|(time, name)| (time, format!("{name} with {stages} stages"))));
+        }
+        println!("automatic {name} {automatic_time:?}, manual {:?}", manual.iter().min());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
     fn test_kernel_extension_from_gpu_operation() {
         let product = TmemOperation::Mma { accumulate: Accumulation::Runtime, left_in_tmem: false };
         for (operation, condition) in
@@ -1233,7 +1602,7 @@ mod tests {
     #[test]
     fn test_kernel_extension_from_gpu_operation_staging() {
         // The products exercise an in-place accumulator, a separate output and a sequence with asynchronous effects.
-        for definition in [warp_mma_definition(), dense_definition(), tmem_definition()] {
+        for definition in [warp_mma_definition([DataType::BF16; 2]), dense_definition(), tmem_definition()] {
             let (outputs, program) = TracingContext::<Constant, XlaOperation>::trace(
                 |inputs: Vec<Tracer>| inputs[0].context().call_kernel(&definition, &inputs),
                 definition.operation().input_types(),

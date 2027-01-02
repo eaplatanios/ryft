@@ -8,6 +8,66 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- The compiler report now describes the threads of a block under `thread_roles` and the shared memory of each lifetime
+  under `shared_scope[scope]`. For a rejected kernel it lists every constraint that rejects the kernel on its own under
+  `blocker[constraint]`. If no relaxed request admits the kernel, `blocker[kernel]` has the first error. The report also
+  marks every native product instruction that the target lacks, not only the first one.
+- Added `F16` inputs to portable `Mma::Warp` products and `GpuOperation::WarpMma`.
+- Loops of `Mma::Warp` products with at least two pipeline stages can now keep their products and sums in registers on
+  compute capabilities 12.0 and 12.1, while an additional warp copies the tiles of the next iterations. The five kernels
+  of prompt tree attention fit into the 99 KiB of these targets with two stages and tiles of 32 by 32, 32 by 16, or 16
+  by 32. Loops that do not qualify or do not fit keep the previous schedule. If that does not fit either, the largest
+  tile can arrive in two halves along the contraction, and `schedule_fallback` in the report gives the shared memory
+  that the other schedules lack.
+- `Mma::Wgmma` now accepts portable products with any positive multiple of 64 rows. Each 64 rows take their own sequence
+  of WGMMA instructions. This path has only been compiled, not run on a device.
+- A kernel with `Mma::Wgmma` whose only loop projects tiles, updates a running sum or does both can now keep the sum in
+  registers. A separate warp copies the tiles of later iterations into shared memory, and the products read them there
+  without repacking. The compiler selects this schedule with two or more pipeline stages for 64 or 128 rows and reports
+  `wgmma` under `product_pipeline`. `product_registers` compares the estimated registers per thread with the limit,
+  which wide products of 128 rows can exceed. The estimate is not exact, so measure the registers for 128 rows. The
+  schedule has only been compiled, not run on a device.
+- Added `Compiler::report_assembly`, which reads the log of the assembler and adds the measured registers and spills of
+  a kernel to its report under `assembled_registers`.
+- Added `Compiler::native_regions` to propose the matrix families of one or more tile variants of a kernel to
+  `KernelTuner::prepare_contract`. The selection report gives the reason for each rejected combination.
+
+### Changed
+
+- The compiler now reduces a larger shared memory declaration to 227 KiB on compute capability 9.0 and to 99 KiB on 12.0
+  and 12.1, as it already did for 10.0. XLA already rejects such targets for devices that report these capacities.
+- `schedule_fallback` now lists the reason for every product schedule and launch that the compiler skipped. It also
+  appears if no candidate fits.
+- The errors for WGMMA and native `NVFP4` products now name either the compute capability or the number of threads,
+  instead of both. Those for dynamic grids and register limits name either the compute capability or the PTX version.
+- A rejected kernel no longer reports its native instructions as applied.
+- With `MosaicGpuCustomCallAdapter::bind_multimem_peers` on more than two devices, the devices now read each other's
+  inputs of up to 32 MiB from collective memory if they share no other buffer outside of it. XLA first copies inputs of
+  the program there, which takes less time than exchanging their addresses in every call. On eight B200s, a call of a
+  direct reduce-scatter with inputs of 4.5 MiB takes about 31 µs less (10%).
+- The configuration key of the compiler now covers every source file that affects generated code. Existing compiled
+  kernels and tuning results are therefore invalidated once.
+- Kernels with `Mma::Wgmma` products now defer element-wise operations to their consumers, which usually lowers their
+  peak shared memory. If a kernel does not fit that way, the compiler stores the results as before and gives the reason
+  under `schedule_fallback`. Outside of the new pipeline, the products still write their results to shared memory.
+- Masked kernels with native products on compute capability 10.0 now branch once per iteration and warp on a
+  conservative proof that no column of the rows is masked. This requires a mask with known bounds and applies to
+  single-block loops that publish the first columns of an update separately and to split products that publish their
+  rows in fragments.
+- Row warps of those single-block loops now add reassociated row sums after both publications if the rows have no mask
+  or the proof succeeds, so the sums no longer delay the products. Otherwise the sums stay ahead of the publications.
+- Documented that tensor memory on compute capability 10.3 is checked through native compilation and has not run on a
+  device.
+
+### Fixed
+
+- `I32` kernels no longer return wrong values for expressions such as `x.maximum(0 - y).maximum(y)`, also if they
+  convert the values to `I64` first. Version 0.0.2 only fixed the negations of `Neg` and `Abs`. With `ptxas` 12.8
+  through 13.2, two nested maxima or minima that a kernel writes as comparisons and selections can still lose a negation
+  such as `0 - y`. Use `-y` there.
+
 ## [0.0.3] - 2027-01-01
 
 ### Added

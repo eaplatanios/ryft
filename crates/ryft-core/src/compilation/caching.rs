@@ -2202,21 +2202,19 @@ impl DiskCache {
 
         let remote_path = remote_directory.join(name);
         let entry = match remote_path.exists() {
-            Ok(true) => remote_path.read(),
+            Ok(true) => match remote_path.read() {
+                // Another machine or a lifecycle rule can delete the entry before the read.
+                Err(_) if remote_path.exists() == Ok(false) => return Ok(None),
+                entry => entry,
+            },
             Ok(false) => return Ok(None),
             Err(error) => Err(error),
         };
-        let entry = match entry {
-            Ok(entry) => entry,
-            // Another machine or a lifecycle rule can delete the entry before the read.
-            Err(_) if remote_path.exists() == Ok(false) => return Ok(None),
-            Err(error) => {
-                // The clients of object stores retry for minutes. Do not repeat that wait for every later program.
-                return Err(std::io::Error::other(
-                    self.remote_directory_failure.get_or_init(|| error.to_string()).as_str(),
-                ));
-            }
-        };
+
+        // The clients of object stores retry for minutes. Do not repeat that wait for every later program.
+        let entry = entry.map_err(|error| {
+            std::io::Error::other(self.remote_directory_failure.get_or_init(|| error.to_string()).as_str())
+        })?;
 
         let payload = Self::decode_entry(entry.as_slice(), digest, maximum_payload_size)?;
         if self.write_entry(path, digest, extension, &entry).is_ok() {

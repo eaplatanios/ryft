@@ -118,8 +118,8 @@ prototype of this kernel that `ptxas` 13.4.92 assembled.
 | Additions to the accumulator between the products of the next visit           | 0.912 | 0.875 |  0.895 |
 | Visits from the end of the sequence                                           | 0.837 | 0.863 |  0.882 |
 
-The backward pass of this example takes 0.84, 0.87 and 0.90 of the time of FlashAttention-4 for the three lengths, and
-the forward and backward pass together 0.86, 0.88 and 0.90, with the handwritten and with the derived formulas.
+The backward pass takes 0.84, 0.87 and 0.90 of the time of FlashAttention-4 for the three lengths, and the forward and
+backward pass together 0.86, 0.88 and 0.90, with the handwritten and with the derived formulas.
 
 - FlashAttention-4 has one block for each query head. Four blocks then add to the same dK and dV, which need an
   accumulator, two kernels that clear it and two that convert it.

@@ -1730,11 +1730,13 @@ mod tests {
         assert_eq!(integer_constant(steps.operand_value(1).unwrap()), 3);
         assert_serializes(&module);
 
-        for unsupported in [Target::new(9, 0).unwrap(), target.clone().with_ptx_version(8, 5)] {
+        for (unsupported, expected) in [
+            (Target::new(9, 0).unwrap(), "a dynamic grid requires compute capability 10.0 or later"),
+            (target.clone().with_ptx_version(8, 5), "a dynamic grid requires PTX 8.6 or later"),
+        ] {
             assert!(matches!(
                 Plan::new(&kernel, &unsupported, &options, &schedule),
-                Err(Error::Invalid { message })
-                    if message == "a dynamic grid requires SM 100 or later and PTX 8.6 or later",
+                Err(Error::Invalid { message }) if message == expected,
             ));
         }
         let schedule = schedule.with_maximum_scratch_bytes(23);
@@ -1807,17 +1809,16 @@ mod tests {
         ] {
             Compiler.admit(&kernel, &supported, &options, &schedule).unwrap();
         }
-        for unsupported in [
-            Target::new(10, 3).unwrap().with_ptx_version(8, 7),
-            Target::new(10, 7).unwrap().with_ptx_version(9, 3),
-            Target::new(11, 0).unwrap().with_ptx_version(8, 8),
-            Target::new(12, 1).unwrap().with_ptx_version(8, 7),
-            Target::new(12, 9).unwrap(),
+        for (unsupported, expected) in [
+            (Target::new(10, 3).unwrap().with_ptx_version(8, 7), "on this target requires PTX 8.8 or later"),
+            (Target::new(10, 7).unwrap().with_ptx_version(9, 3), "on this target requires PTX 9.4 or later"),
+            (Target::new(11, 0).unwrap().with_ptx_version(8, 8), "on this target requires PTX 9.0 or later"),
+            (Target::new(12, 1).unwrap().with_ptx_version(8, 7), "on this target requires PTX 8.8 or later"),
+            (Target::new(12, 9).unwrap(), "requires cluster launch control multicast"),
         ] {
             assert!(matches!(
                 Compiler.module(&context, &kernel, &unsupported, &options, &schedule),
-                Err(Error::Invalid { message })
-                    if message == "a clustered dynamic grid requires cluster launch control multicast",
+                Err(Error::Invalid { message }) if message == format!("a clustered dynamic grid {expected}"),
             ));
         }
     }

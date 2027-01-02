@@ -6,6 +6,7 @@ use std::iter::once;
 use std::ops::Range;
 
 use crate::kernels::gpu::scheduling::explicit::OrdinaryChoices;
+use crate::kernels::gpu::synchronization::ProductBarrier;
 use crate::kernels::gpu::{Error, Target};
 
 /// Work assigned to contiguous, complete warps by a [`WarpLayout`].
@@ -229,16 +230,11 @@ impl WarpLayout {
     /// Checks the reserve and the requirements for register redistribution on this target.
     pub(crate) fn validate_target(&self, target: &Target, empty: bool) -> Result<(), Error> {
         self.validate_reserve()?;
-        if self.limits.is_some()
-            && (empty
-                || !matches!(target.compute_capability(), (9..=12, 0) | (10, 1))
-                || target.ptx_version().is_some_and(|version| version < (8, 0)))
-        {
-            return Err(Error::Invalid {
-                message:
-                    "register redistribution requires a non-empty grid, a `setmaxnreg` target and PTX 8.0 or later"
-                        .into(),
-            });
+        if self.limits.is_some() {
+            if empty {
+                return Err(Error::Invalid { message: "register limits require a non-empty grid".into() });
+            }
+            target.validate_register_redistribution()?;
         }
         Ok(())
     }
@@ -409,10 +405,201 @@ struct RegisterLimits {
     per_warp: bool,
 }
 
+/// Storage of the running sum of a native product, which determines who issues the product.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AccumulatorStorage {
+    /// The block owns the sum of a `tcgen05` product. One thread issues the product for the whole block, and the
+    /// computation warps store the initial sum and load the result.
+    TensorMemory,
+
+    /// The computation threads own the sum of a WGMMA or `mma.sync` product in their registers. They must therefore
+    /// issue the product themselves, as a complete warpgroup or as independent warps.
+    Registers,
+}
+
+/// Threads of one block that compute, issue native products, own their sums and copy tiles.
+///
+/// `Plan::product_roles` derives the roles of a block from its launch. The predicates of emission and the checks of who
+/// may access, issue, wait and copy read these roles. A single-block product pipeline also derives the roles that its
+/// placement requires, and its synchronization checks compare the two. They check the arrival counts independently.
+///
+/// The paired warp-layout schedule and the two-block schedules assign their warps and arrivals in their own layouts,
+/// which they replay themselves. Only their matrix and copy warps appear here. The store warpgroup of a deferred store
+/// and the number of matrix warp threads that execute a product are not recorded either.
+///
+///   | Block                                | Computation | Products           | Ring Copies |
+///   | ------------------------------------ | ----------- | ------------------ | ----------- |
+///   | `tcgen05`, 128 threads               | 0 to 127    | Thread 0           | 96 to 127   |
+///   | `tcgen05`, 256 with a deferred store | 0 to 127    | Thread 0           | 96 to 127   |
+///   | `tcgen05`, 192 threads               | 0 to 127    | Thread 128         | 160 to 191  |
+///   | `tcgen05`, 320 with paired rows      | 0 to 127    | Thread 256         | 288 to 319  |
+///   | Register sums, `n` threads           | All         | All                | Last warp   |
+///   | Register sums with a copy warp       | 0 to `n-33` | Computation        | Last warp   |
+///
+/// The roles say nothing about descriptors, native instructions or the way in which a product reports its completion.
+/// These belong to the lowering of each matrix family.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProductRoles {
+    /// Number of threads in the block.
+    threads: u32,
+
+    /// Owner of the running sums.
+    accumulator: AccumulatorStorage,
+
+    /// Threads that compute array elements and access the sums. With paired rows, this is the first of the two groups.
+    computation: Range<u32>,
+
+    /// Threads of all row groups that share the copies and the matrix warp.
+    rows: Range<u32>,
+
+    /// Thread that issues the products of sums in tensor memory. Products of sums in registers do not use it.
+    tensor_issuer: u32,
+
+    /// Whether the warp of [`Self::tensor_issuer`] only issues products.
+    matrix_warp: bool,
+
+    /// Warp that issues the copies of a product ring.
+    copies: Range<u32>,
+
+    /// Whether [`Self::copies`] also issues every other asynchronous copy of the block.
+    copy_warp: bool,
+}
+
+impl ProductRoles {
+    /// Describes a block whose computation warps also issue the products and the copies.
+    pub(crate) fn shared(accumulator: AccumulatorStorage, threads: u32) -> Self {
+        Self {
+            threads,
+            accumulator,
+            computation: 0..threads,
+            rows: 0..threads,
+            tensor_issuer: 0,
+            matrix_warp: false,
+            copies: threads.saturating_sub(32)..threads,
+            copy_warp: false,
+        }
+    }
+
+    /// Describes a block with `rows` computation threads followed by the warps that serve them. Sums in tensor memory
+    /// need a matrix warp and a copy warp. With 256 rows, they also have a second row group outside
+    /// [`Self::computation`]. Sums in registers only need the copy warp, and every row thread computes and issues.
+    pub(crate) fn separate(accumulator: AccumulatorStorage, rows: u32) -> Self {
+        let (computation, tensor_issuer, copies) = match accumulator {
+            AccumulatorStorage::TensorMemory => (0..rows.min(128), rows, rows + 32..rows + 64),
+            AccumulatorStorage::Registers => (0..rows, 0, rows..rows + 32),
+        };
+        Self {
+            threads: copies.end,
+            accumulator,
+            computation,
+            rows: 0..rows,
+            tensor_issuer,
+            matrix_warp: accumulator == AccumulatorStorage::TensorMemory,
+            copies,
+            copy_warp: true,
+        }
+    }
+
+    /// Dedicates the last warp to asynchronous copies without removing its threads from the computation. The row
+    /// assignments of the kernel decide whether that warp also computes.
+    pub(crate) fn with_copy_warp(mut self) -> Self {
+        self.copy_warp = true;
+        self
+    }
+
+    /// Adds a warpgroup that only stores the output of the preceding program.
+    pub(crate) fn with_store_warpgroup(mut self) -> Self {
+        self.threads += 128;
+        self
+    }
+
+    /// Moves the matrix warp and the copy warp to the ranges in `layout`, if it assigns them. A schedule with a layout
+    /// assigns its computation itself.
+    pub(crate) fn with_layout(mut self, layout: &WarpLayout) -> Self {
+        let threads = |role| layout.threads(role).map(|range| range.start as u32..range.end as u32);
+        if let Some(matrix) = threads(WarpRole::Matrix) {
+            self.tensor_issuer = matrix.start;
+        }
+        if let Some(copies) = threads(WarpRole::Copy) {
+            self.copies = copies;
+            self.copy_warp = true;
+        }
+        self
+    }
+
+    /// Returns the number of threads in the block.
+    pub(crate) fn threads(&self) -> u32 {
+        self.threads
+    }
+
+    /// Returns the owner of the running sums.
+    pub(crate) fn accumulator(&self) -> AccumulatorStorage {
+        self.accumulator
+    }
+
+    /// Returns the threads that compute array elements, store the initial sums and load the results.
+    pub(crate) fn computation(&self) -> Range<u32> {
+        self.computation.clone()
+    }
+
+    /// Returns whether some threads of the block take no part in the computation.
+    pub(crate) fn limits_computation(&self) -> bool {
+        self.computation.len() < self.threads as usize
+    }
+
+    /// Returns whether a separate warp issues the products.
+    pub(crate) fn has_matrix_warp(&self) -> bool {
+        self.matrix_warp
+    }
+
+    /// Returns the threads that must issue a product together. They also commit it and wait for its completion.
+    pub(crate) fn issuers(&self) -> Range<u32> {
+        match self.accumulator {
+            AccumulatorStorage::TensorMemory => self.tensor_issuer..self.tensor_issuer + 1,
+            AccumulatorStorage::Registers => self.computation(),
+        }
+    }
+
+    /// Returns the warp that issues the copies of a product ring.
+    pub(crate) fn copies(&self) -> Range<u32> {
+        self.copies.clone()
+    }
+
+    /// Returns the threads that issue an ordinary asynchronous copy with `count` producers. These are the last ones of
+    /// the block unless some of its threads take no part in the computation or one warp issues all copies.
+    pub(crate) fn copy_threads(&self, count: u32) -> Range<u32> {
+        if self.copy_warp || self.limits_computation() { self.copies() } else { self.threads - count..self.threads }
+    }
+
+    /// Returns the thread that owns the transaction barriers of a copy pipeline and issues its bulk copies. This is
+    /// thread zero in a block without a copy warp.
+    pub(crate) fn copy_issuer(&self) -> u32 {
+        if self.copy_warp { self.copies.start } else { 0 }
+    }
+
+    /// Returns the number of arrivals that complete one phase of `barrier`. The bytes of asynchronous copies count
+    /// separately.
+    ///
+    /// All row warps publish the initial sums, and each row group publishes its own rows. The tensor cores signal the
+    /// completion of a product once for the whole block. Products with sums in registers complete in each warp.
+    pub(crate) fn arrivals(&self, barrier: ProductBarrier) -> usize {
+        match (barrier, self.accumulator) {
+            (ProductBarrier::Initial, _) => self.rows.len() / 32,
+            (ProductBarrier::Rows, _)
+            | (ProductBarrier::Projection | ProductBarrier::Release, AccumulatorStorage::Registers) => {
+                self.computation.len() / 32
+            }
+            (ProductBarrier::Input, _)
+            | (ProductBarrier::Projection | ProductBarrier::Release, AccumulatorStorage::TensorMemory) => 1,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
 
+    use super::ProductBarrier::{Initial, Input, Projection, Release, Rows};
     use super::*;
 
     /// Requests different budgets for two complete warpgroups.
@@ -694,5 +881,83 @@ mod tests {
         assert!(layout(104, &requests).is_err());
         requests[11] = 25;
         assert!(layout(128, &requests).is_err());
+    }
+
+    #[test]
+    fn test_product_roles_tensor_memory() {
+        let arrivals =
+            |roles: &ProductRoles| [Initial, Input, Projection, Rows, Release].map(|barrier| roles.arrivals(barrier));
+
+        // The computation warps of an ordinary block also issue the products and the copies.
+        let shared = ProductRoles::shared(AccumulatorStorage::TensorMemory, 128);
+        assert_eq!((shared.threads(), shared.computation()), (128, 0..128));
+        assert_eq!((shared.issuers(), shared.copies(), shared.copy_issuer()), (0..1, 96..128, 0));
+        assert!(!shared.limits_computation() && !shared.has_matrix_warp());
+
+        assert_eq!((shared.copy_threads(64), shared.copy_threads(128)), (64..128, 0..128));
+
+        let copy_warp = shared.clone().with_copy_warp();
+        assert_eq!((copy_warp.copies(), copy_warp.copy_issuer()), (96..128, 96));
+        assert_eq!(copy_warp.copy_threads(64), 96..128);
+        assert!(!copy_warp.limits_computation());
+
+        // The warpgroup of a deferred store takes no part in the products or their copies.
+        let deferred = shared.with_store_warpgroup();
+        assert_eq!((deferred.threads(), deferred.computation()), (256, 0..128));
+        assert_eq!((deferred.issuers(), deferred.copies(), deferred.copy_issuer()), (0..1, 96..128, 0));
+        assert_eq!((deferred.copy_threads(64), deferred.copy_threads(256)), (96..128, 96..128));
+        assert!(deferred.limits_computation() && !deferred.has_matrix_warp());
+
+        let specialized = ProductRoles::separate(AccumulatorStorage::TensorMemory, 128);
+        assert_eq!((specialized.threads(), specialized.computation()), (192, 0..128));
+        assert_eq!((specialized.issuers(), specialized.copies()), (128..129, 160..192));
+        assert_eq!(specialized.copy_issuer(), 160);
+        assert!(specialized.has_matrix_warp());
+        assert_eq!(arrivals(&specialized), [4, 1, 1, 4, 1]);
+
+        // Both row groups publish the initial sums, but each one publishes its own rows.
+        let paired = ProductRoles::separate(AccumulatorStorage::TensorMemory, 256);
+        assert_eq!((paired.threads(), paired.computation()), (320, 0..128));
+        assert_eq!((paired.issuers(), paired.copies()), (256..257, 288..320));
+        assert_eq!(arrivals(&paired), [8, 1, 1, 4, 1]);
+    }
+
+    #[test]
+    fn test_product_roles_registers() {
+        // A warpgroup or independent warps hold the sums, so they issue the products and release the inputs themselves.
+        for rows in [32, 64, 128, 160, 256] {
+            let roles = ProductRoles::separate(AccumulatorStorage::Registers, rows);
+            let warps = rows as usize / 32;
+            assert_eq!((roles.threads(), roles.computation(), roles.issuers()), (rows + 32, 0..rows, 0..rows));
+            assert_eq!((roles.copies(), roles.copy_issuer()), (rows..rows + 32, rows));
+            assert!(roles.limits_computation() && !roles.has_matrix_warp());
+            assert_eq!(
+                [Initial, Input, Projection, Rows, Release].map(|barrier| roles.arrivals(barrier)),
+                [warps, 1, warps, warps, warps],
+            );
+        }
+
+        let shared = ProductRoles::shared(AccumulatorStorage::Registers, 128);
+        assert_eq!((shared.issuers(), shared.copies(), shared.copy_issuer()), (0..128, 96..128, 0));
+    }
+
+    #[test]
+    fn test_product_roles_with_layout() {
+        let layout = WarpLayout::new(|roles| {
+            roles.assign(WarpRole::Rows, 0..4)?;
+            roles.assign(WarpRole::Copy, 4..5)?;
+            roles.assign(WarpRole::Matrix, 5..6)
+        })
+        .unwrap();
+        let roles = ProductRoles::separate(AccumulatorStorage::TensorMemory, 128).with_layout(&layout);
+        assert_eq!((roles.computation(), roles.issuers()), (0..128, 160..161));
+        assert_eq!((roles.copies(), roles.copy_issuer()), (128..160, 128));
+        assert!(roles.has_matrix_warp());
+
+        // The roles of a schedule that assigns its computation itself still name the warps that serve it.
+        let roles = ProductRoles::shared(AccumulatorStorage::TensorMemory, 192).with_layout(&layout);
+        assert_eq!((roles.computation(), roles.issuers(), roles.copies()), (0..192, 160..161, 128..160));
+        assert_eq!(roles.copy_issuer(), 128);
+        assert!(!roles.has_matrix_warp());
     }
 }

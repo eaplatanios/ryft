@@ -6,8 +6,11 @@
 //! [`ScaleByParameterBlockRms`] also use parameter size but retain differences in update magnitudes. To remove the mean
 //! within each row of a gradient matrix, use [`Centralize`].
 
+use indexmap::IndexMap;
+
 use ryft_core::{
-    Add, And, Compare, DataType, Div, FillLike, Mul, ParameterError, Parameterized, ReductionKind, Select, Sqrt,
+    Add, And, ArrayType, Compare, DataType, Div, FillLike, Mul, ParameterError, Parameterized, ReductionKind, Select,
+    Sqrt,
 };
 
 use crate::{
@@ -411,7 +414,7 @@ impl<P: OptimizerValue> Optimizer<P> for NormalizeByUpdateNorm {
 
         validate_parameters(&gradients, parameters)?;
 
-        let Some((scale, norm)) = scaled_global_norm(&gradients)? else {
+        let Some((scale, norm)) = scaled_global_norm(&gradients, &[])? else {
             return Ok((gradients, state));
         };
 
@@ -503,7 +506,7 @@ pub fn global_norm<P: OptimizerValue, S: Parameterized<P>>(values: &S) -> Result
     for (path, value) in values.named_parameters() {
         validate_real(format_args!("the input at `{path}`"), value, ValidationSource::Input)?;
     }
-    let Some((scale, norm)) = scaled_global_norm(values)? else { return Ok(None) };
+    let Some((scale, norm)) = scaled_global_norm(values, &[])? else { return Ok(None) };
     Ok(Some(Mul::mul(&scale, &norm)?))
 }
 
@@ -520,11 +523,13 @@ pub(crate) fn global_squared_norm<P: OptimizerValue, S: Parameterized<P>>(
 }
 
 /// Returns a common scale and the L2 norm of the arrays after division by that scale, or [`None`] for an empty
-/// structure. Keeping the factors separate lets callers normalize finite updates even when their norm would overflow.
+/// structure. The factors are shared over `mesh_axes`. Keeping them separate lets callers normalize finite updates
+/// even when their norm would overflow.
 pub(super) fn scaled_global_norm<P: OptimizerValue, S: Parameterized<P>>(
     arrays: &S,
+    mesh_axes: &[String],
 ) -> Result<Option<(P, P)>, OptimizerError> {
-    let Some((scale, squared_norm)) = scaled_global_squared_norm(arrays)? else { return Ok(None) };
+    let Some((scale, squared_norm)) = scaled_global_squared_norm(arrays, mesh_axes)? else { return Ok(None) };
     Ok(Some((scale, safe_sqrt(&squared_norm)?)))
 }
 
@@ -532,6 +537,7 @@ pub(super) fn scaled_global_norm<P: OptimizerValue, S: Parameterized<P>>(
 /// squaring for rules that use the squared norm directly.
 pub(super) fn scaled_global_squared_norm<P: OptimizerValue, S: Parameterized<P>>(
     arrays: &S,
+    mesh_axes: &[String],
 ) -> Result<Option<(P, P)>, OptimizerError> {
     let mut count = 0;
     let mut maximum: Option<P> = None;
@@ -544,10 +550,56 @@ pub(super) fn scaled_global_squared_norm<P: OptimizerValue, S: Parameterized<P>>
             Some(maximum) => maximum.maximum(&magnitude)?,
         });
     }
-    let Some(maximum) = maximum else { return Ok(None) };
+
+    let Some(mut maximum) = maximum else { return Ok(None) };
+    for axis in mesh_axes {
+        // Maxima can include replicas. Make the implicit parallel_vary of parallel_reduce explicit for an
+        // invariant maximum so we can detect unchecked axes, where even partitioned inputs look replicated.
+        if !varies_along(&maximum.r#type(), axis) {
+            maximum = maximum.parallel_vary(axis)?;
+            if !varies_along(&maximum.r#type(), axis) {
+                return Err(OptimizerError::InvalidConfiguration {
+                    message: format!("global norm requires manual variation checking on mesh axis `{axis}`"),
+                });
+            }
+        }
+        maximum = maximum.parallel_reduce(ReductionKind::Max, axis)?;
+    }
+
     let scale = norm_scale(&maximum)?;
-    let squared_norm = sum_of_squares(&mut arrays.parameters(), count, scale.r#type().data_type(), Some(&scale))?;
-    Ok(Some((scale, squared_norm)))
+    let statistic_type = scale.r#type().data_type();
+    if mesh_axes.is_empty() {
+        let squared_norm = sum_of_squares(&mut arrays.parameters(), count, statistic_type, Some(&scale))?;
+        return Ok(Some((scale, squared_norm)));
+    }
+
+    // Group before adding. Adding a replica to a varying scalar would make the sum vary, so a subsequent
+    // collective would count that replica once per device. Arrays with the same partitions share collectives.
+    let mut groups = IndexMap::<Vec<&str>, Vec<&P>>::new();
+    for array in arrays.parameters() {
+        let array_type = array.r#type();
+        let axes = mesh_axes.iter().map(String::as_str).filter(|axis| varies_along(&array_type, axis)).collect();
+        groups.entry(axes).or_default().push(array);
+    }
+
+    let mut total = None;
+    for (axes, group) in groups {
+        let count = group.len();
+        let mut sum = sum_of_squares(&mut group.into_iter(), count, statistic_type, Some(&scale))?;
+        for axis in axes {
+            sum = sum.parallel_reduce(ReductionKind::Sum, axis)?;
+        }
+        total = Some(match total {
+            None => sum,
+            Some(previous) => Add::add(&previous, &sum)?,
+        });
+    }
+    Ok(total.map(|sum| (scale, sum)))
+}
+
+/// Returns whether the local array can differ across devices along this manual mesh axis.
+fn varies_along(array_type: &ArrayType, axis: &str) -> bool {
+    array_type.sharding().is_some_and(|sharding| sharding.varying_manual_axes().contains(axis))
 }
 
 /// Sums the squares of the next `count` arrays, dividing each element by `scale` before squaring if present.

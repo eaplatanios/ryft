@@ -9,6 +9,13 @@
 //! reusing the second half of its slot for packed update inputs. The first publication joins the sum correction with
 //! the prefix of those inputs. Only the tail publication allows the remaining native matrix instructions to issue.
 //!
+//! Row warps that evaluate no mask add their row sums behind both publications, where the sums no longer delay a
+//! product. This covers rows without a mask and the path of a masked row whose warp has proven that no column is
+//! masked. The other path and rows whose mask has no provable bounds add each fragment before its publication. Warps
+//! with delayed sums first wait for their own tail publication. The wait orders no memory access and only ends once all
+//! row warps of the group have arrived, but it keeps the assembler from moving the sums ahead of the stores. The next
+//! generation cannot complete before the wait ends, because it needs an arrival from each waiting warp.
+//!
 //! With independent progress, rows acquire the preceding output before replacing their scalars. This also orders the
 //! final sum read before the next initialization through the scale publication. Correction acquires the preceding store
 //! before reusing an output panel. With separate releases each panel can be reused after its own shared read. The store
@@ -24,8 +31,8 @@ use ryft_mlir::dialects::arith::{FloatingPointComparisonPredicate, IntegerCompar
 use ryft_mlir::dialects::builtin::VectorTypeDimension;
 use ryft_mlir::dialects::nvvm::{Tcgen05FenceKind, Tcgen05LdStShape, Tcgen05WaitKind};
 use ryft_mlir::dialects::vector::{BitCastArguments, ShuffleArguments};
-use ryft_mlir::dialects::{arith, llvm, nvvm, vector};
-use ryft_mlir::{Block, DetachedBlock, Type, Value};
+use ryft_mlir::dialects::{arith, llvm, nvvm, scf, vector};
+use ryft_mlir::{Block, DetachedBlock, Operation, Type, TypeRef, UnknownLocationRef, Value};
 
 use super::{ProductLoop, ProductPipeline, ProductRun, SingleBlockOrder};
 use crate::kernels::gpu::Error;
@@ -34,7 +41,7 @@ use crate::kernels::gpu::lowering::epilogue::{Epilogue, Normalization};
 use crate::kernels::gpu::lowering::module::element_type;
 use crate::kernels::gpu::lowering::paired_ring::{Invariant, PairedRing, PairedRingRun};
 use crate::kernels::gpu::lowering::pipeline::{MATRIX_ALIGNMENT, MatrixCopy};
-use crate::kernels::gpu::lowering::rows::SumSeed;
+use crate::kernels::gpu::lowering::rows::{RowStep, SumSeed};
 use crate::kernels::gpu::lowering::stores::PairedStore;
 use crate::kernels::gpu::lowering::tiles::TileLayout;
 use crate::kernels::gpu::lowering::tmem::{Accumulate, ProductInput};
@@ -450,7 +457,7 @@ impl Trace {
     /// The projection between two updates retires all reads of the packed input and all writes to the sum. A row waits
     /// for this completion before replacing the scale or any packed word. The first update has no predecessor. For the
     /// last one another commit replaces the following projection. The final statistics and staged outputs each have a
-    /// single use.
+    /// single use. If `delayed` is true, the rows wait for their own tail before they add the delayed sums.
     fn expected(
         prefix: usize,
         width: usize,
@@ -458,6 +465,7 @@ impl Trace {
         progress: bool,
         initialize: bool,
         release_panels: bool,
+        delayed: bool,
     ) -> Self {
         let first = RangeKey(0, prefix);
         let last = RangeKey(prefix, width);
@@ -527,13 +535,19 @@ impl Trace {
             Site::Publish(Signal::Ready, 0),
             Site::Write(last),
             Site::Publish(Signal::Tail, 0),
-            Site::Publish(Signal::Divisor, 0),
         ]);
+
+        if delayed {
+            rows.push(Site::Wait(Signal::Tail, 0));
+        }
+
+        rows.push(Site::Publish(Signal::Divisor, 0));
 
         Self { matrix, rows, correction, store }
     }
 
-    /// Checks each emitted role against the required order of publications and waits.
+    /// Checks each emitted role against the required order of publications and waits. The wait for the tail in the rows
+    /// is optional, but it must directly follow the publication of the tail.
     fn verify(
         &self,
         prefix: usize,
@@ -543,8 +557,9 @@ impl Trace {
         initialize: bool,
         release_panels: bool,
     ) -> Result<(), Error> {
+        let delayed = self.rows.contains(&Site::Wait(Signal::Tail, 0));
         if release_panels && !progress
-            || *self != Self::expected(prefix, width, groups, progress, initialize, release_panels)
+            || *self != Self::expected(prefix, width, groups, progress, initialize, release_panels, delayed)
         {
             return Err(Error::Invalid {
                 message: "paired projections, correction, fragment publications or output ownership do not match"
@@ -1058,7 +1073,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let projection = this.load_projection(block, tile, pair.width())?;
             events.sites.push(Site::LoadProjection);
             let projected = body.instructions()[pair.first().unwrap().index()].outputs()[0];
-            let index = this.product_index(block, run, iteration)?;
+            let index = this.product_index(block, run.start, iteration)?;
             let index = append(block, arith::index_castui(index, counter_type, this.location)?)?;
             let mut inputs = vec![(projected, projection), (counter, index)];
             for (&atom, capture) in body.input_ids().iter().zip(&run.captures) {
@@ -1076,27 +1091,62 @@ impl<'c, 't> Lowering<'c, 't> {
                 inputs.push((body.input_ids()[position], value));
             }
 
-            this.fragment_rows(block, body, &step.rows, &inputs, plan.prefix, plan.seed, |block, scale, first, data| {
-                if let Some(scale) = scale {
-                    block.append_operation(llvm::store(scale, factor, Some(4), false, this.location)?)?;
-                    if plan.pair_row_warps {
-                        return this.paired_scale(block, events, Site::Publish(Signal::Scale, 0));
+            let emit = |block: &mut DetachedBlock<'c, 't>, events: &mut Handoffs<'_, 'c, 't>, proven: bool| {
+                this.fragment_rows(block, body, &step.rows, &inputs, plan.prefix, plan.seed, proven, |block, event| {
+                    match event {
+                        RowStep::Factor(scale) => {
+                            block.append_operation(llvm::store(scale, factor, Some(4), false, this.location)?)?;
+                            if plan.pair_row_warps {
+                                this.paired_scale(block, events, Site::Publish(Signal::Scale, 0))
+                            } else {
+                                this.publish_paired(block, events, Signal::Scale, 0)
+                            }
+                        }
+                        RowStep::Fragment { first, elements } => {
+                            for (part, elements) in elements.as_chunks::<32>().0.iter().enumerate() {
+                                let vector = this.register_vector(block, elements, DataType::BF16)?;
+                                let cast = BitCastArguments { source: vector, result_type: this.tmem_words(16)? };
+                                let packed = append(block, vector::bit_cast(cast, this.location)?)?;
+                                this.tmem_store_vector(block, tile, (pair.width() + first) / 2 + part * 16, packed)?;
+                            }
+
+                            events.sites.push(Site::Write(RangeKey(first, first + elements.len())));
+                            let signal = if first == 0 { Signal::Ready } else { Signal::Tail };
+                            this.publish_paired(block, events, signal, 0)
+                        }
+                        RowStep::Published => this.wait_paired(block, events, Signal::Tail, 0),
                     }
+                })
+            };
 
-                    return this.publish_paired(block, events, Signal::Scale, 0);
-                }
+            let Some(proof) = this.prove_fragment_rows(block, body, &step.rows, &inputs)? else {
+                return emit(block, events, false);
+            };
 
-                for (part, elements) in data.as_chunks::<32>().0.iter().enumerate() {
-                    let vector = this.register_vector(block, elements, DataType::BF16)?;
-                    let cast = BitCastArguments { source: vector, result_type: this.tmem_words(16)? };
-                    let packed = append(block, vector::bit_cast(cast, this.location)?)?;
-                    this.tmem_store_vector(block, tile, (pair.width() + first) / 2 + part * 16, packed)?;
-                }
+            // Each path holds the complete iteration, so the path without a mask has no branch between its loads and
+            // its publications. Both must have the same handoffs, except that only the path without a mask can delay
+            // its sums and wait for the tail. The trace records the handoffs of that path.
+            let start = events.sites.len();
+            let mut direct = this.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
+            let results = emit(&mut direct, events, true)?;
+            let types = results.iter().map(|result| result.r#type()).collect::<Result<Vec<_>, _>>()?;
+            direct.append_operation(scf::r#yield(&results, this.location)?)?;
+            let sites = events.sites.split_off(start);
 
-                events.sites.push(Site::Write(RangeKey(first, first + data.len())));
-                let signal = if first == 0 { Signal::Ready } else { Signal::Tail };
-                this.publish_paired(block, events, signal, 0)
-            })
+            let mut fallback = this.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
+            let results = emit(&mut fallback, events, false)?;
+            fallback.append_operation(scf::r#yield(&results, this.location)?)?;
+            let shared = sites.iter().filter(|&&site| site != Site::Wait(Signal::Tail, 0));
+            if !events.sites[start..].iter().eq(shared) {
+                return Err(Error::Invalid { message: "the two paths of a masked row have different handoffs".into() });
+            }
+
+            events.sites.truncate(start);
+            events.sites.extend(sites);
+
+            let (direct, fallback) = (direct.try_into()?, fallback.try_into()?);
+            let branch = block.append_operation(scf::r#if(proof, &types, direct, Some(fallback), this.location)?)?;
+            (0..types.len()).map(|index| Ok(branch.result(index)?.as_ref())).collect()
         })?;
 
         let denominator = state[plan.normalization.divisor()];
@@ -1104,7 +1154,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.publish_paired(block, events, Signal::Divisor, 0)?;
         state.push(append(block, arith::index_castui(upper, counter_type, self.location)?)?);
         let rows = self.final_rows(block, &pipeline.epilogue, &state)?;
-        self.store_statistics(block, &pipeline.epilogue, &rows, values, None)
+        self.store_statistics(block, &pipeline.epilogue, self.thread, &rows, values, None)
     }
 
     /// Correction owns both sums while the corresponding update is pending. All threads of a warp enter each tensor
@@ -1270,7 +1320,7 @@ mod tests {
     fn test_trace_verify_initial_prefix() {
         for progress in [false, true] {
             for groups in [1, 2] {
-                let mut trace = Trace::expected(96, 128, groups, progress, true, false);
+                let mut trace = Trace::expected(96, 128, groups, progress, true, false, true);
                 trace.verify(96, 128, groups, progress, true, false).unwrap();
                 assert!(trace.verify(96, 128, groups, progress, false, false).is_err());
                 assert!(!trace.correction.iter().any(|site| matches!(site, Site::Initialize(_))));
@@ -1283,11 +1333,11 @@ mod tests {
     #[test]
     fn test_trace_verify_independent_progress() {
         for groups in [1, 2] {
-            let mut trace = Trace::expected(32, 128, groups, true, false, false);
+            let mut trace = Trace::expected(32, 128, groups, true, false, false, true);
             trace.verify(32, 128, groups, true, false, false).unwrap();
             assert!(trace.verify(32, 128, groups, false, false, false).is_err());
             assert!(
-                Trace::expected(32, 128, groups, false, false, false)
+                Trace::expected(32, 128, groups, false, false, false, true)
                     .verify(32, 128, groups, true, false, false)
                     .is_err()
             );
@@ -1315,7 +1365,7 @@ mod tests {
     #[test]
     fn test_trace_verify_output_panel_releases() {
         for groups in [1, 2] {
-            let mut trace = Trace::expected(32, 128, groups, true, false, true);
+            let mut trace = Trace::expected(32, 128, groups, true, false, true, true);
             trace.verify(32, 128, groups, true, false, true).unwrap();
             assert!(trace.verify(32, 128, groups, false, false, true).is_err());
             assert!(trace.verify(32, 128, groups, true, false, false).is_err());
@@ -1349,13 +1399,21 @@ mod tests {
     #[test]
     fn test_trace_verify() {
         for (prefix, width, groups) in [(32, 64, 1), (32, 128, 2), (64, 128, 1), (96, 128, 2)] {
-            let mut trace = Trace::expected(prefix, width, groups, false, false, false);
+            // Rows without delayed sums do not wait for their tail.
+            let trace = Trace::expected(prefix, width, groups, false, false, false, false);
+            assert!(!trace.rows.contains(&Site::Wait(Signal::Tail, 0)));
+            trace.verify(prefix, width, groups, false, false, false).unwrap();
+            let mut trace = Trace::expected(prefix, width, groups, false, false, false, true);
             trace.verify(prefix, width, groups, false, false, false).unwrap();
             assert!(trace.verify(prefix / 2, width, groups, false, false, false).is_err());
             // A ready sum alone cannot release the matrix issuer while the prefix is being written.
             trace.rows.swap(3, 4);
             assert!(trace.verify(prefix, width, groups, false, false, false).is_err());
             trace.rows.swap(3, 4);
+            // The wait for the tail may not precede its own publication, which would never complete it.
+            trace.rows.swap(6, 7);
+            assert!(trace.verify(prefix, width, groups, false, false, false).is_err());
+            trace.rows.swap(6, 7);
             // The issuer must consume the tail before committing a complete sum.
             trace.matrix.swap(groups + 2, groups + 3);
             assert!(trace.verify(prefix, width, groups, false, false, false).is_err());

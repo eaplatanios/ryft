@@ -207,6 +207,13 @@ updates from one stage to the next. This program limits the length of the gradie
 [`ClipByGlobalNorm`](../api/ryft_optimizers/transformations/clipping/struct.ClipByGlobalNorm.html) before a plain
 gradient descent step with [`Sgd`](../api/ryft_optimizers/optimizers/sgd/struct.Sgd.html).
 
+Inside `shard_map`, each device clips its local gradients by default. If the model is sharded along `model`, use
+[`ClipByGlobalNorm::new(1.0)?.with_mesh_axes(["model"])?`][mesh-clipping] to share one clipping factor. Enable
+manual variation checking so that replicated gradients count once and disjoint shards contribute to the same norm.
+Sum partial gradients from different data batches before clipping.
+
+[mesh-clipping]: ../api/ryft_optimizers/transformations/clipping/struct.ClipByGlobalNorm.html#method.with_mesh_axes
+
 <details>
 <summary>Complete Reference Program for Clipping Before Gradient Descent</summary>
 

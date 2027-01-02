@@ -1,6 +1,8 @@
 //! Kernel that adds the cotangents of the queries, keys and values to the accumulators.
 //!
-//! It started from FlashAttention-4. The last section of `main` describes how to change it.
+//! This schedule adapts FlashAttention-4. See the [guide to changing the kernel][changes].
+//!
+//! [changes]: https://platanios.ai/ryft/kernels/flash-attention-4.html#changing-the-kernel
 //!
 //! # Work of a Cluster
 //!
@@ -116,16 +118,24 @@ use std::array::from_fn;
 use std::f32::consts::LOG2_E;
 use std::ops::Sub;
 
-use ryft::cuda::kernels::ptx::{
-    Axis, BF16, Coordinate, Cursor, Error, KernelBuilder, KernelSignature, LeftMatrix, MatrixOrder, MatrixProduct,
-    NamedBarrier, Pair, Pointer, PointerParameter, Predicate, Program, Rounding, Shared, SharedMatrix,
-    SharedMatrixLayout, SpecialRegister, Subnormals, TensorColumns, TensorCoreGroup, TensorFence, TensorMapParameter,
-    TensorMemory, TransactionBarrier, Value, WarpLayout,
+use crate::kernels::ptx::attention::postprocess::TileOrder;
+use crate::kernels::ptx::attention::workload::{
+    Array, Arrays, CHANNELS, Mask, TILE_ROWS, TILE_VALUES, Tiles, Workload,
 };
-use ryft::cuda::{CudaKernelArgument, CudaKernelLauncher, CudaTensorMapSwizzle};
-
-use super::postprocess::TileOrder;
-use super::workload::{Array, Arrays, CHANNELS, Mask, TILE_ROWS, TILE_VALUES, Tiles, Workload};
+use crate::kernels::ptx::builder::KernelBuilder;
+use crate::kernels::ptx::errors::Error;
+use crate::kernels::ptx::instructions::registers::{Axis, SpecialRegister};
+use crate::kernels::ptx::instructions::synchronization::NamedBarrier;
+use crate::kernels::ptx::instructions::tensor_cores::{TensorCoreGroup, TensorFence};
+use crate::kernels::ptx::instructions::transaction_barriers::{Cursor, TransactionBarrier};
+use crate::kernels::ptx::matrix_products::{LeftMatrix, MatrixOrder, MatrixProduct, SharedMatrix, SharedMatrixLayout};
+use crate::kernels::ptx::programs::Program;
+use crate::kernels::ptx::roles::WarpLayout;
+use crate::kernels::ptx::signatures::{KernelSignature, PointerParameter, TensorMapParameter};
+use crate::kernels::ptx::tensor_memory::{TensorColumns, TensorMemory};
+use crate::kernels::ptx::types::{BF16, Pair, Rounding, Shared, Subnormals};
+use crate::kernels::ptx::values::{Coordinate, Pointer, Predicate, Value};
+use crate::{CudaKernelArgument, CudaKernelLauncher, CudaTensorMapSwizzle, Error as CudaError};
 
 /// Key rows of one cluster.
 pub(super) const CLUSTER_KEYS: u32 = 2 * TILE_ROWS;
@@ -167,7 +177,7 @@ pub(super) fn arguments<'o>(
     workload: &Workload,
     launcher: &CudaKernelLauncher,
     arrays: &Arrays<'o>,
-) -> Result<Vec<CudaKernelArgument<'o>>, ryft::cuda::Error> {
+) -> Result<Vec<CudaKernelArgument<'o>>, CudaError> {
     let pack_factor = workload.pack_factor();
     let maps = [
         (Array::Query, workload.query_map(pack_factor, BLOCK_QUERIES)),
@@ -1181,8 +1191,8 @@ impl<'k, F: BackwardFormulas> Schedule<'k, '_, F> {
         ]);
         self.multiply(Product::QueryCotangent, later);
 
-        // Nobody waits for the last release of the score cotangents, but the verifier asks for one in each visit. If
-        // it arrived after the end of a block, it would write to shared memory that may belong to the next block.
+        // Nobody waits for the last release of the score cotangents, but the verifier asks for one in each visit.
+        // If it arrived after the end of a block, it would write to shared memory that may belong to the next block.
         // FlashAttention-4 has the same arrival. It is accepted here because the same products also complete the query
         // cotangent, which each block still has to add to global memory before it ends. PTX does not promise this
         // order.
@@ -1444,11 +1454,9 @@ impl<'k, F: BackwardFormulas> Schedule<'k, '_, F> {
         visit: Value<'k, u32>,
         scores: [[Value<'k, f32>; 32]; 2],
     ) -> [[Value<'k, f32>; 32]; 2] {
-        let first = self.formulas.first_visible_row(ScorePosition {
-            key_tile: self.cluster,
-            key_row: self.rank * TILE_ROWS + key,
-            query_tile: query_tile(self.workload, self.cluster, visit),
-        });
+        let key_row = self.rank * TILE_ROWS + key;
+        let query_tile = query_tile(self.workload, self.cluster, visit);
+        let first = self.formulas.first_visible_row(ScorePosition::new(self.cluster, key_row, query_tile));
 
         // Bit `i` of a word tells whether row `i` of the group in that half is visible. The two halves are 64 rows
         // apart, so counting the first visible row in the 64 values of the thread skips the rows of the other group.
@@ -1667,12 +1675,10 @@ fn round<'k>(values: [Value<'k, Pair<f32>>; 16]) -> [Value<'k, Pair<BF16>>; 16] 
 pub(super) mod tests {
     use std::collections::HashSet;
 
-    use ryft::cuda::kernels::ptx::Target;
-
-    use crate::benchmark::synthetic;
-    use crate::graph::Kernel;
-    use crate::tests::{float_bytes, launch, widen};
-    use crate::workload::{HEADS_PER_GROUP, ProductMemory};
+    use crate::kernels::ptx::attention::graph::Kernel;
+    use crate::kernels::ptx::attention::tests::{float_bytes, launch, synthetic, widen};
+    use crate::kernels::ptx::attention::workload::{HEADS_PER_GROUP, ProductMemory};
+    use crate::kernels::ptx::targets::Target;
 
     use super::*;
 
@@ -1706,6 +1712,7 @@ pub(super) mod tests {
             ProductMemory::TensorMemory => [Array::QueryAccumulator, Array::KeyAccumulator, Array::ValueAccumulator],
             ProductMemory::Registers => [Array::QueryAccumulator, Array::KeyCotangent, Array::ValueCotangent],
         };
+
         let mut inputs = arrays.into_iter().zip(inputs).collect::<Vec<_>>();
         inputs.push((Array::RowNormalizer, float_bytes(normalizers)));
         inputs.push((Array::RowSum, float_bytes(row_sums)));
@@ -1728,6 +1735,7 @@ pub(super) mod tests {
             (TileOrder::Block, workload.key_value_heads() as usize, 1),
             (TileOrder::Block, workload.key_value_heads() as usize, 1),
         ];
+
         from_fn(|index| {
             if is_rounded(results[index]) {
                 return (results[index], widen(&accumulators[index]).into_iter().map(|value| value as f32).collect());
@@ -1742,6 +1750,7 @@ pub(super) mod tests {
                 let offset = order.row_offset(packed as u32 % 128) + order.column_offset(channel as u32);
                 f32::from_le_bytes(accumulator[tile * TILE_VALUES as usize + offset as usize])
             });
+
             (results[index], values.collect())
         })
     }
@@ -1772,6 +1781,7 @@ pub(super) mod tests {
                     let product = dot(query, row(&keys, key_value_heads, key, key_value_head));
                     (product, dot(cotangent, row(&values, key_value_heads, key, key_value_head)))
                 });
+
                 let visible = visible.collect::<Vec<_>>();
                 let maximum = visible.iter().map(|(score, _)| *score).fold(f64::NEG_INFINITY, f64::max);
                 let sum = visible.iter().map(|(score, _)| (score - maximum).exp()).sum::<f64>();
@@ -1799,6 +1809,7 @@ pub(super) mod tests {
                             (key_start, score_cotangent, score_bound, query[channel]),
                             (key_start, *probability, probability_bound, cotangent[channel]),
                         ];
+
                         for (array, (start, factor, bound, operand)) in expected.iter_mut().zip(updates) {
                             let [value, error] = &mut array[start + channel];
                             *value += factor * operand;
@@ -1840,6 +1851,7 @@ pub(super) mod tests {
             let bytes = synthetic(workload.size_bytes(array) / 2, seed);
             bytes.as_chunks::<2>().0.iter().map(|[low, _]| f32::from(low % 3) - 1.0).collect::<Vec<_>>()
         };
+
         let [mut queries, mut keys] = [digits(Array::Query, 1), digits(Array::Key, 2)];
         queries.iter_mut().skip(1).step_by(2).for_each(|value| *value = 0.0);
         keys.iter_mut().step_by(2).for_each(|value| *value = 0.0);
@@ -1847,10 +1859,12 @@ pub(super) mod tests {
             queries.iter_mut().step_by(128).for_each(|value| *value = 1.0);
             keys.chunks_mut(37 * key_value_heads * 128).for_each(|keys| keys[0] = f32::NEG_INFINITY);
         }
+
         let inputs = [queries, keys, digits(Array::Value, 3), digits(Array::OutputCotangent, 4)];
         let bytes = inputs.each_ref().map(|values| {
             values.iter().flat_map(|value| ((value.to_bits() >> 16) as u16).to_le_bytes()).collect::<Vec<_>>()
         });
+
         let [queries, keys, values, cotangents] = bytes.each_ref().map(|bytes| widen(bytes));
 
         // The kernel does not ask whether the probabilities of a row have the sum one. Here they are powers of two, and
@@ -1884,6 +1898,7 @@ pub(super) mod tests {
                 if hides_keys && *array == Array::QueryAccumulator && position.is_multiple_of(128) {
                     continue;
                 }
+
                 let expected = if is_rounded(*array) { round(*expected as f32) } else { *expected as f32 };
                 let is_equal = actual.to_bits() == expected.to_bits();
                 assert!(is_equal, "{actual} is not {expected} at position {position} of `{array:?}` for {workload:?}");
@@ -1932,6 +1947,7 @@ pub(super) mod tests {
             assert!(left.dimensions().contains(&contracted) && right.dimensions().contains(&contracted));
             ([left, right].map(|operand| operand.remaining(contracted)), product.accumulates())
         });
+
         assert_eq!(
             results,
             [
@@ -1979,6 +1995,7 @@ pub(super) mod tests {
                         assert_eq!(first_token < last_key, visit < masked_visits(&workload));
                     }
                 }
+
                 for cluster in 0..tokens / CLUSTER_KEYS {
                     for tile in 0..workload.rows() / TILE_ROWS {
                         let last_token = (tile * TILE_ROWS + TILE_ROWS - 1) / pack_factor;
@@ -2036,6 +2053,7 @@ pub(super) mod tests {
             [(0, 0), (0, 1), (3, 0), (3, 1)].map(|(tile, rank)| query_token(&workload, tile, rank)),
             [0, 32, 192, 224]
         );
+
         let workload = workload.with_pack_factor(1).unwrap();
         assert_eq!(
             [(0, 0), (0, 1), (3, 0), (3, 1)].map(|(tile, rank)| query_token(&workload, tile, rank)),
@@ -2053,6 +2071,7 @@ pub(super) mod tests {
                 tiles.extend([0, 1].map(|rank| key_accumulator_tile(&workload, cluster, head, rank)));
             }
         }
+
         assert_eq!(tiles, (0..128).collect::<Vec<_>>());
         assert_eq!(key_accumulator_tile(&workload, 3, 5, 1), key_accumulator_tile(&workload, 3, 4, 1));
 
@@ -2061,6 +2080,7 @@ pub(super) mod tests {
             assert_eq!(statistics_row(&workload, head, tile), 128 * query_accumulator_tile(&workload, head, tile));
             query_accumulator_tile(&workload, head, tile)
         });
+
         assert_eq!(tiles.collect::<Vec<_>>(), (0..512).collect::<Vec<_>>());
     }
 

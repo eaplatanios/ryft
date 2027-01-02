@@ -81,15 +81,22 @@
 
 use std::ops::Sub;
 
-use ryft::cuda::kernels::ptx::{
-    Axis, BF16, Coordinate, Cursor, Error, Global, KernelBuilder, KernelSignature, MatrixOrder, Pair, Pipeline,
-    Pointer, ProductSide, Program, RegisterMatrix, RegisterRows, Rounding, Shared, SharedMatrixLayout, SpecialRegister,
-    TensorTiles, TransactionBarrier, Value, WarpLayout,
-};
-use ryft::cuda::{CudaKernelArgument, CudaKernelLauncher, CudaTensorMapSwizzle};
-
-use super::forward::{FlashAttention, ForwardFormulas, RowPosition};
-use super::workload::{Array, Arrays, CHANNELS, HEADS_PER_GROUP, Workload};
+use crate::kernels::ptx::attention::forward::{FlashAttention, ForwardFormulas, RowPosition};
+use crate::kernels::ptx::attention::workload::{Array, Arrays, CHANNELS, HEADS_PER_GROUP, Workload};
+use crate::kernels::ptx::builder::KernelBuilder;
+use crate::kernels::ptx::errors::Error;
+use crate::kernels::ptx::instructions::bulk_copies::TensorTiles;
+use crate::kernels::ptx::instructions::registers::{Axis, SpecialRegister};
+use crate::kernels::ptx::instructions::transaction_barriers::{Cursor, TransactionBarrier};
+use crate::kernels::ptx::matrix_products::{MatrixOrder, SharedMatrixLayout};
+use crate::kernels::ptx::pipelines::Pipeline;
+use crate::kernels::ptx::programs::Program;
+use crate::kernels::ptx::register_matrices::{ProductSide, RegisterMatrix, RegisterRows};
+use crate::kernels::ptx::roles::WarpLayout;
+use crate::kernels::ptx::signatures::KernelSignature;
+use crate::kernels::ptx::types::{BF16, Global, Pair, Rounding, Shared};
+use crate::kernels::ptx::values::{Coordinate, Pointer, Value};
+use crate::{CudaKernelArgument, CudaKernelLauncher, CudaTensorMapSwizzle, Error as CudaError};
 
 /// Warps of a block.
 const WARPS: u32 = 8;
@@ -172,7 +179,7 @@ pub(super) fn arguments<'o>(
     workload: &Workload,
     launcher: &CudaKernelLauncher,
     arrays: &Arrays<'o>,
-) -> Result<Vec<CudaKernelArgument<'o>>, ryft::cuda::Error> {
+) -> Result<Vec<CudaKernelArgument<'o>>, CudaError> {
     let queries = workload.query_map(HEADS_PER_GROUP, ROWS);
     let keys = workload.key_value_map(KEYS);
     Ok(vec![
@@ -494,9 +501,10 @@ pub(super) fn round<'k>(matrix: &RegisterMatrix<'k, f32>) -> RegisterMatrix<'k, 
 pub(super) mod tests {
     use std::collections::HashSet;
 
-    use ryft::cuda::kernels::ptx::Target;
-
-    use crate::forward::tests::{LARGER, SpecialRows, UNCHANGED, check_program, check_special_scores};
+    use crate::kernels::ptx::attention::forward::tests::{
+        LARGER, SpecialRows, UNCHANGED, check_program, check_special_scores,
+    };
+    use crate::kernels::ptx::targets::Target;
 
     use super::*;
 
@@ -517,6 +525,7 @@ pub(super) mod tests {
             let letter = letters.iter().find(|(instruction, _)| line.contains(instruction)).map(|(_, letter)| *letter);
             order.extend(letter.filter(|letter| *letter == 'B' || !order.ends_with(*letter)));
         }
+
         order
     }
 

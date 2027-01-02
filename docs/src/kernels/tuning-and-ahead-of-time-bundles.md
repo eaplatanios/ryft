@@ -230,6 +230,9 @@ Three observations from attention kernels on one NVIDIA B200 suggest which sizes
 
 Use these observations to choose candidates. The best size can change with the device, the kernel or the compiler.
 
+With Mosaic GPU, [`native_regions`](../api/ryft_mosaic/kernels/gpu/struct.Compiler.html#method.native_regions) builds
+the candidates for several depths and each matrix instruction family. Pass its result to the search described below.
+
 ### Filtering and Measuring the Candidates
 
 The example multiplies two `BF16` matrices of shapes `[1024, 448]` and `[448, 1024]`. All five depths share the same

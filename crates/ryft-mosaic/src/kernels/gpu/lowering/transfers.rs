@@ -143,7 +143,7 @@ impl Plan {
 
         let capacity = descriptor_capacity(self.buffer_types.len())
             .saturating_sub(self.tensor_maps(kernel).count() + usize::from(reduction));
-        let gather = target.minimum_tmem_ptx().is_some_and(|min| target.ptx_version().is_none_or(|ptx| ptx >= min));
+        let gather = target.validate_tmem().is_ok();
         let producers = kernel.producers(entry.id()).unwrap();
         let uses = atom_use_counts(entry);
         let starts = pipeline::capture_starts(entry, None);

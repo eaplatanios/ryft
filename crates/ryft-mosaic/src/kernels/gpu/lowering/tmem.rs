@@ -274,7 +274,7 @@ use crate::kernels::gpu::operations::{GpuExtension, GpuOperation};
 use crate::kernels::gpu::scheduling::WarpRole;
 use crate::kernels::gpu::synchronization::{StoreAction, SynchronizationEvent};
 use crate::kernels::gpu::tmem::{TmemAccess, TmemSlice, is_scale};
-use crate::kernels::gpu::{Error, Launch, SPECIALIZED_THREADS, Target, TmemOperation, tensor_issuer};
+use crate::kernels::gpu::{Error, SPECIALIZED_THREADS, TmemOperation};
 
 /// Arithmetic a thread can apply to the elements of a row before storing a tensor memory result.
 #[derive(Copy, Clone)]
@@ -749,71 +749,6 @@ impl Transport {
         self.transfers = transfers;
         self
     }
-}
-
-/// Returns whether the GPU supports tensor memory. [`admit_target`] also checks the declared toolchain version.
-pub(super) fn supports_tmem(target: &Target) -> bool {
-    target.minimum_tmem_ptx().is_some()
-}
-
-/// Checks that the target can assemble the pinned NVVM tensor memory instructions.
-///
-/// # Errors
-///
-/// Returns [`Error::Unsupported`] if the architecture or PTX version lacks the required instructions.
-pub(super) fn admit_target(target: &Target) -> Result<(), Error> {
-    let Some(minimum) = target.minimum_tmem_ptx() else {
-        return Err(Error::Unsupported {
-            operation: "mosaic_gpu.tmem",
-            reason: "`tcgen05` requires compute capability 10.0, 10.1, 10.3, 10.7, or 11.0 in the pinned compiler"
-                .to_owned(),
-        });
-    };
-
-    target.require_ptx("mosaic_gpu.tmem", "`tcgen05` on this target", minimum)
-}
-
-/// Checks the product kind after [`admit_target`]. The `i8` kind of dense and sparse products is architecture-specific
-/// even though every target can copy and load packed bytes.
-pub(super) fn admit_product(target: &Target, data_type: DataType) -> Result<(), Error> {
-    if data_type == DataType::I8 && !matches!(target.compute_capability(), (10, 0) | (10, 1) | (11, 0)) {
-        return Err(Error::Unsupported {
-            operation: "mosaic_gpu.tmem",
-            reason: "`tcgen05.mma` with `i8` inputs requires compute capability 10.0, 10.1, or 11.0".to_owned(),
-        });
-    }
-
-    Ok(())
-}
-
-/// Checks the target and the participants in an ordinary tensor memory operation.
-///
-/// The four computation warps need 128 threads. A single block or a cluster of two can add a matrix warp
-/// and a copy warp for a total of 192 threads per block. In the cluster, the kernel must then qualify as a
-/// [product stream](super::streams). A single block can also run without one. The two-block product schedules assign
-/// their own roles and check the target with [`admit_target`].
-///
-/// # Errors
-///
-/// Returns [`Error::Unsupported`] if the target lacks tensor memory or the launch has an incompatible block size.
-pub(super) fn admit(target: &Target, launch: Launch) -> Result<(), Error> {
-    admit_target(target)?;
-
-    if !matches!(launch.threads_per_block(), 128 | SPECIALIZED_THREADS) {
-        return Err(Error::Unsupported {
-            operation: "mosaic_gpu.tmem",
-            reason: "`tcgen05` requires 128 or 192 threads per block".to_owned(),
-        });
-    }
-
-    if launch.threads_per_block() != 128 && launch.blocks_per_cluster() > 2 {
-        return Err(Error::Unsupported {
-            operation: "mosaic_gpu.tmem",
-            reason: "`tcgen05` requires 128 threads per block in a cluster of more than two blocks".to_owned(),
-        });
-    }
-
-    Ok(())
 }
 
 /// Returns the types of the two flat shared buffers that hold the packed matrix inputs of an explicit product.
@@ -2469,7 +2404,8 @@ impl<'c, 't> Lowering<'c, 't> {
         token: &TmemToken<'c, 't>,
         test: bool,
     ) -> Result<(), Error> {
-        let issuer = if self.specialized { Participants::TensorIssuer } else { Participants::FirstThread };
+        let separate = self.synchronization[0].roles().has_matrix_warp();
+        let issuer = if separate { Participants::TensorIssuer } else { Participants::FirstThread };
         self.tmem_issue_event(SynchronizationEvent::WaitTensorMemory { token: token.owner })?;
         self.tmem_issue_event(SynchronizationEvent::ResetCompletionBarrier)?;
         self.record_store(StoreAction::Wait);
@@ -3355,7 +3291,8 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         let registers = destination.columns * elements_per_column * data_type.bit_width() / 32;
-        let window = if registers > 256 && !self.specialized { STORE_WINDOW } else { 1 };
+        let window =
+            if registers > 256 && !self.synchronization[0].roles().has_matrix_warp() { STORE_WINDOW } else { 1 };
         let mut pending = VecDeque::with_capacity(window);
 
         for group in column_groups(destination.columns, STORE_WIDTH) {
@@ -4204,7 +4141,7 @@ impl<'c, 't> Lowering<'c, 't> {
     /// Records an operation of the tensor issuer in each participating block. The first thread represents
     /// the issuing warp even when the warp elects its issuer at run time.
     fn tmem_issue_event(&mut self, event: SynchronizationEvent) -> Result<(), Error> {
-        let thread = tensor_issuer(self.synchronization[0].participants().get());
+        let thread = self.synchronization[0].roles().issuers().start;
         self.record_synchronization(None, thread, event)
     }
 
@@ -4596,7 +4533,7 @@ mod tests {
     use crate::kernels::gpu::lowering::module::build;
     use crate::kernels::gpu::lowering::tests::{
         assert_serializes, completion_wait, constant_offset, deserialize, evaluate, integer_constant, is_shared,
-        lowering, producer,
+        lowering, producer, unflipped,
     };
     use crate::kernels::gpu::lowering::{Plan, SharedMemory, serialize};
     use crate::kernels::gpu::operations::GpuOperation;
@@ -4606,7 +4543,7 @@ mod tests {
     use crate::kernels::gpu::tests::{
         is_named, named_operations, operations, sliced_scale_product, sliced_sparse_product, tmem_product,
     };
-    use crate::kernels::gpu::{Accumulation, Compiler, Mma, Options};
+    use crate::kernels::gpu::{Accumulation, Compiler, Launch, Mma, Options, Target};
 
     #[cfg(feature = "xla")]
     use crate::kernels::gpu::tests::{gpu_session, run_gpu_kernel};
@@ -4828,62 +4765,6 @@ mod tests {
         let definition = scaled_product(256, product, [DataType::U8; 2], (F8E4M3FN, 8, 32), 0, false);
         let launch = Launch::new(128).unwrap().with_blocks_per_cluster(4).unwrap();
         (definition, Options::default().with_launch(launch).with_tma(true))
-    }
-
-    #[test]
-    fn test_admit() {
-        let launch = Launch::new(128).unwrap();
-        for (major, minor) in [(10, 0), (10, 1), (10, 3), (10, 7), (11, 0)] {
-            admit(&Target::new(major, minor).unwrap(), launch).unwrap();
-        }
-        for (major, minor) in [(9, 0), (10, 2), (10, 4), (10, 6), (10, 8), (12, 0), (12, 1)] {
-            assert!(matches!(
-                admit(&Target::new(major, minor).unwrap(), launch),
-                Err(Error::Unsupported { operation: "mosaic_gpu.tmem", reason })
-                    if reason == "`tcgen05` requires compute capability 10.0, 10.1, 10.3, 10.7, or 11.0 in the pinned \
-                                  compiler",
-            ));
-        }
-
-        let target = Target::new(10, 0).unwrap();
-        let specialized = Launch::new(192).unwrap();
-        admit(&target, specialized).unwrap();
-        admit(&target, specialized.with_blocks_per_cluster(2).unwrap()).unwrap();
-        for launch in [Launch::new(32).unwrap(), Launch::new(448).unwrap().with_blocks_per_cluster(2).unwrap()] {
-            assert!(matches!(
-                admit(&target, launch),
-                Err(Error::Unsupported { operation: "mosaic_gpu.tmem", reason })
-                    if reason == "`tcgen05` requires 128 or 192 threads per block",
-            ));
-        }
-        for blocks in [4, 8] {
-            assert!(matches!(
-                admit(&target, specialized.with_blocks_per_cluster(blocks).unwrap()),
-                Err(Error::Unsupported { operation: "mosaic_gpu.tmem", reason })
-                    if reason == "`tcgen05` requires 128 threads per block in a cluster of more than two blocks",
-            ));
-        }
-    }
-
-    #[test]
-    fn test_admit_ptx_version() {
-        let launch = Launch::new(128).unwrap();
-        for (capability, minimum, older) in [
-            ((10, 0), (8, 6), (8, 5)),
-            ((10, 1), (8, 6), (8, 5)),
-            ((10, 3), (8, 8), (8, 7)),
-            ((10, 7), (9, 4), (9, 3)),
-            ((11, 0), (9, 0), (8, 8)),
-        ] {
-            let target = Target::new(capability.0, capability.1).unwrap();
-            let (major, minor) = minimum;
-            admit(&target.clone().with_ptx_version(major, minor), launch).unwrap();
-            assert!(matches!(
-                admit(&target.with_ptx_version(older.0, older.1), launch),
-                Err(Error::Unsupported { operation: "mosaic_gpu.tmem", reason })
-                    if reason == format!("`tcgen05` on this target requires PTX {major}.{minor} or later"),
-            ));
-        }
     }
 
     #[test]
@@ -5957,6 +5838,38 @@ mod tests {
             Err(Error::Unsupported { operation: "mosaic_gpu.tmem.mma_block_scaled", reason })
                 if reason == "`tcgen05.mma` with an explicit scale block size requires PTX 8.8 or later",
         ));
+    }
+
+    #[test]
+    fn test_lowering_tmem_mma_exact_target() {
+        // The same instructions are available on both targets, so only the exact target separates the executables.
+        let dense = ArrayType::new_static(BF16, [128, 64]);
+        let right = ArrayType::new_static(BF16, [64, 32]);
+        let mxfp8 = TmemOperation::MmaBlockScaled { accumulate: false.into(), left_in_tmem: false };
+        let nvfp4 = TmemOperation::MmaNvfp4 { accumulate: false.into(), left_in_tmem: false };
+        let options = Options::default().with_launch(Launch::new(128).unwrap());
+        let schedule = KernelSchedule::new();
+        for definition in [
+            product::definition::<bf16>(&dense, &right).unwrap(),
+            scaled_product(128, mxfp8, [F8E4M3FN; 2], (F8E8M0FNU, 2, 32), 0, false),
+            scaled_product(128, nvfp4, [DataType::U8; 2], (F8E4M3FN, 8, 32), 0, false),
+        ] {
+            let kernel = definition.verify().unwrap();
+            let [first, second] = [0, 3].map(|minor| {
+                let target = Target::new(10, minor).unwrap().with_ptx_version(8, 8);
+                let target = target.with_maximum_shared_memory_bytes(96 * 1024).unwrap();
+                let report = Compiler.report(&kernel, &target, &options, &schedule);
+                let key = Compiler.code_generation_key(&target, &options, &report).unwrap();
+                let compiled = Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
+                (Compiler.configuration_key(&target, &options, &schedule).unwrap(), key, compiled)
+            });
+            assert_ne!(first.0, second.0);
+            assert_ne!(first.1, second.1);
+            assert_ne!(first.2.module(), second.2.module());
+            assert_ne!(first.2.hash(), second.2.hash());
+            assert_eq!(first.2.launch(), second.2.launch());
+            assert_eq!(first.2.shared_memory_bytes(), second.2.shared_memory_bytes());
+        }
     }
 
     #[test]
@@ -8013,8 +7926,8 @@ mod tests {
             (64, [32; 2], DataType::F32, ReductionKind::Max, true, "arith.maximumf", CombiningKind::MaximumFloat),
             (64, [32; 2], DataType::F32, ReductionKind::Min, false, "arith.minimumf", CombiningKind::MinimumFloat),
             (40, [32, 8], DataType::F32, ReductionKind::Max, true, "arith.maximumf", CombiningKind::MaximumFloat),
-            (64, [32; 2], DataType::I32, ReductionKind::Max, false, "arith.maxsi", CombiningKind::MaximumSignedInteger),
-            (40, [32, 8], DataType::I32, ReductionKind::Min, false, "arith.minsi", CombiningKind::MinimumSignedInteger),
+            (64, [32; 2], DataType::I32, ReductionKind::Max, false, "arith.maxui", CombiningKind::MaximumSignedInteger),
+            (40, [32, 8], DataType::I32, ReductionKind::Min, false, "arith.minui", CombiningKind::MinimumSignedInteger),
             (
                 64,
                 [32; 2],
@@ -8087,7 +8000,7 @@ mod tests {
                     })
                     .collect::<Vec<_>>();
                 let [combined] = combined[..] else { panic!("expected one `{name}` operation on `{data_type}`") };
-                let extrema = [0, 1].map(|index| producer(combined.operand_value(index).unwrap()));
+                let extrema = [0, 1].map(|index| producer(unflipped(combined.operand_value(index).unwrap())));
                 let stores = named_operations::<2>(&module, "vector.store");
                 if native && data_type == DataType::F32 {
                     let [] = named_operations(&module, "nvvm.tcgen05.ld");

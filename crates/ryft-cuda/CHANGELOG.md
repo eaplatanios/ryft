@@ -8,6 +8,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Added `xla::Nvfp4Recipe::TransformerEngine`, which packs a `bf16` activation together with its Hadamard transform into
+  the codes, block scales and global scales of NVIDIA Transformer Engine 2.22 with Ryft's own kernels, without loading
+  the library. A tile maxima kernel reads the input once through tensor maps, and a paired packer computes the transform
+  with tensor core products and stores 32 bytes per instruction. Stochastic rounding reads the state as the seed and
+  offset of the library's Philox generator. The recipe contracts with cuBLASLt and returns an error for requests that
+  it cannot serve. Weights are packed in square tiles with the library's tile arithmetic after rounding to `bf16`, and
+  the quantizer declares `bf16` as their precision.
+- Added `kernels::ptx::attention` with the `ptx` and `kernels` features. Lower verified forward, row statistics and
+  backward definitions for B200 or DGX Spark, inspect the resulting PTX and replay the assembled pass in a CUDA graph.
+- The `flash_attention_4` Cargo benchmark runs handwritten, explicit and derived formulas against the same inputs.
+  It uses the same causal definitions as the `kernels_flash_attention_4` tour.
+- Added `kernels::ptx::Device` for PTX callers that need a CUDA context, stream and device memory.
+
+### Changed
+
+- `xla::Mxfp8Quantizer` packs a `bf16` matrix whose dimensions are multiples of 128 in blocks of 128 × 128 that
+  write their scales in the tiled order of cuBLASLt. Both encodings now keep the input order, and cuBLASLt reads a
+  column-blocked operand in that order, so a product of two packed inputs neither transposes elements nor rearranges
+  scales. A `bf16` product that requests `bf16` accumulation over complete tiles of 128 × 128, like the forward
+  product, now also uses cuBLASLt and accumulates in `f32`.
+
 ## [0.0.3] - 2027-01-01
 
 ### Added

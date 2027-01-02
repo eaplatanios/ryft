@@ -167,7 +167,12 @@ composite in the program that calls the kernel. Ryft rejects `KernelOperation::C
 `KernelOperation::CompositeTranspose` inside a kernel body and cannot serialize either instruction. A composite carried
 by `KernelOperation::Portable` only has array rules and cannot be differentiated in this program.
 
+If the backward rule calls a kernel that visits many tiles, you can [inline a tile pullback][tile-pullback] inside that
+kernel. The rule then controls which values to save across the two passes, while the kernel controls how to sum the
+contributions from different tiles.
+
 [host-kernels]: ../kernels/using-kernels-in-programs.md#differentiating-the-whole-program-on-the-host
+[tile-pullback]: ../kernels/using-kernels-in-programs.md#inlining-a-tile-pullback
 
 ### Forward Mode Needs a JVP Rule
 

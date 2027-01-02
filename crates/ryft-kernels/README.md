@@ -1052,6 +1052,11 @@ to host arrays or in an XLA context. The differentiated kernel can also accumula
 axis, such as a tiled matrix product, if the steps after the first one only add to the output. The
 [differentiation module][differentiation] explains how cotangents add up and lists the supported kernels.
 
+When you write the loop that accumulates the cotangents yourself, use `inline_pullback_for_accumulation` to
+differentiate one tile inside the loop. See
+[Inlining a Tile Pullback](https://platanios.ai/ryft/kernels/using-kernels-in-programs.html#inlining-a-tile-pullback)
+for the order of the inputs, saved outputs and cotangents.
+
 To differentiate a whole function on the host, trace it with `TracingContext<ArrayIrValue<Array>, KernelOperation>`
 without an extension. For example, when you sum the squares, reverse mode supplies a weight of 1 for each square and the
 first sample, `-2`, receives a gradient of `-4`. Taking the mean of the five squares changes the weight to `0.2` and

@@ -403,6 +403,30 @@ cannot make other explicit choices.
 Each marker synchronizes the block. Wait for any asynchronous operations whose completion you want to measure before
 emitting the second marker. Remove both markers and the extra parameter for the final timing run.
 
+### Selecting a Native Implementation
+
+`Compiler::native_regions` proposes native implementations of a kernel with a portable `dot` to the XLA kernel tuner.
+Pass one name and definition for each tile size that you want to compare, together with the options and the schedule.
+`Target::try_from(&facts)` derives the target from the compute capability, shared memory and processor count of the
+devices, where `facts` comes from `KernelExecutionFacts::from_target`. It fails if the devices disagree or do not report
+their capability.
+
+Hand the regions to `KernelTuner::prepare_contract` with an ordinary XLA reference. Each tile size gets one region per
+matrix family, such as `k32 (Tmem)` or `k32 (Warp)`. The tuner checks the results of every admitted region against the
+reference before timing it and reports the reason for each rejection. If it rejects every region, the reference wins,
+provided that it meets the deployment limits itself. An admitted region that then fails to lower, compile or execute
+ends the whole search with an error. With a disk cache, a later process reuses the measurements only for the same
+devices, compiler settings and workload.
+
+Calling `native_regions` accepts the accumulation order and rounding of the native instructions. Choose the numerical
+agreement in the contract accordingly. An ordinary compilation still uses scalar accumulation unless you select a
+family. Settings that you pin stay in place. For example, `Options::with_mma(Mma::Tmem)` restricts the search to tensor
+memory, and an explicit launch, stage count or scratch limit applies to every region. To compare several stage counts,
+call the function once for each schedule and give the kernels different names.
+
+Every region counts against the candidate limit of the budget, including those that the compiler rejects. Three tile
+sizes need a limit of at least ten, counting the reference.
+
 ### Exchanging Data Between Devices
 
 For a portable kernel with `#[input(peer = local)]`, `#[input(gather = local)]` or `#[output(peer, ...)]`, use
@@ -421,16 +445,17 @@ peer outputs to its successor, wrapping at the ends. A single block can run sign
 after the kernel body and at each `ExplicitKernel::exchange`. For a grid of independent blocks, run the body first
 without exchange points. The last block to finish performs the remaining steps for its device.
 
-For example, a collective matrix product can send its left input to the next device while multiplying by the local right
-input. Write the tile into a peer output and call `kernel.exchange(&[tile], &[tile])?` once. Each rank signals its
+For example, a collective matrix product can send its left input to the next device while multiplying by the local
+right input. Write the tile into a peer output and call `kernel.exchange(&[tile], &[tile])?` once. Each rank signals its
 successor and waits for its predecessor. The second product then reads the incoming tile directly from local memory.
 This uses one output buffer per device. The verifier rules out further writes to that buffer and any transfer step
 involving it.
 
 On CUDA systems with multicast memory, `MosaicGpuCustomCallAdapter::bind_multimem_peers` lets a single instruction
 store to every device or reduce integers across all devices. XLA allocates the affected outputs in collective memory.
-Floating-point reductions retain mesh order. To move data with XLA collectives instead, use
-[`KernelStagingContext::stage_peer_protocol`][xla-staging].
+If more than two devices otherwise share only inputs of at most 32 MiB, XLA also places these inputs there, so that
+every call can reuse the addresses. Floating-point reductions retain mesh order. To move data with XLA collectives
+instead, use [`KernelStagingContext::stage_peer_protocol`][xla-staging].
 
 `bind_peers` and `bind_multimem_peers` also accept devices of several processes if NVLink connects them, as within one
 machine. A device can then only access the outputs of the other devices, and the system needs multicast memory. Devices
@@ -547,18 +572,83 @@ elements.
 
 ### Selecting Warp Matrix Products
 
-Use `Options::default().with_mma(Mma::Warp)` for a `BF16` matrix product with `F32` accumulation. Either axis of each
-matrix can contract. The warp reads along that axis using its stride. Choose a whole number of warps per block, a
-positive multiple of 16 for the contraction and a positive multiple of 8 for the column count. Each warp reads its
-inputs into registers without reserving shared packing buffers. For 1 through 15 rows, the warp repeats input rows to
-fill its 16-row fragment and writes only the requested rows. Larger products and explicit `WarpMma` operations require
-complete 16-row fragments. A product consumed only by an adjacent addition can write the sum directly after the
+Use `Options::default().with_mma(Mma::Warp)` for a product of two `F16` or two `BF16` matrices with `F32` accumulation.
+Either axis of each matrix can contract. The warp reads along that axis using its stride. Choose a whole number of warps
+per block, a positive multiple of 16 for the contraction and a positive multiple of 8 for the column count. Each warp
+reads its inputs into registers without reserving shared packing buffers. For 1 through 15 rows, the warp repeats input
+rows to fill its 16-row fragment and writes only the requested rows. Larger products and explicit `WarpMma` operations
+require complete 16-row fragments. A product consumed only by an adjacent addition can write the sum directly after the
 contraction.
 
 When an ordinary warp kernel exceeds its shared memory budget, the compiler can read immutable matrices directly from
 parameter windows. If a loop still needs too much space, it can split a product sum and its tile reductions into groups
 of output columns. Each block repeats the read-only work and updates only its own columns. The compiler tries
 successively smaller groups by halving the width while the warp fragments still fit.
+
+Request at least two stages with `#[pipeline(stages = 2)]` or `KernelSchedule::with_pipeline_stages` to overlap the
+products of a loop with the copies of its next tiles. On compute capabilities 12.0 and 12.1, the compiler then keeps all
+products and sums in registers and adds one warp that only copies. Each remaining warp owns 16 rows. If the products are
+wide, several groups of warps divide their columns. The compiler never reduces the requested number of stages to fit a
+budget, and it never selects smaller tiles than the kernel does. It uses the first of the following schedules that fits:
+
+1. All tiles arrive whole and the products stay in registers.
+2. The loop keeps the ordinary lowering. `schedule_fallback` in `Compiler::report` then gives the shared memory or the
+   registers that the first schedule lacks.
+3. The products stay in registers and the largest tile arrives in two halves along the contraction. Then
+   `schedule_fallback` gives the shared memory that whole tiles and the ordinary lowering lack.
+
+Compilation fails if none of them fits. In that case, request fewer stages or use smaller tiles, because every stage
+holds all tiles of an iteration. The register count is an estimate, so [measure the registers](#measuring-registers) of
+the assembled kernel.
+
+With the third schedule, the product reads one half after the other and continues with the same sums, so the results are
+identical to those of the first one. The halves have one slot less than all stages would need, and `product_order` in
+the report gives their number. This requires a tile that stores the first half of the contraction before the second one
+and that only the right-hand side input of a single product reads. With two stages and tiles of 32 by 32, the cotangents
+of the scores in prompt tree attention need 86,512 instead of 102,760 bytes, and the ordinary lowering does not fit
+either. On a DGX Spark, the kernel took 24% to 38% less time than with tiles of 32 by 16 or 16 by 32.
+
+Every thread must be able to compute its elements from its own products. Use pointwise operations, reductions of
+complete rows and products as left inputs of other products. For example, a loop cannot transpose a product or reduce
+its columns. The body can only write complete rows of tiles that change with the loop counter, so a loop that writes a
+whole parameter in every iteration keeps the ordinary lowering. `product_pipeline` in the report is `mma.sync` if the
+loop qualifies. Otherwise it gives the first requirement that the loop does not meet.
+
+### Selecting Warpgroup Products on Hopper
+
+Pass `Options::default().with_mma(Mma::Wgmma)` to compile portable products of two `BF16` or two `F16` matrices for
+compute capability `9.0`. Each instruction computes 64 rows, so the row count must be a multiple of 64. Request at least
+two pipeline stages for a kernel whose only loop multiplies an invariant matrix by a tile, computes each row
+independently and multiplies the result by another tile. With 64 or 128 rows, the compiler then keeps the sum in
+registers and adds one warp that copies the tiles of later iterations. The loop must not write anything other than
+tiles. Padding can replace whole tiles in this schedule. A parameter that ends inside a tile needs a single stage.
+Strided tiles of a wider matrix also need `Options::with_tma(true)`. `Compiler::report` has `wgmma` under
+`product_pipeline` for this schedule. For any other kernel, the same entry gives the unmet requirement.
+
+Prefer 64 rows in this schedule. Its thread count leaves at most 255 registers per thread for 64 rows, but only 168 for
+128 rows. Products of 128 rows with many columns or contracted elements can exceed that limit. `ptxas` then spills
+registers to memory and can serialize the WGMMA instructions, which it reports as warning C7512. `product_registers`
+in the report compares the estimated registers per thread with the limit and warns if the estimate is close to it or
+exceeds it. The estimate was up to about 14 registers too low and 40 too high in measurements, so a kernel within the
+limit can still spill. The compiler keeps the schedule in every case and does not run `ptxas`.
+[Measure the registers](#measuring-registers) of every product of 128 rows, and of 64 rows if the report warns. The
+schedule has only been compiled so far, not run on a device. None of the kernels with 64 rows that were assembled for
+compute capability `9.0` spilled.
+
+### Measuring Registers
+
+The compiler produces a Mosaic module, and the CUDA plugin assembles it later. The registers in the compiler report are
+therefore estimates. To measure them, set the environment variable `MOSAIC_GPU_DUMP_TO` to an existing directory before
+the process starts. No other variable is necessary. The plugin then writes the log of its assembler to a file that ends
+in `.ptxas`. If the directory does not exist, the log goes to the standard output instead.
+
+Pass the report and the content of that file to `Compiler::report_assembly`. The result has the measured registers and
+spills under `assembled_registers`, next to the estimates. Its `require_applied("assembled_registers")` fails if the
+kernel spills or if nothing was measured. A log without readable registers and spills is an error. This works for every
+kernel and every `Mma` family.
+
+All kernels have the same function name in these logs, so use one directory per kernel. The result depends on the
+version of the assembler, so measure again after an upgrade of the plugin.
 
 ### Selecting Tensor Memory for Portable Products
 
@@ -1211,7 +1301,16 @@ the conditions on TMA, loop copies, atomic accumulation and cluster communicatio
 The default limit is 48 KiB of shared memory per block. To request more, set `Target::with_maximum_shared_memory_bytes`
 to a capacity that every selected device supports. XLA checks this limit against each device's opt-in capacity before
 execution. If PJRT omits that capacity, the limit remains 48 KiB. A smaller scratch budget in the schedule still
-applies.
+applies. The compiler reduces a larger declaration to 227 KiB on compute capabilities 9.0 and 10.0 and to 99 KiB on 12.0
+and 12.1. The limit of 12.1 was measured on a GB10 and the others come from NVIDIA's documentation. The compiler knows
+no limit for 10.1, 10.3, 10.7 and 11.0, so it relies on the declaration.
+
+`Compiler::report` lists the bytes of each buffer under `shared_buffer`, those of each lifetime under `shared_scope` and
+the peak under `shared_bytes`. If the compiler rejects a kernel, each constraint that rejects it on its own has a
+`blocker` setting. If no change of the target, launch or schedule that the compiler tries admits the kernel,
+`blocker[kernel]` has the first error instead. For example, a tensor memory product that also needs too much shared
+memory reports both `blocker[compute_capability]` and `blocker[shared_memory]` for a GB10. If a kernel needs more shared
+memory than the GPU has, `blocker[shared_memory]` appears although a larger declaration would not admit it.
 
 Set `Target::with_multiprocessor_count` from the CUDA PJRT `core_count` attribute when available, especially for a GPU
 partition. Otherwise, the compiler estimates the count for a whole GPU from its compute capability. If no estimate is
@@ -1258,6 +1357,12 @@ and leave the device unusable for the rest of the process, so run each of these 
 Lowering, MLIR verification and serialization on the host leave device code generation and execution untested, and so
 does enabling the `mosaic` feature. A compute capability counts as supported only after the ignored tests launch the
 kernels on a device of that capability and reproduce the interpreter's results.
+
+No kernel has run on compute capability `10.3` (B300), so treat tensor memory there as compile-only. Without a device,
+the CUDA 13 plugin compiled floating-point and block-scaled products and attention kernels for `sm_103a` with `ptxas`
+13.0, 13.2, 13.3 and 13.5. `ptxas` 12.9 accepted the same kernels as PTX 8.8 from that plugin. The CUDA 12 plugin was
+not tried. The plugin skips MLIR's target checks for this architecture because of NVIDIA bug 5809460. Modules dumped
+from the plugin passed those checks separately in Ryft's own MLIR.
 
 ## Further Reading
 

@@ -59,6 +59,11 @@ major version from 9 through 12 and rejects everything older, as the first line 
 describes the available shared memory per block, which defaults to 48 KiB, and the PTX version if known. Each
 instruction family checks its own requirements during admission.
 
+For a device mesh, derive the target with `Target::try_from(&facts)` using `KernelExecutionFacts::from_target`. The
+devices must agree on the compute capability. The smallest shared memory capacity limits the whole mesh. When planning a
+launch, the compiler caps larger declarations at 227 KiB on `9.0` and `10.0` and at 99 KiB on `12.0` and `12.1`. A lower
+scratch limit in the schedule still applies.
+
 A [`Launch`][launch] specifies how many threads run in each block and how many blocks cooperate in each cluster. Leave
 both dimensions to the compiler or pass an exact launch to `Options::with_launch`. For example, `Launch::new(128)?`
 requests one block per cluster with 128 threads. Add `.with_blocks_per_cluster(2)?` to have two blocks cooperate on one
@@ -104,6 +109,7 @@ mixed FP8 inputs, integer products with an `I32` sum and selected products with 
 
 | Family           | Compute capability           | Threads per block | Inputs                              |
 |------------------|------------------------------|-------------------|-------------------------------------|
+| Warp MMA         | 9.x through 12.x             | Multiple of 32    | `F16` or `BF16`, `F32` accumulation |
 | WGMMA            | 9.0                          | 128               | `F16` or `BF16`, `F32` accumulation |
 | `NVFP4` Warp MMA | 12.0, 12.1                   | 32                | Packed `E2M1` with `E4M3` scales    |
 | `tmem_matmul`    | 10.0, 10.1, 10.3, 10.7, 11.0 | 128 or 192        | `F16` or `BF16`, `F32` accumulation |
@@ -113,10 +119,60 @@ For the `[128, 16]` and `[16, 32]` matrices in `product`, the compiler infers 12
 compiler rejects `tcgen05` on that target. The rejection names the operation, the requirement and the location of the
 `tmem_matmul` call in `src/main.rs`. Verification succeeds independently of the target.
 
+To see what else would prevent the launch, inspect `Compiler.report(&kernel, &target, &options, &schedule).settings()`
+in the target loop. For a larger product, the report might list both `blocker[compute_capability]` and
+`blocker[shared_memory]` on a GB10. Reducing the tile size alone still leaves the missing instruction. If the compiler
+finds no configuration that admits the kernel after relaxing constraints, `blocker[kernel]` gives the first error.
+
 Keep the extension and run it on a device that supports `tcgen05`, or express the product with the portable `dot`,
 which the host interpreter can run and Mosaic GPU lowers with scalar accumulation by default. The
 [`ryft-mosaic` README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md#staging-gpu-operations)
 shows how to call an extension kernel from a traced program, where its definition is all you have.
+
+### Keeping Products in Registers
+
+To run a portable `left.dot::<f32>(right)` on the GB10, try `Options::default().with_mma(Mma::Warp)`. Use two `F16` or
+two `BF16` inputs with a contraction divisible by 16 and an output width divisible by 8. Each warp computes 16 rows at a
+time. A portable product with fewer rows repeats them internally and stores only the requested rows. Larger products and
+the explicit `GpuOperation::WarpMma` require complete groups of 16 rows.
+
+On `12.0` and `12.1`, try `#[pipeline(stages = 2)]` on a loop with products of 16 to 256 rows in groups of 16. With at
+least two [pipeline stages](#prefetching-tiles-across-iterations), each computation warp can keep its products and sums
+in registers while another warp copies later tiles. A projection can feed pointwise operations, a reduction along each
+row or the left-hand side of the next product. Transposing the projection would move elements between threads and
+prevent this schedule. Look for `mma.sync` under `product_pipeline` and check `thread_roles` to find the copy warp.
+
+For example, the score gradients of prompt tree attention with two stages and 32 by 32 tiles need 102,760 bytes per
+block with whole tiles. That exceeds 99 KiB. When ordinary lowering also exceeds the limit, the compiler can copy the
+largest eligible tile in two halves along the contraction. The same kernel then fits in 86,512 bytes. Inspect
+`schedule_fallback` for the skipped choices and `product_order` for the split. If no choice fits, reduce the tile size
+or request fewer stages.
+
+On Hopper `9.0`, use `Mma::Wgmma` for a positive multiple of 64 rows. With 64 or 128 rows and at least two stages, a
+kernel whose only loop projects tiles and updates a running sum can keep the sum in registers. Start with 64 rows. One
+warpgroup computes and one warp copies, for 160 threads. At 128 rows two warpgroups compute, bringing the block to 288
+threads and lowering the register limit per thread from 255 to 168. Look for `wgmma` under `product_pipeline`. This
+schedule has passed compilation checks and still needs device testing.
+
+Check `product_registers` for the estimated register count. The compiler can select the schedule even when the estimate
+exceeds the limit. To measure spills, set `MOSAIC_GPU_DUMP_TO` to an existing directory before running the program with
+the CUDA plugin. Use a separate directory per kernel because the logs share a function name. Read the resulting `.ptxas`
+file into a string and call [`Compiler.report_assembly(report, &log)?`][report-assembly]. On the returned report,
+`require_applied("assembled_registers")?` checks that the assembler measured no spills.
+
+### Comparing Native Products
+
+To compare tile sizes and instruction families together, pass named definitions to
+[`Compiler::native_regions`][native-regions] and give the resulting regions to
+[`KernelTuner::prepare_contract`][tuning]. For example, try contraction depths 4 and 32 for a tiled `BF16` product of
+shapes `[256, 128]` and `[128, 256]`. Name the definitions `k4` and `k32`. With default options, each gets three
+candidates, one each for `Tmem`, `Warp` and `Wgmma`. Budget at least seven candidates, including the reference. A
+rejected candidate still counts. On `10.0`, check the rejection for `k4 (Tmem)` to see the contraction limit and for
+`k32 (Wgmma)` to see the target requirement.
+
+The search opts into native rounding, so choose the tolerance against the reference accordingly. Pin a family with
+`with_mma` to compare only tile sizes. Each candidate keeps the launch, stage count and scratch limit you supply. An
+admission failure excludes just that candidate. A failure during lowering, compilation or execution ends the search.
 
 ### Selecting Tensor Memory for a Portable Product
 
@@ -124,6 +180,9 @@ On a GPU with tensor memory, keep the portable `left.dot::<f32>(right)` and pass
 `Options::default().with_mma(Mma::Tmem)` to the compiler. Both matrices must use the same element type, either `F16` or
 `BF16`. Use default precision and shapes `[128, K]` and `[K, N]`, with a positive multiple of 16 below 16,384 for `K`
 and a power of two from 32 through 512 for `N`. Native accumulation can change floating-point rounding.
+
+On compute capability `10.3`, tensor memory products have passed native compilation checks with the CUDA 13 plugin.
+Execution on that device remains unverified.
 
 Inspect `Compiler::report` for each product. For example, `tcgen05, left in tensor memory, 4 × 128 output channels`
 means that the compiler packed the left matrix into tensor memory and computed all 512 channels in four parts. Reducing
@@ -289,6 +348,9 @@ Sequential loops can reuse storage after all copies and products complete. A nes
 parent's tiles are still live. If two loops reuse a packed matrix input, each loop reports the bytes it uses. The
 block reserves the buffer once. Use `CompiledKernel::shared_memory_bytes` to check the block budget.
 
+Use `shared_scope[scope]` to see the address range occupied by buffers with the same lifetime. Check `shared_bytes` for
+the peak per block. Adding individual buffer sizes counts reused space twice and misses alignment gaps.
+
 An explicit tensor memory product can also overlap copies with computation. Enable `Options::with_tma(true)` and use
 `for_loop` over a constant range to add one product to the accumulator per iteration. The rest of the body can contain
 only index arithmetic. The compiler copies later tiles while earlier products run and replaces the wait in each
@@ -400,6 +462,11 @@ Follow the two functions in [the example's schedule][attention-schedule].
   after the key gradient product. The query gradient waits for both halves of the score derivative. Build the
   schedule against each verified pullback so its instruction positions match.
 
+On `10.0`, a warp can test once per iteration whether every column of its rows passes the causal mask. In the forward
+schedule this lets the warp publish both parts of the weights before adding reassociated row sums. At the diagonal,
+where the bounds cannot rule out masked entries, the warp still applies the mask and computes the sums before
+publication. Keep both interior and boundary tiles in numerical checks.
+
 Use `Options::with_warp_layout` to assign physical warps to the work that each schedule requires. To change which
 programs are neighbors, use `with_grid_order`. For example, `[0, 2, 1]` advances axis zero first and axis one last.
 This order gives no guarantee about which program finishes first. `with_native_grid` sets the physical block counts
@@ -462,13 +529,25 @@ pass the available bytes to `Target::with_maximum_shared_memory_bytes`. XLA chec
 least that much memory. Devices without a reported capacity retain the 48 KiB limit. The launch requests only the
 storage required by the kernel, including alignment gaps and barriers.
 
+### Sharing Inputs Within a Process
+
+For a [peer protocol][peer-example] on more than two devices with multicast memory,
+`MosaicGpuCustomCallAdapter::bind_multimem_peers` can avoid exchanging addresses on every call. If the only shared
+buffers outside collective memory are inputs totaling at most 32 MiB per device, XLA places them in collective memory
+too. Budget an extra copy for each such input that the whole program receives.
+
+If you implement a native adapter, the unsafe constructor [`PeerKernelBinding::new`][peer-binding] takes two lists after
+the counter count. Supply the indices of the ordinary call inputs that need collective memory, then the indices of the
+collective outputs. Each list must be strictly increasing. Pass `&[]` for the first list if only outputs need collective
+memory. The index just past the last ordinary output selects the counters and their aliased input.
+
 ### Exchanging Data Across Processes
 
-When processes share a machine with direct GPU memory access over NVLink, `MosaicGpuCustomCallAdapter::bind_peers`
-and `bind_multimem_peers` can bind a [peer protocol][peer-example] across processes. A remote device can access only
-outputs. XLA allocates the outputs and synchronization counters in collective memory, so even `bind_peers` needs
-multicast memory in this case. To share an input, publish it to an output first. When the devices lack direct access,
-use `KernelStagingContext::stage_peer_protocol` to exchange data through XLA collectives.
+When processes share a machine with direct GPU memory access over NVLink, `MosaicGpuCustomCallAdapter::bind_peers` and
+`bind_multimem_peers` can bind a peer protocol across processes. A remote device can access only outputs. XLA allocates
+the outputs and synchronization counters in collective memory, so even `bind_peers` needs multicast memory in this case.
+To share an input, publish it to an output first. When the devices lack direct access, use
+`KernelStagingContext::stage_peer_protocol` to exchange data through XLA collectives.
 
 ## Further Examples
 
@@ -489,11 +568,15 @@ use `KernelStagingContext::stage_peer_protocol` to exchange data through XLA col
 [launch]: ../api/ryft_mosaic/kernels/gpu/struct.Launch.html
 [loop-schedule]: ../api/ryft_mosaic/kernels/gpu/scheduling/enum.LoopSchedule.html
 [loop-work]: ../api/ryft_mosaic/kernels/gpu/scheduling/struct.LoopWork.html#method.new
+[native-regions]: ../api/ryft_mosaic/kernels/gpu/struct.Compiler.html#method.native_regions
+[peer-binding]: ../api/ryft_xla/kernels/staging/struct.PeerKernelBinding.html#method.new
 [peer-example]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md#exchanging-data-between-devices
 [product-schedule]: ../api/ryft_mosaic/kernels/gpu/scheduling/enum.ProductSchedule.html
+[report-assembly]: ../api/ryft_mosaic/kernels/gpu/struct.Compiler.html#method.report_assembly
 [scale-selection]: ../api/ryft_core/operations/quantization/enum.Nvfp4ScaleSelection.html
 [schedule]: ../api/ryft_mosaic/kernels/gpu/scheduling/struct.Schedule.html
 [scheduling]: ../api/ryft_mosaic/kernels/gpu/scheduling/index.html
+[tuning]: tuning-and-ahead-of-time-bundles.md#filtering-and-measuring-the-candidates
 [while-loop]: ../api/ryft_kernels/authoring/trait.KernelContextExtension.html#method.while_loop
 [with-loop-schedule]: ../api/ryft_mosaic/kernels/gpu/struct.Options.html#method.with_loop_schedule

@@ -1,4 +1,4 @@
-//! Reusing a specialization preserves the placed signature and result structure of the ordinary callable.
+//! Specializing a kernel for placed arguments and inlining its pullback in a trace.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -9,8 +9,8 @@ use pretty_assertions::assert_eq;
 use ryft::xla::{ArrayTracer, Operation, trace_with_context};
 use ryft::{Parameter, Parameterized};
 use ryft_core::{
-    Array, ArrayIrType, ArrayIrValue, ArrayType, DataType, Execution, Layout, LogicalMesh, Memory, MeshAxis,
-    MeshAxisType, ParameterProjection, ProgramError, Sharding, TiledLayout, TracingContext, TypeError, Typed,
+    Array, ArrayElement, ArrayIrType, ArrayIrValue, ArrayType, DataType, Execution, Layout, LogicalMesh, Memory,
+    MeshAxis, MeshAxisType, ParameterProjection, ProgramError, Sharding, TiledLayout, TracingContext, TypeError, Typed,
     composite,
 };
 use ryft_kernels::{
@@ -21,7 +21,7 @@ use ryft_macros::kernel;
 
 use crate::kernels_alias;
 
-use super::helpers::{CALLS, count as specialize};
+use super::helpers::{CALLS, count as inline_pullback_for_accumulation, count as specialize};
 use super::views::update_cache;
 
 /// This helper's name also occurs in the generated module. Its call must resolve in the author's scope.
@@ -36,6 +36,22 @@ fn copy(
     #[output(data_type = F32, shape = [x.shape()[0]])] output: &mut Array,
 ) {
     output.store(prepare(x.load()));
+}
+
+/// The first output separates the two inputs. Its computation calls a helper with the same name as the
+/// generated pullback, so the trace count also checks that the path still resolves in the parent's scope.
+#[kernel(crate = "self::kernels_alias", requires = x.shape()[0] == WIDTH)]
+fn weighted<T, const WIDTH: usize>(
+    #[input(data_type = T, rank = 1)] x: &Array,
+    #[output(data_type = T, shape = [WIDTH])] weight: &mut Array,
+    #[input(data_type = T, rank = 1)] y: &Array,
+    #[output(data_type = T, shape = [WIDTH])] product: &mut Array,
+) where
+    T: self::ArrayElement,
+{
+    let w = inline_pullback_for_accumulation(x.load()).exp();
+    weight.store(w);
+    product.store(w * y.load());
 }
 
 /// The offset comes first in the public signature but last in the bound call. The mutable state precedes the
@@ -581,6 +597,57 @@ fn test_kernel_prepare_large_tuple() {
     assert_eq!([a, b, c, d, e, f, g, h, i, j, k, l, m], values);
     let (a, b, c, d, e, f, g, h, i, j, k, l, m) = finish(values.to_vec()).unwrap();
     assert_eq!([a, b, c, d, e, f, g, h, i, j, k, l, m], values);
+}
+
+#[test]
+fn test_kernel_inline_pullback_for_accumulation() {
+    CALLS.set(0);
+    let vector = ArrayType::new_static(DataType::F32, [2]);
+    let (_, program) = TracingContext::<ArrayIrValue<Array>, KernelOperation>::trace(
+        |inputs: Vec<KernelTracer>| {
+            let tiles = inputs.project_parameters::<ArrayType>()?;
+            let [x, y, w, dw, dp] = tiles.try_into().unwrap();
+            let [dy, dx] = weighted::inline_pullback_for_accumulation::<f32, 2, _, _, _>(
+                &[&x, &y],
+                [1, 0],
+                &[(1, &dp), (0, &dw)],
+                &[(0, &w)],
+            )?;
+            Ok((dy.into_value(), dx.into_value()))
+        },
+        vec![ArrayIrType::Array(vector); 5],
+    )
+    .unwrap();
+    assert_eq!(CALLS.get(), 1);
+
+    // w = exp(x), so dy = w * dp and dx = w * (dw + y * dp).
+    let vector = |values: [f32; 2]| ArrayIrValue::Array(Array::vector(values.to_vec()).unwrap());
+    let inputs = [[0., 0.], [2., 3.], [1., 1.], [4., 5.], [6., 7.]].map(vector);
+    assert_eq!(program.interpret(inputs.into()), Ok((vector([6., 7.]), vector([16., 26.]))));
+}
+
+#[test]
+fn test_kernel_inline_pullback_for_accumulation_invalid_specialization() {
+    CALLS.set(0);
+    let vector = ArrayType::new_static(DataType::F32, [2]);
+    let result = TracingContext::<ArrayIrValue<Array>, KernelOperation>::trace(
+        |inputs: Vec<KernelTracer>| {
+            let tiles = inputs.project_parameters::<ArrayType>()?;
+            let [dx] = weighted::inline_pullback_for_accumulation::<f32, 3, _, _, _>(
+                &[&tiles[0], &tiles[1]],
+                [0],
+                &[(0, &tiles[2])],
+                &[],
+            )?;
+            Ok(dx.into_value())
+        },
+        vec![ArrayIrType::Array(vector); 3],
+    );
+    assert_eq!(
+        result.unwrap_err(),
+        ProgramError::custom(KernelError::Type(TypeError::invalid("kernel shape requirement is not satisfied"))),
+    );
+    assert_eq!(CALLS.get(), 0);
 }
 
 #[test]

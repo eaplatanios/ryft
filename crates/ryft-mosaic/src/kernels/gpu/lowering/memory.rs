@@ -128,7 +128,6 @@ use crate::kernels::gpu::lowering::{
     append, element_count, is_whole_reference_transforms, is_whole_slice, shape,
 };
 use crate::kernels::gpu::operations::AtomicOperation;
-use crate::kernels::gpu::scheduling::WarpRole;
 use crate::kernels::gpu::scheduling::placement::Completion;
 use crate::kernels::gpu::scheduling::split_products::{REDUCTION_SLAB, SplitProductStep};
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
@@ -421,14 +420,15 @@ impl<'c, 't> Lowering<'c, 't> {
         self.copy_destinations.insert(destination.buffer.owner);
 
         let matrix = matches!(role, Some(CopyRole::Matrix(_)));
+        let roles = self.synchronization[0].roles();
         let threads = match role {
             Some(CopyRole::Scales) => {
                 self.initialize_copies(block, &[(token, self.storage[&token].memref())])?;
                 return self.tma_copy(block, source, destination, token, None, 0);
             }
             Some(CopyRole::Threads(threads)) => threads,
-            Some(CopyRole::Matrix(count)) => self.copy_threads(count),
-            Some(CopyRole::Partitioned) | None => self.copy_threads(self.synchronization[0].participants().get()),
+            Some(CopyRole::Matrix(count)) => roles.copy_threads(count),
+            Some(CopyRole::Partitioned) | None => roles.copy_threads(roles.threads()),
         };
 
         let thread = threads.start;
@@ -526,7 +526,8 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         self.copy_destinations.insert(destination.buffer.owner);
-        self.copy_vectors(block, source, destination, 8, self.copy_threads(producers), CopyLayout::Cells)
+        let threads = self.synchronization[0].roles().copy_threads(producers);
+        self.copy_vectors(block, source, destination, 8, threads, CopyLayout::Cells)
     }
 
     /// Commit all pending sectors on every thread, even threads outside the producer set.
@@ -681,17 +682,7 @@ impl<'c, 't> Lowering<'c, 't> {
     /// kernel has an [elected thread](Warp::elected), the one in the same warp issues the copies instead. The recorded
     /// events still name the first thread, because the election decides at run time.
     pub(super) fn copy_issuer(&self) -> u32 {
-        if let Some(threads) = self.warp_layout.as_ref().and_then(|layout| layout.threads(WarpRole::Copy)) {
-            return threads.start as u32;
-        }
-        if self.specialized || self.explicit_copy_warp { self.synchronization[0].participants().get() - 32 } else { 0 }
-    }
-
-    /// Selects the trailing producers of an ordinary copy. A dedicated copy warp owns the whole transfer.
-    fn copy_threads(&self, count: u32) -> Range<u32> {
-        let end = self.synchronization[0].participants().get();
-        let count = if self.specialized || self.explicit_copy_warp { 32 } else { count };
-        end - count..end
+        self.synchronization[0].roles().copy_issuer()
     }
 
     /// Returns the buffer of transaction barriers and the bytes per iteration if the loop uses bulk copies. [`None`]
@@ -931,7 +922,8 @@ impl<'c, 't> Lowering<'c, 't> {
                 let body = guarded.as_mut().unwrap_or(issue);
                 let mut source = self.window(body, source, &starts, &dimensions)?;
                 source.static_transform = transform;
-                let threads = self.copy_threads(self.synchronization[0].participants().get());
+                let roles = self.synchronization[0].roles();
+                let threads = roles.copy_threads(roles.threads());
                 self.copy_vectors(body, &source, &destination, load.width(), threads, CopyLayout::Linear)?;
                 if let (Some(valid), Some(mut body)) = (valid, guarded) {
                     body.append_operation(scf::r#yield(&[], self.location)?)?;
@@ -944,7 +936,8 @@ impl<'c, 't> Lowering<'c, 't> {
 
         if let Some(barrier) = barrier {
             let carry = |position: usize| &carries[position];
-            self.issue_bulk_copies(issue, pipeline, carry, future, &rows, &addresses, barrier)?;
+            let mode = TmaLoad::Matrix(CtaGroupKind::Cta1);
+            self.issue_bulk_copies(issue, pipeline, carry, future, &rows, &addresses, barrier, mode)?;
         }
 
         if let (Some(elected), Some(mut copies)) = (elected, copies) {

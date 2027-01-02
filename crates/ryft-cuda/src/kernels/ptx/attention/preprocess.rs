@@ -14,28 +14,33 @@
 //! arrays of a tile without tokens. They do not clear its accumulators either, because `postprocess` does not read
 //! them.
 //!
-//! A graph of Ryft records only kernels, so [`zero_program`] clears the accumulators of the keys and values. DGX Spark
-//! has no such accumulators and only needs the preprocess kernel, which is the same there.
+//! A graph of Ryft records only kernels, so [`zero_program`] clears the accumulators of the keys and values.
+//! DGX Spark has no such accumulators and only needs the preprocess kernel, which is the same there.
 
 use std::array::from_fn;
 use std::f32::consts::LOG2_E;
 
-use ryft::cuda::CudaKernelArgument;
-use ryft::cuda::kernels::ptx::{
-    Axis, BF16, Error, Global, KernelBuilder, KernelSignature, Pair, Pointer, Program, ShuffleMode, SpecialRegister,
-    Value, WarpLayout,
-};
+use crate::CudaKernelArgument;
+use crate::kernels::ptx::attention::workload::{Array, Arrays, CHANNELS, TILE_ROWS, TILE_VALUES, Workload};
+use crate::kernels::ptx::builder::KernelBuilder;
+use crate::kernels::ptx::errors::Error;
+use crate::kernels::ptx::instructions::registers::{Axis, SpecialRegister};
+use crate::kernels::ptx::instructions::warps::ShuffleMode;
+use crate::kernels::ptx::programs::Program;
+use crate::kernels::ptx::roles::WarpLayout;
+use crate::kernels::ptx::signatures::KernelSignature;
+use crate::kernels::ptx::types::{BF16, Global, Pair};
+use crate::kernels::ptx::values::{Pointer, Value};
 
-use super::workload::{Array, Arrays, CHANNELS, TILE_ROWS, TILE_VALUES, Workload};
+/// PTX entry name of the B200 kernel that clears the key and value cotangent accumulators.
+pub const ZERO_KERNEL: &str = "attention_zero";
+
+/// Total bytes that an active block of [`ZERO_KERNEL`] clears across the two accumulators. A block that covers only
+/// padding skips both stores.
+pub const ZERO_BLOCK_BYTES: u32 = 2 * TILE_VALUES * size_of::<f32>() as u32;
 
 /// Number of warps in a block of both kernels.
 const WARPS: u32 = 8;
-
-/// Entry name of the kernel that clears the key and value accumulators.
-pub(super) const ZERO_KERNEL: &str = "attention_zero";
-
-/// Bytes that each block of [`ZERO_KERNEL`] clears.
-pub(super) const ZERO_BLOCK_BYTES: u32 = 2 * TILE_VALUES * size_of::<f32>() as u32;
 
 /// Number of threads that share one row. Each of them holds eight consecutive values.
 const ROW_THREADS: u32 = 16;
@@ -62,9 +67,9 @@ pub(super) fn arguments<'o>(workload: &Workload, arrays: &Arrays<'o>) -> Vec<Cud
 }
 
 /// Elementwise expressions of the statistics of a row. [`schedule`] decides which thread evaluates them and how the
-/// threads of a row combine their sums. The sum `r` adds the products of the output and its cotangent in
-/// a row. The backward kernel subtracts it from the cotangents of the probabilities of that row. The portable
-/// definitions store `-r` and add it, because it is the cotangent of the total weight of a row.
+/// threads of a row combine their sums. The sum `r` adds the products of the output and its cotangent in a row.
+/// The backward kernel subtracts it from the cotangents of the probabilities of that row. The portable definitions
+/// store `-r` and add it, because it is the cotangent of the total weight of a row.
 pub(super) trait RowFormulas {
     /// Adds the contribution of one channel to the sum of its row.
     fn accumulate<'k>(
@@ -236,28 +241,32 @@ fn zero_tile<'k>(k: KernelBuilder<'k>, tile: Pointer<'k, Global, f32>) {
 
 #[cfg(test)]
 mod tests {
-    use ryft::cuda::kernels::ptx::Target;
-
-    use crate::benchmark::synthetic;
-    use crate::graph::Kernel;
-    use crate::tests::{float_bytes, launch};
+    use crate::kernels::ptx::attention::graph::Kernel;
+    use crate::kernels::ptx::attention::tests::{float_bytes, launch, synthetic};
+    use crate::kernels::ptx::targets::Target;
 
     use super::*;
 
     /// Returns the values of a `BF16` array.
     fn widen(bytes: &[u8]) -> Vec<f32> {
-        bytes.chunks_exact(2).map(|value| f32::from_le_bytes([0, 0, value[0], value[1]])).collect()
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|value| f32::from_le_bytes([0, 0, value[0], value[1]]))
+            .collect()
     }
 
     /// Returns the sum of the products of two rows of 128 values in the order of the kernel.
     fn row_product(left: &[f32], right: &[f32]) -> f32 {
-        let chunks = left.chunks_exact(8).zip(right.chunks_exact(8));
+        let chunks = left.as_chunks::<8>().0.iter().zip(right.as_chunks::<8>().0);
         let mut sums = chunks
             .map(|(left, right)| left.iter().zip(right).fold(0f32, |sum, (left, right)| left.mul_add(*right, sum)))
             .collect::<Vec<_>>();
         while sums.len() > 1 {
-            sums = sums.chunks_exact(2).map(|pair| pair[0] + pair[1]).collect();
+            sums = sums.as_chunks::<2>().0.iter().map(|pair| pair[0] + pair[1]).collect();
         }
+
         sums[0]
     }
 
@@ -275,6 +284,7 @@ mod tests {
             (Array::OutputCotangent, cotangent.clone()),
             (Array::LogNormalizer, float_bytes(&normalizers)),
         ];
+
         let results = [Array::RowNormalizer, Array::RowSum, Array::QueryAccumulator];
         let [row_normalizers, row_sums, accumulator] = launch(
             workload,
@@ -300,6 +310,7 @@ mod tests {
                 expected_sums.push(row_product(&output[range.clone()], &cotangent[range]));
             }
         }
+
         assert!(row_normalizers == float_bytes(&expected_normalizers), "the normalizers differ for {workload:?}");
         assert!(row_sums == float_bytes(&expected_sums), "the row sums differ for {workload:?}");
         assert!(accumulator.iter().all(|byte| *byte == 0), "the accumulator is not zero for {workload:?}");
@@ -324,6 +335,7 @@ mod tests {
             check_program(workload);
             check_program(workload.with_pack_factor(3 - workload.pack_factor()).unwrap());
         }
+
         check_program(Workload::new(256, 4, 1, 128).unwrap());
     }
 

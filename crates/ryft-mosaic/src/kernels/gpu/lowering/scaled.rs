@@ -787,7 +787,7 @@ mod tests {
         let pair = plan.matrix.pair(&kernel, id).unwrap();
         let entry = definition.body().entry_region_ref();
         let starts = capture_starts(entry, None);
-        let copies = plan_product_loop(&kernel, id, 2, &starts, &[]).unwrap();
+        let copies = plan_product_loop(&kernel, id, 2, &starts, &[], false).unwrap();
         let scaled = ScaledProducts::new(&kernel, id, pair, &copies, &plan.matrix).unwrap();
 
         // Only the invariant matrix and its scales replace reads and loop captures.
@@ -805,7 +805,7 @@ mod tests {
         assert!(plan.shared_memory.bytes <= 40 * 1024);
 
         // A third copy slot would allow a packed slot to be overwritten before its previous use finishes.
-        let copies = plan_product_loop(&kernel, id, 3, &starts, &[]).unwrap();
+        let copies = plan_product_loop(&kernel, id, 3, &starts, &[], false).unwrap();
         assert!(ScaledProducts::new(&kernel, id, pair, &copies, &plan.matrix).is_none());
 
         // If the second slot cannot fit, the ordinary plan must remain available.

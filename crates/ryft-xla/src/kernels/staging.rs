@@ -62,8 +62,9 @@ use crate::kernels::caching::KernelArtifact;
 use crate::kernels::tuning::SharedKernelCompiler;
 use crate::kernels::{
     CustomCallOperationKernelExtension, KernelCallError, KernelCallKey, KernelCustomCallAdapter,
-    PEER_COLLECTIVE_OUTPUTS_ATTRIBUTE, PEER_COUNTERS_ATTRIBUTE, VerifiedKernelCompilationExtension, loop_configuration,
-    placed_custom_call, unbound_kernel_axis_message, validate_kernel_input_sharding,
+    PEER_COLLECTIVE_INPUTS_ATTRIBUTE, PEER_COLLECTIVE_OUTPUTS_ATTRIBUTE, PEER_COUNTERS_ATTRIBUTE,
+    VerifiedKernelCompilationExtension, loop_configuration, placed_custom_call, unbound_kernel_axis_message,
+    validate_kernel_input_sharding,
 };
 use crate::lowering::programs::{CallTraversal, RegionLoweringExtension};
 use crate::lowering::rules::LoweringRules;
@@ -1678,26 +1679,31 @@ impl<Extension: PortableKernelExtension + Into<KernelExtension>> PeerKernelBindi
     /// does not ensure this by itself, it [requires a final rendezvous](PeerProtocol::requires_final_rendezvous).
     ///
     /// If the devices of the mesh belong to several processes, one device cannot use the ordinary address of a buffer
-    /// on another one. The custom call must then only access outputs of other devices, which `collective_outputs`
-    /// lists together with the counters, and must return an error if a device cannot map the memory of another one.
+    /// on another one. The custom call must then only access buffers of other devices, including the counters, that
+    /// `collective_inputs` or `collective_outputs` lists. It must return an error if a device cannot map the memory of
+    /// another one.
     ///
     /// # Parameters
     ///
     ///   - `protocol`: Verified protocol that the native compiler implements.
     ///   - `binding`: Compiler for the local kernel body.
     ///   - `counters`: Number of private counter words on each device.
-    ///   - `collective_outputs`: Increasing indices of the call outputs that XLA must allocate in collective memory,
-    ///     which supports symmetric addresses. The index immediately after the ordinary outputs selects the
-    ///     counters and their aliased input. Pass an empty slice if the handler needs none.
+    ///   - `collective_inputs`: Increasing indices of the ordinary call inputs that XLA must allocate in collective
+    ///     memory, which supports symmetric addresses. XLA first copies such an input if it is a constant or an input
+    ///     of the whole program. Pass an empty slice if the handler needs none.
+    ///   - `collective_outputs`: Increasing indices of the call outputs that XLA must allocate in collective memory.
+    ///     The index immediately after the ordinary outputs selects the counters and their aliased input. Pass an
+    ///     empty slice if the handler needs none.
     ///
     /// # Errors
     ///
-    /// Rejects unchecked protocols, unsupported bindings, empty counter allocations, collective outputs that are
-    /// repeated, unordered or out of range, and meshes other than a single manual axis in contiguous device order.
+    /// Rejects unchecked protocols, unsupported bindings, empty counter allocations, collective inputs or outputs that
+    /// are repeated, unordered or out of range, and meshes other than a single manual axis in contiguous device order.
     pub unsafe fn new<const N: usize>(
         protocol: &PeerProtocol<'_, N, Extension>,
         mut binding: KernelCompilerBinding,
         counters: u32,
+        collective_inputs: &[usize],
         collective_outputs: &[usize],
     ) -> Result<Self, KernelCallError> {
         let kernel = protocol.kernel();
@@ -1727,13 +1733,19 @@ impl<Extension: PortableKernelExtension + Into<KernelExtension>> PeerKernelBindi
         }
 
         // The private counters follow the ordinary outputs and are the only result that aliases an input.
-        let output_count = kernel.definition().operation().parameter_output_types().count();
-        if !collective_outputs.is_sorted_by(|first, second| first < second)
-            || collective_outputs.last().is_some_and(|&index| index > output_count)
+        let operation = kernel.definition().operation();
+        let input_count = operation.parameter_input_types().count();
+        let output_count = operation.parameter_output_types().count() + 1;
+        for (kind, indices, count) in
+            [("inputs", collective_inputs, input_count), ("outputs", collective_outputs, output_count)]
         {
-            return Err(KernelCallError::Invalid {
-                message: "native peer calls require increasing indices of collective outputs within range".into(),
-            });
+            if !indices.is_sorted_by(|first, second| first < second)
+                || indices.last().is_some_and(|&index| index >= count)
+            {
+                return Err(KernelCallError::Invalid {
+                    message: format!("native peer calls require increasing indices of collective {kind} within range"),
+                });
+            }
         }
 
         binding.peers = Some(Arc::new(PeerKernelCall {
@@ -1741,6 +1753,7 @@ impl<Extension: PortableKernelExtension + Into<KernelExtension>> PeerKernelBindi
             definition: kernel.definition().semantic_key()?,
             configuration: binding.configuration.clone(),
             counters,
+            collective_inputs: collective_inputs.iter().map(|&index| index as u64).collect(),
             collective_outputs: collective_outputs.iter().map(|&index| index as u64).collect(),
         }));
 
@@ -1815,6 +1828,9 @@ struct PeerKernelCall {
 
     /// Number of private `U32` words on each device.
     counters: u32,
+
+    /// Increasing indices of the inputs to allocate in collective memory.
+    collective_inputs: Vec<u64>,
 
     /// Increasing indices of the outputs to allocate in collective memory.
     collective_outputs: Vec<u64>,
@@ -2860,7 +2876,9 @@ pub(crate) fn select_kernels(
                 match operation {
                     Operation::Array(ArrayOperation::CustomCall(call)) | Operation::CustomCall(call)
                         if call.attributes().iter().any(|(name, _)| {
-                            name == PEER_COUNTERS_ATTRIBUTE || name == PEER_COLLECTIVE_OUTPUTS_ATTRIBUTE
+                            name == PEER_COUNTERS_ATTRIBUTE
+                                || name == PEER_COLLECTIVE_INPUTS_ATTRIBUTE
+                                || name == PEER_COLLECTIVE_OUTPUTS_ATTRIBUTE
                         }) =>
                     {
                         // Only selection can attach a peer allocation after checking all enclosing regions.
@@ -3048,9 +3066,13 @@ pub(crate) fn select_kernels(
                         let mut compiled = placed_custom_call(&compiled, &actual_input_types, &output_types)?;
                         if let Some(peers) = peers {
                             compiled = compiled.with_attribute(PEER_COUNTERS_ATTRIBUTE, peers.counters);
-                            if !peers.collective_outputs.is_empty() {
-                                let outputs = peers.collective_outputs.clone();
-                                compiled = compiled.with_attribute(PEER_COLLECTIVE_OUTPUTS_ATTRIBUTE, outputs);
+                            for (attribute, indices) in [
+                                (PEER_COLLECTIVE_INPUTS_ATTRIBUTE, &peers.collective_inputs),
+                                (PEER_COLLECTIVE_OUTPUTS_ATTRIBUTE, &peers.collective_outputs),
+                            ] {
+                                if !indices.is_empty() {
+                                    compiled = compiled.with_attribute(attribute, indices.clone());
+                                }
                             }
                         }
 
@@ -8970,6 +8992,7 @@ pub(super) mod tests {
     /// [`peer_copy_session`]. Every device receives its own input again.
     fn native_round_trip(
         options: &CompilationOptions,
+        collective_inputs: &[usize],
         collective_outputs: &[usize],
     ) -> Result<(PeerKernel, PeerKernelBinding<NoKernelExtension>), Error> {
         #[kernel(crate = "ryft_kernels")]
@@ -8989,7 +9012,8 @@ pub(super) mod tests {
         let compiler = options.kernel_compiler_binding().unwrap().clone();
 
         // SAFETY: This CPU handler implements the round trip with one local copy and three private counters.
-        let native = unsafe { PeerKernelBinding::new(&protocol, compiler, 3, collective_outputs) }.unwrap();
+        let native =
+            unsafe { PeerKernelBinding::new(&protocol, compiler, 3, collective_inputs, collective_outputs) }.unwrap();
         Ok((kernel, native))
     }
 
@@ -9001,7 +9025,7 @@ pub(super) mod tests {
         let steps = [PeerStep::Run, publish, PeerStep::Wait { semaphore: 0, count: 2 }];
         let check = |protocol: &PeerProtocol<'_, 2>, compiler: &KernelCompilerBinding, counters, expected: &str| {
             // SAFETY: Construction must fail, so no compiler or handler can receive this protocol.
-            let result = unsafe { PeerKernelBinding::new(protocol, compiler.clone(), counters, &[]) };
+            let result = unsafe { PeerKernelBinding::new(protocol, compiler.clone(), counters, &[], &[]) };
             let Err(KernelCallError::Invalid { message }) = result else {
                 panic!("expected an invalid native peer binding");
             };
@@ -9014,7 +9038,7 @@ pub(super) mod tests {
         check(&protocol, compiler, 0, message);
 
         // A binding that already belongs to one protocol cannot serve another.
-        let (_, native) = native_round_trip(&options, &[])?;
+        let (_, native) = native_round_trip(&options, &[], &[])?;
         check(&protocol, native.binding(), 3, message);
 
         // SAFETY: The same steps pass verification above and are never submitted for execution.
@@ -9026,7 +9050,7 @@ pub(super) mod tests {
         let shared = DeviceMesh::new(options.mesh().logical_mesh().clone(), devices)?;
         let protocol = kernel.verify_protocol(&shared, [&steps, &steps])?;
         // SAFETY: Nothing submits this protocol for execution.
-        assert!(unsafe { PeerKernelBinding::new(&protocol, compiler.clone(), 3, &[0, 1]) }.is_ok());
+        assert!(unsafe { PeerKernelBinding::new(&protocol, compiler.clone(), 3, &[], &[0, 1]) }.is_ok());
         let devices = options.mesh().devices().iter().rev().cloned().collect();
         let reversed = DeviceMesh::new(options.mesh().logical_mesh().clone(), devices)?;
         let protocol = kernel.verify_protocol(&reversed, [&steps, &steps])?;
@@ -9045,17 +9069,16 @@ pub(super) mod tests {
         let protocol = kernel.verify_protocol(options.mesh(), [&steps, &steps])?;
         check(&protocol, compiler, 3, "native peer calls support only direct input and output bindings");
 
-        // The kernel has one output followed by the counters, so index 2 is out of range.
+        // The kernel has one input, and one output followed by the counters. Both ranges end there.
         let kernel = PeerKernel::new(add_one_definition(), vec![PeerBinding::Output { parameter: 1 }]).unwrap();
         let protocol = kernel.verify_protocol(options.mesh(), [&steps, &steps])?;
-        for outputs in [&[2][..], &[0, 0]] {
+        for (inputs, outputs, kind) in
+            [(&[1][..], &[][..], "inputs"), (&[0, 0], &[], "inputs"), (&[], &[2], "outputs"), (&[], &[0, 0], "outputs")]
+        {
             // SAFETY: Construction must fail, so no compiler or handler can receive this protocol.
-            let result = unsafe { PeerKernelBinding::new(&protocol, compiler.clone(), 3, outputs) };
-            assert!(matches!(
-                result.map(|_| ()),
-                Err(KernelCallError::Invalid { message })
-                    if message == "native peer calls require increasing indices of collective outputs within range",
-            ));
+            let result = unsafe { PeerKernelBinding::new(&protocol, compiler.clone(), 3, inputs, outputs) };
+            let expected = format!("native peer calls require increasing indices of collective {kind} within range");
+            assert!(matches!(result.map(|_| ()), Err(KernelCallError::Invalid { message }) if message == expected));
         }
         Ok(())
     }
@@ -9063,7 +9086,7 @@ pub(super) mod tests {
     #[test]
     fn test_peer_kernel_binding_stage() -> Result<(), Error> {
         let (session, options) = peer_copy_session(2)?;
-        let (kernel, native) = native_round_trip(&options, &[])?;
+        let (kernel, native) = native_round_trip(&options, &[], &[])?;
         let program = trace_peer_call(&kernel, |context, inputs| native.stage(context, inputs))?;
         assert!(program.to_string().contains("= peer[mesh=['device'=2:manual], counters=3] kernel_call ["));
         let mesh = options.mesh().clone();
@@ -9085,16 +9108,16 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn test_peer_kernel_binding_stage_collective_outputs() -> Result<(), Error> {
+    fn test_peer_kernel_binding_stage_collective_memory() -> Result<(), Error> {
         let (session, options) = peer_copy_session(2)?;
-        for outputs in [&[][..], &[0], &[0, 1]] {
-            let (kernel, native) = native_round_trip(&options, outputs)?;
+        for (inputs, outputs) in [(&[][..], &[][..]), (&[], &[0]), (&[], &[0, 1]), (&[0], &[])] {
+            let (kernel, native) = native_round_trip(&options, inputs, outputs)?;
             let program = trace_peer_call(&kernel, |context, inputs| native.stage(context, inputs))?;
             let options = options.clone().with_kernel_compiler_binding(native.binding().clone());
             let lowered = session.lower_program(&program, 0, &options)?;
             let module = lowered.stable_hlo();
             assert_eq!(module.contains("results_memory_spaces"), !outputs.is_empty());
-            assert_eq!(module.contains("operands_memory_spaces"), outputs.contains(&1));
+            assert_eq!(module.contains("operands_memory_spaces"), !inputs.is_empty() || outputs.contains(&1));
             assert!(!lowered.stable_hlo().contains("ryft.kernel.peer"));
         }
         Ok(())
@@ -9103,7 +9126,7 @@ pub(super) mod tests {
     #[test]
     fn test_peer_kernel_binding_stage_invalid_mesh() -> Result<(), Error> {
         let (_, options) = peer_copy_session(2)?;
-        let (_, native) = native_round_trip(&options, &[])?;
+        let (_, native) = native_round_trip(&options, &[], &[])?;
         let message = "native peer call requires checked manual mesh `['device'=2:manual]`";
         let expected = ProgramError::Type(TypeError::invalid(message));
         assert_eq!(native.stage(&TestContext::new(), &[]).unwrap_err(), expected);
@@ -9122,7 +9145,7 @@ pub(super) mod tests {
     #[test]
     fn test_peer_kernel_binding_stage_invalid_calls() -> Result<(), Error> {
         let (session, options) = peer_copy_session(2)?;
-        let (kernel, native) = native_round_trip(&options, &[])?;
+        let (kernel, native) = native_round_trip(&options, &[], &[])?;
         let program = trace_peer_call(&kernel, |context, inputs| native.stage(context, inputs))?;
         let paired = options.clone().with_kernel_compiler_binding(native.binding().clone());
         let check = |program: &FlatProgram<Session>, options: &CompilationOptions, expected: &str| {
@@ -9201,6 +9224,7 @@ pub(super) mod tests {
         let operation = CustomCallOperation::new("ryft.test.forged", vec![output.clone()]);
         for forged in [
             operation.clone().with_attribute(PEER_COUNTERS_ATTRIBUTE, 3u32),
+            operation.clone().with_attribute(PEER_COLLECTIVE_INPUTS_ATTRIBUTE, vec![0u64]),
             operation.with_attribute(PEER_COLLECTIVE_OUTPUTS_ATTRIBUTE, vec![0u64]),
         ] {
             let (_, forged) = TestContext::trace(

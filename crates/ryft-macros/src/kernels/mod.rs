@@ -440,13 +440,24 @@ impl KernelCodeGenerator {
             || self.parameters.iter().any(|parameter| parameter.peer.is_some())
     }
 
-    /// Functions in the generated module hide same-named constants and helpers from its `use super::*` import. Inline
-    /// helpers stay in the author's module and only portable kernels generate `prepare` and `specialize`. A const
-    /// parameter or an unrolled index already resolves inside the definition.
+    /// An enclosing kernel supplies the tile traversal. The definition checks window shapes and purity once the input
+    /// types are known.
+    fn generates_inline_pullback(&self) -> bool {
+        !self.definition_only()
+            && self.axes().is_empty()
+            && self.tiled_output().is_none()
+            && self.arguments().next().is_some()
+            && self.arguments().all(|parameter| parameter.access == Access::Input)
+    }
+
+    /// Functions in the generated module hide same-named constants and helpers from its `use super::*` import.
+    /// Inline helpers stay in the author's module. A const parameter or unrolled index resolves inside the definition.
     fn shadows_parent_item(&self, name: &syn::Ident, scope: Option<&Scope>) -> bool {
         let name = name.unraw();
         self.inline.is_none()
-            && (name == "definition" || (name == "prepare" || name == "specialize") && !self.definition_only())
+            && (name == "definition"
+                || (name == "prepare" || name == "specialize") && !self.definition_only()
+                || name == "inline_pullback_for_accumulation" && self.generates_inline_pullback())
             && !scope.is_some_and(|scope| scope.contains(&name))
             && !self.generics.const_params().any(|parameter| same_name(&parameter.ident, &name))
     }
@@ -501,18 +512,26 @@ impl KernelCodeGenerator {
         let visibility = &function.vis;
         let name = &function.sig.ident;
         let definition = if companions { quote!(self::definition) } else { quote!(#name::definition) };
-        let sources = arguments.iter().map(|argument| {
-            if companions { quote!(#argument.clone()) } else { quote!(#core::Typed::r#type(#argument).into_owned()) }
-        });
-        let build = quote! {
-            #(
-                let #types = #sources
-                    .with_sharding(::core::option::Option::<#core::Sharding>::None)
-                    .map_err(#core::TypeError::from)?;
-            )*
 
-            let __kernel_definition = #definition #specialization(#(&#types),*)
-                .map_err(#core::ProgramError::custom)?;
+        // Specialization starts with types. The ordinary call and the inline pullback start with values.
+        let build = |from_types: bool| {
+            let sources = arguments.iter().map(|argument| {
+                if from_types {
+                    quote!(#argument.clone())
+                } else {
+                    quote!(#core::Typed::r#type(#argument).into_owned())
+                }
+            });
+            quote! {
+                #(
+                    let #types = #sources
+                        .with_sharding(::core::option::Option::<#core::Sharding>::None)
+                        .map_err(#core::TypeError::from)?;
+                )*
+
+                let __kernel_definition = #definition #specialization(#(&#types),*)
+                    .map_err(#core::ProgramError::custom)?;
+            }
         };
 
         if companions {
@@ -541,6 +560,9 @@ impl KernelCodeGenerator {
                 )?
             };
 
+            let pullback =
+                self.generates_inline_pullback().then(|| self.generate_inline_pullback(&arguments, build(false)));
+            let build = build(true);
             let signature = quote! {
                 #build
                 let __kernel_signature =
@@ -693,9 +715,12 @@ impl KernelCodeGenerator {
                     #prepare
                     ::core::result::Result::Ok((__kernel_definition, __kernel_inputs, __kernel_finish))
                 }
+
+                #pullback
             };
         }
 
+        let build = build(false);
         let unpack = self.unpack_results(&outputs);
         quote! {
             #(#documentation)*
@@ -738,6 +763,52 @@ impl KernelCodeGenerator {
                 expected: #count,
                 actual: __kernel_outputs.len(),
             })?;
+        }
+    }
+
+    /// Infers the physical definition from the primal tiles, then passes those same tiles with their placement to the
+    /// pullback. Use the reserved prefix for generated parameters so that the kernel can declare its own context,
+    /// extension or count names.
+    fn generate_inline_pullback(&self, arguments: &[&syn::Ident], build: TokenStream) -> TokenStream {
+        let Self { kernels, core, .. } = self;
+        let parameters = self.generics.params.iter();
+        let constraints = self.generics.where_clause.iter().flat_map(|clause| &clause.predicates);
+        let count = Literal::usize_unsuffixed(arguments.len());
+        let tile = quote!(#core::ProjectedValue<#core::ArrayType, #core::Tracer<__kernel_context>>);
+        quote! {
+            /// Infers the [`definition`] from the input tiles in declaration order and inlines its pullback.
+            /// Pair each seeded output index with its cotangent and each saved output index with its value from
+            /// the same forward evaluation. The result follows the selected input order, with half-precision
+            /// cotangents returned in `F32` for accumulation.
+            ///
+            /// # Errors
+            ///
+            /// Returns an error if the definition is invalid, the kernel cannot be differentiated or inlined
+            /// as a pure whole tile, or the selections or tile types are invalid.
+            #[allow(non_camel_case_types, non_upper_case_globals, clippy::type_complexity)]
+            pub fn inline_pullback_for_accumulation<
+                #(#parameters,)* __kernel_context, __kernel_extension, const __kernel_count: ::core::primitive::usize,
+            >(
+                __kernel_primals: &[&#tile; #count],
+                __kernel_input_indices: [::core::primitive::usize; __kernel_count],
+                __kernel_seeds: &[(::core::primitive::usize, &#tile)],
+                __kernel_saved_outputs: &[(::core::primitive::usize, &#tile)],
+            ) -> ::core::result::Result<[#tile; __kernel_count], #core::ProgramError>
+            where
+                __kernel_context: #core::StagingContext<
+                    Type = #core::ArrayIrType,
+                    Constant = #core::ArrayIrValue<#core::Array>,
+                    Operation = #kernels::KernelOperation<__kernel_extension>,
+                >,
+                __kernel_extension: #kernels::KernelExtension,
+                #(#constraints,)*
+            {
+                let [#(#arguments),*] = *__kernel_primals;
+                #build
+                __kernel_definition.inline_pullback_for_accumulation(
+                    __kernel_primals, __kernel_input_indices, __kernel_seeds, __kernel_saved_outputs,
+                )
+            }
         }
     }
 
@@ -4197,7 +4268,10 @@ mod tests {
                 (function.sig.ident.to_string(), function)
             })
             .collect::<BTreeMap<_, _>>();
-        assert_eq!(functions.keys().map(String::as_str).collect::<Vec<_>>(), ["definition", "prepare", "specialize"]);
+        assert_eq!(
+            functions.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["definition", "inline_pullback_for_accumulation", "prepare", "specialize"],
+        );
 
         // Only the definition receives the unplaced type. Preparation reuses the resulting binder.
         let specialize: Vec<syn::Stmt> = parse_quote! {
@@ -4218,6 +4292,20 @@ mod tests {
             ::core::result::Result::Ok((__kernel_definition, __kernel_inputs, __kernel_finish))
         };
         assert_eq!(functions["prepare"].block.stmts, prepare);
+
+        // The pullback infers the same physical type as the callable, then uses the original placed values.
+        let pullback: Vec<syn::Stmt> = parse_quote! {
+            let [input] = *__kernel_primals;
+            let __kernel_input_type = kernels::__private::core::Typed::r#type(input).into_owned()
+                .with_sharding(::core::option::Option::<kernels::__private::core::Sharding>::None)
+                .map_err(kernels::__private::core::TypeError::from)?;
+            let __kernel_definition = self::definition(&__kernel_input_type)
+                .map_err(kernels::__private::core::ProgramError::custom)?;
+            __kernel_definition.inline_pullback_for_accumulation(
+                __kernel_primals, __kernel_input_indices, __kernel_seeds, __kernel_saved_outputs,
+            )
+        };
+        assert_eq!(functions["inline_pullback_for_accumulation"].block.stmts, pullback);
 
         // Invalid kernels expand to diagnostics without emitting either generated item.
         assert_eq!(
@@ -4496,6 +4584,33 @@ mod tests {
             vec!["i", "k"],
         );
         assert!(generator().axes().is_empty());
+    }
+
+    #[test]
+    fn test_kernel_code_generator_generates_inline_pullback() {
+        let square = parse_quote! {
+            fn square(
+                #[input(data_type = F32, rank = 0)] x: &Array,
+                #[output(data_type = F32, shape = [])] y: &mut Array,
+            ) {
+                y.store(x.load() * x.load());
+            }
+        };
+        let portable = KernelParser::new(quote!()).extract_code_generator(&square).unwrap();
+        assert!(portable.generates_inline_pullback());
+
+        // Both an explicit grid and an output tile introduce traversal outside the body.
+        let gridded = KernelParser::new(quote!(grid(i = 1))).extract_code_generator(&square).unwrap();
+        assert!(!gridded.generates_inline_pullback());
+        assert!(!generator().generates_inline_pullback());
+
+        let mut launch = portable;
+        launch.parameters[0].access = Access::Inout;
+        assert!(!launch.generates_inline_pullback());
+        launch.parameters[0].access = Access::Prefetch;
+        assert!(!launch.generates_inline_pullback());
+        launch.parameters.remove(0);
+        assert!(!launch.generates_inline_pullback());
     }
 
     #[test]

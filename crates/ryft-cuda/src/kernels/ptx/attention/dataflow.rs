@@ -19,17 +19,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Add, Mul, Range, Sub};
 
-use ryft::cuda::kernels::ptx::{Elementwise, ElementwiseArithmetic, ElementwiseSource, Error};
-use ryft::kernels::{
-    BlockWindow, GridExecution, KernelCompilationError, KernelInstructionLocation, KernelOperation, KernelParameter,
-    KernelProducers, VerifiedKernel,
-};
-use ryft::{
+use ryft_core::{
     AddOperation, Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayOperation, ArrayType, Atom,
     ComparisonDirection, ConvertElementTypeOperation, DataType, DimensionOperation, DimensionValue, DivOperation,
     Instruction, InstructionId, MaxOperation, MulOperation, Operation, Region, RegionId, Reshape, ReshapeOperation,
     SubOperation, Transpose, Typed, ValueId,
 };
+use ryft_kernels::{
+    BlockWindow, GridExecution, KernelCompilationError, KernelInstructionLocation, KernelOperation, KernelParameter,
+    KernelProducers, VerifiedKernel,
+};
+
+use crate::kernels::ptx::errors::Error;
+use crate::kernels::ptx::portable::{Elementwise, ElementwiseArithmetic, ElementwiseSource};
+
+/// Name of the compiler in errors.
+const OWNER: &str = "ptx attention";
 
 /// Result of matching a definition.
 pub(super) type Result<T> = std::result::Result<T, KernelCompilationError<Error>>;
@@ -506,6 +511,7 @@ impl<'o> Dataflow<'o> {
         {
             return Err(error());
         }
+
         self.claim(addition)?;
         self.claim(multiplication)?;
         Ok(result)
@@ -681,6 +687,7 @@ impl<'o> Dataflow<'o> {
             {
                 return Ok(Affine::variable(Affine::VISIT));
             }
+
             // A verified definition has no scalars after the coordinates, because it needs none before its launch.
             let parameters = self.kernel.definition().operation().parameters().len();
             let coordinate = self.parameter(value).and_then(|position| position.checked_sub(parameters));
@@ -808,6 +815,7 @@ impl<'o> Dataflow<'o> {
         let is_scalar = self.shape(self.output(id)).is_some_and(|(data_type, extents)| {
             matches!(data_type, DataType::U32 | DataType::I64 | DataType::Boolean) && extents.is_empty()
         });
+
         result
             .filter(|values| is_scalar && values.iter().all(|value| (0..1 << 32).contains(value)))
             .ok_or_else(|| self.unsupported(id, "a scalar below 2³² that follows from the length"))
@@ -913,9 +921,6 @@ fn is_multiplication(operation: &ArrayOperation<Array>) -> bool {
     matches!(operation, ArrayOperation::Mul(multiplication) if *multiplication == MulOperation::default())
 }
 
-/// Name of the compiler in errors.
-const OWNER: &str = "ptx attention";
-
 /// Returns an error that does not belong to a single instruction.
 pub(super) fn mismatch(subject: &'static str, capability: impl Into<String>) -> KernelCompilationError<Error> {
     KernelCompilationError::unsupported(OWNER, subject, "definition", capability)
@@ -951,13 +956,13 @@ fn integer(value: &ArrayIrValue<Array>) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use ryft::kernel;
-    use ryft::kernels::KernelDefinition;
+    use ryft_kernels::KernelDefinition;
+    use ryft_macros::kernel;
 
     use super::*;
 
     /// Adds the tiles from the row of the grid on, and stores the transposed sum.
-    #[kernel(grid(row = 4))]
+    #[kernel(crate = "ryft_kernels", grid(row = 4))]
     fn sums(#[input(data_type = F32, rank = 2)] values: &Array, #[inout(data_type = F32, rank = 2)] total: &mut Array) {
         let tiles = values.tiles([2, 8]).pad(0.0);
         let updates = total.tiles([8, 2]);
@@ -969,11 +974,12 @@ mod tests {
             sum += tiles.load([(row as u32) + visit, 0u32]);
             visit += 1u32;
         }
+
         updates.reduce_sum([0u32, 0u32], sum.transpose([1, 0]));
     }
 
     /// Loads the tile whose row is computed as `CONVERSION` selects, after 100 rows for each point of the grid.
-    #[kernel(grid(row = 4))]
+    #[kernel(crate = "ryft_kernels", grid(row = 4))]
     fn converted<const CONVERSION: usize>(
         #[input(data_type = F32, rank = 2)] values: &Array,
         #[output(data_type = F32, shape = [4, 8], block = [1, 8], index = [row, 0])] outputs: &mut Array,
@@ -991,12 +997,13 @@ mod tests {
         } else {
             (first as f32) as u32
         };
+
         let tiles = values.tiles([1, 8]).pad(0.0);
         outputs.store(tiles.load([index, 0u32]));
     }
 
     /// Copies one row after the other.
-    #[kernel(grid(row = sequential(4)))]
+    #[kernel(crate = "ryft_kernels", grid(row = sequential(4)))]
     fn ordered(
         #[input(data_type = F32, rank = 2, block = [1, 8], index = [row, 0])] values: &Array,
         #[output(data_type = F32, shape = [4, 8], block = [1, 8], index = [row, 0])] outputs: &mut Array,
@@ -1005,7 +1012,7 @@ mod tests {
     }
 
     /// Counts the visits of its loop with 32-bit signed integers.
-    #[kernel(grid(row = 4))]
+    #[kernel(crate = "ryft_kernels", grid(row = 4))]
     fn signed(#[output(data_type = F32, shape = [4, 8], block = [1, 8], index = [row, 0])] outputs: &mut Array) {
         let count = 4i32 - (row as i32);
         let mut sum = zeros::<f32>([1, 8]);
@@ -1015,11 +1022,12 @@ mod tests {
             sum += 1.0f32.broadcast([1, 8], []);
             visit += 1i32;
         }
+
         outputs.store(sum);
     }
 
     /// Counts its visits from a length. The count is correct if `DEFECT` is zero. Any other value selects one change.
-    #[kernel(grid(row = 2, tile = 4))]
+    #[kernel(crate = "ryft_kernels", grid(row = 2, tile = 4))]
     fn counted<const DEFECT: usize>(
         #[output(data_type = F32, shape = [8, 8], block = [1, 8], index = [row * 4 + tile, 0])] outputs: &mut Array,
         #[input(data_type = U32, rank = 0)] length: &Array,
@@ -1046,6 +1054,7 @@ mod tests {
         } else {
             select(first < end, blocks.maximum(1u32), 1u32)
         };
+
         let mut sum = zeros::<f32>([1, 8]);
         let mut visit = 0u32;
         #[bound(4)]
@@ -1053,6 +1062,7 @@ mod tests {
             sum += 1.0f32.broadcast([1, 8], []);
             visit += 1u32;
         }
+
         outputs.store(sum);
     }
 
@@ -1148,6 +1158,7 @@ mod tests {
             let index = flow.affine(flow.input(load, 1))?;
             Ok((index, [0, 1, 2, 3].map(|row| flow.is_exact(&[row, 0, 0, 0, 0, 0]))))
         };
+
         let values = ArrayType::new_static(DataType::F32, [400, 8]);
         let expected = Affine::variable(0) * 100;
         for (definition, is_exact) in [
@@ -1176,6 +1187,7 @@ mod tests {
         for position in [1, 2] {
             flow.affine(flow.input(store, position)).unwrap();
         }
+
         assert_eq!(flow.parameter(flow.input(store, 0)), Some(1));
 
         // Following the stored value covers its transposition, the loop and the addition.

@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Fixed
+
+- A lookup that cannot reach the remote directory of a `DiskCache` no longer sends its failed request a second time,
+  which doubled the wait.
+
 ## [0.0.6] - 2027-01-01
 
 ### Added

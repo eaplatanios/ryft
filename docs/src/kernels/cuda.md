@@ -265,6 +265,33 @@ artifact from another producer in an XLA program, see the
 [XLA integration](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#xla-integration) of
 `ryft-cuda`, whose `runtime_provider` carries the same kind of obligation for every program the session runs.
 
+## Choosing a Block Quantizer for XLA
+
+For a [block-scaled product](../operations/low-precision-arithmetic.md#block-scaling) on `sm_100a`, enable
+`cuda` and `xla` on `ryft`. Compile the quantizer's `SOURCE` with
+`nvcc -std=c++17 --ptx -arch=sm_100a --ftz=false`, pass the PTX bytes to its constructor and select it with
+`BlockScaledDotConfiguration::with_quantizer`. The [CUDA runtime provider][runtime-provider] requires trusted
+images and excludes graph capture.
+
+- [`Mxfp8Quantizer`][mxfp8] encodes a matrix twice, in blocks of 32 along rows and along columns. Both encodings
+  keep the original element order. For a contiguous, unpartitioned `BF16` matrix of shape `[1, M, K]` with `M`
+  and `K` divisible by 128, the packer writes the scales in the order cuBLASLt reads them. For example, contracting
+  `[1, 256, 512]` with `[1, 128, 512]` along the last axis of both inputs can use cuBLASLt even when the forward
+  product requests `BF16` accumulation and output. It accumulates in `F32` and writes `BF16`.
+- With `Nvfp4Quantizer`, choose a [`Nvfp4Recipe`][nvfp4-recipe] before training and save that choice with your
+  checkpoint. The default `Portable` recipe follows the portable rounding rule. `Native` uses a stochastic conversion
+  instruction, so replaying the same random state across recipes can give different codes.
+- To match Transformer Engine 2.22 on finite inputs using Ryft's own CUDA kernels, select
+  `Nvfp4Recipe::TransformerEngine`. Packing an activation with its Hadamard transform requires a whole `BF16`
+  matrix with both dimensions divisible by 128. For square weight tiles, use replicated `BF16` or `F32` weights
+  with both dimensions divisible by 16. The packer rounds them to `BF16` first. For stochastic rounding, the state
+  supplies a Philox seed and offset. Only the separate `TransformerEngineQuantizer` needs the
+  [`transformer-engine` feature](../reference/crates.md) and the NVIDIA library.
+
+[runtime-provider]: ../api/ryft_cuda/xla/fn.runtime_provider.html
+[mxfp8]: ../api/ryft_cuda/xla/struct.Mxfp8Quantizer.html
+[nvfp4-recipe]: ../api/ryft_cuda/xla/enum.Nvfp4Recipe.html
+
 ## Writing PTX in Rust
 
 PTX is the text form of a GPU program. Use `ryft::cuda::kernels::ptx` to generate it when you want to schedule
@@ -332,7 +359,7 @@ Pass the maps by value in signature order. Check the element type, tile extents 
 the kernel yourself. For an XLA call, use `CudaKernelParameterBinding::TensorMap` so the runtime can encode the map with
 the address of the current execution's buffer.
 
-The [device helper][ptx-device] owns the context, stream and allocations. The launcher borrows them. Its `launch` call
+[`ptx::Device`][ptx-device] owns the context, stream and allocations. The launcher borrows them. Its `launch` call
 is unsafe. Keep those resources alive until GPU completion, including after a submission error, and call `shutdown`
 after synchronization. To investigate register pressure, compare the request in `VerifiedProgram::resources` with
 `AssembledKernel::usage` and the register count that the driver reports through
@@ -340,25 +367,33 @@ after synchronization. To investigate register pressure, compare the request in 
 
 ### Comparing Two Schedules for Attention
 
-The [grouped-query attention example][ptx-attention] computes attention and its pullback. Run it from the checkout with
-the same driver and assembler requirements as above for GPU execution. On a host without a GPU, the following command
-still writes annotated PTX for three sequence lengths to `ptx-spark/`.
+The [single-file FlashAttention-4 tour][flash-attention-4] starts with four query rows on the CPU. Follow query 4
+as it visits key 4 and then keys 0 through 3. The program checks the output, log normalizers and three gradients
+against an independent `f64` calculation. Each relative error must be below 0.02.
+
+Use `--compare` to check whether the explicit and derived gradients produce identical PTX for the row statistics
+and backward kernels. The following command also writes the derived PTX with Rust source locations for all three
+sequence lengths to `ptx-spark/`. These checks work without CUDA.
 
 ```sh
-TARGET=sm_121 PTX=ptx-spark FORMULAS=derived \
+TARGET=sm_121 PTX=ptx-spark \
   cargo run --locked --release -p ryft --no-default-features --features ptx \
-  --example kernels_ptx_attention
+  --example kernels_flash_attention_4 -- --compare
 ```
 
 Repeat with `TARGET=sm_100a PTX=ptx-b200` and compare the forward passes. The DGX Spark (`sm_121`) uses `RegisterMatrix`
-to keep products in the registers of a warp. Only the B200 target supports `MatrixProduct` with tensor memory. Look for
-the `tcgen05` instructions there. On a matching GPU the example also replays a CUDA graph for the shortest sequence.
+to keep products in the registers of a warp. Look for `mma.sync` there and `tcgen05` on B200, which uses tensor
+memory. On a matching GPU with `ptxas`, the tour warms up the graph for the shortest sequence and reports the host
+time of one synchronized replay. To compare the three formula choices on shared input files, run
+[`flash_attention_4`](flash-attention-4.md#measure-a-pass-on-shared-inputs) from a checkout.
 
-With `FORMULAS=derived`, automatic differentiation supplies the gradient of one tile and the pullback of the final
-division. [`Elementwise`](../api/ryft_cuda/kernels/ptx/struct.Elementwise.html) extracts elementwise formulas from
-verified portable definitions. Both schedules can use the same formulas while choosing their own warps, copies and
-barriers. The `ptx` feature of `ryft` includes this support. If you depend directly on `ryft-cuda`, enable both `ptx`
-and `kernels` for `Elementwise`.
+Automatic differentiation supplies the gradient of one tile and the pullback of the final division.
+[`Elementwise`](../api/ryft_cuda/kernels/ptx/struct.Elementwise.html) extracts elementwise formulas from
+verified portable definitions. The example hands its forward, row statistics and backward definitions to
+[`attention::Workload::lower`](../api/ryft_cuda/kernels/ptx/attention/struct.Workload.html#method.lower).
+Both schedules can use the same formulas while choosing their own warps, copies and barriers. A mismatch reports
+the stage, target and reason. Inspect the programs with `LoweredPass::programs` before assembling them. The `ptx`
+feature of `ryft` includes this support. If you depend directly on `ryft-cuda`, enable both `ptx` and `kernels`.
 
 ## Further Examples
 
@@ -381,5 +416,5 @@ cargo run --locked -p ryft --features cutile,cuda-13 --example kernels_cutile
 
 [ptx-square]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#ptx-kernels
 [ptx-gram]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/ptx_matrix_product.rs
-[ptx-device]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/ptx_device.rs
-[ptx-attention]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/ptx_attention/main.rs
+[ptx-device]: ../api/ryft_cuda/kernels/ptx/struct.Device.html
+[flash-attention-4]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/flash_attention_4.rs

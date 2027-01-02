@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Changed
+
+- `PeerKernelBinding::new` now takes the indices of the inputs that XLA must allocate in collective memory, before those
+  of the outputs. Pass an empty slice to keep the previous behavior.
+
 ## [0.0.4] - 2027-01-01
 
 ### Added

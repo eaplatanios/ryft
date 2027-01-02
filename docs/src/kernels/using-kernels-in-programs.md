@@ -313,6 +313,35 @@ so saving just the rounded result will not remove the sum over the keys. Keeping
 extra array of the result's shape. Compare the cost of writing and reading these arrays with the work they replace,
 including the forward call in the comparison.
 
+### Inlining a Tile Pullback
+
+If your backward kernel already visits the tiles, let it choose when to add each contribution. Write the computation for
+one tile as a pure portable kernel. Suppose `weighted` takes $x$ and $y$ and returns $w = \exp(x)$ and $p = wy$. In a
+Rust helper inside the backward trace, call `weighted::inline_pullback_for_accumulation` with four lists. The generated
+function infers the definition from the input tiles. If you already have the definition, call
+[`KernelDefinition::inline_pullback_for_accumulation`][inline-pullback] directly.
+
+| Argument | Example | Meaning |
+| --- | --- | --- |
+| Primal tiles | `&[&x, &y]` | Supply all projected inputs in declaration order. |
+| Input indices | `[1, 0]` | Return the cotangent of $y$ first, then that of $x$. |
+| Seeds | `&[(1, &dp), (0, &dw)]` | Pair each selected output with its cotangent. |
+| Saved outputs | `&[(0, &w)]` | Reuse $w$ from the same forward evaluation. |
+
+The results are $\bar y = w\bar p$ and $\bar x = w(\bar w + y\bar p)$. Here output 0 has both a seed and a saved value.
+Remove `(0, &dw)` to give $w$ a direct weight of zero. Its contribution through $p$ remains, and saving $w$ still avoids
+recomputing the exponential.
+
+Use at least one input, separate outputs and whole tiles with static shapes and in-bounds windows. Leave the grid,
+output tiling, prefetching and mutable state to the enclosing kernel. Select each index at most once per list. Integer
+and Boolean inputs can control the computation, but you cannot request their cotangents.
+
+For `BF16` and `F16` inputs the helper returns `F32` cotangents so you can sum contributions before rounding. In the
+[FlashAttention-4 tour](cuda.md#comparing-two-schedules-for-attention), follow `tile_gradients` as it passes the
+cotangent of the probabilities from one pullback to the next and reuses the unrounded probabilities.
+
+[inline-pullback]: ../api/ryft_kernels/calls/struct.KernelDefinition.html#method.inline_pullback_for_accumulation
+
 ### Inputs That Several Grid Points Read
 
 Grid points can read the same element of an input in parallel, but they cannot all write its gradient. In an outer

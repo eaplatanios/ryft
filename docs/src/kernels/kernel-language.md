@@ -201,3 +201,5 @@ succeeds and the assertion checks its result.
   kernel for a GPU target, reuses one specialization across calls and compares alternative implementations.
 - The [cuTile example](https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/cutile.rs)
   runs a kernel on the host and on an NVIDIA GPU and compares the results.
+- [Inlining a Tile Pullback](using-kernels-in-programs.md#inlining-a-tile-pullback) shows how to differentiate one tile
+  at a time while an enclosing kernel visits the grid.
