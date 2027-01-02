@@ -3,6 +3,12 @@
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.4] - 2027-01-02
+
+### Changed
+
+- Updated the dependencies on `ryft-core`, `ryft-kernels`, `ryft-pjrt` and `ryft-xla`.
+
 ## [0.0.3] - 2027-01-01
 
 ### Changed

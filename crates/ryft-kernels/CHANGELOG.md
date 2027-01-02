@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.5] - 2027-01-02
+
 ### Added
 
 - Added `KernelDefinition::inline_pullback_for_accumulation` to compose tile pullbacks inside a kernel.

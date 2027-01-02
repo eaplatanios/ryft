@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.4] - 2027-01-02
+
 ### Added
 
 - Added `xla::Nvfp4Recipe::TransformerEngine`, which packs a `bf16` activation together with its Hadamard transform into
