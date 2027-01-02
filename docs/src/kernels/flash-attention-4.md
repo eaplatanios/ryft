@@ -3,7 +3,7 @@
 The [single-file tour][tour] derives gradients for a tile of grouped-query attention. The
 [benchmark][benchmark] runs the same causal definitions on B200 and DGX Spark. Use it to compare
 three ways of computing the gradients, to measure a complete forward and backward pass, or to
-try batches with padding on B200.
+try batches with padding on B200. See the [timings for both GPUs](#derived-gradients-on-b200-and-dgx-spark).
 
 ## Inspect the Programs Without a GPU
 
@@ -387,10 +387,59 @@ Also run the library tests with filters `attention::preprocess::tests::test_prog
 `attention::postprocess::tests::test_query_program_registers`. For the benchmark, append
 `-- --ignored --test-threads=1 registers test_run_case`.
 
+## Derived Gradients on B200 and DGX Spark
+
+We measured one causal sequence with 32 query heads, 8 key/value heads and 128 channels.
+Each cell gives **Ryft / FlashAttention-4** in microseconds. Backward includes initialization,
+all helper kernels, conversions and the gaps between launches. The total covers a single graph
+replay. It excludes compilation, capture and transfers to and from the host.
+
+| GPU | Tokens | Forward (µs) | Backward (µs) | Total (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| B200 | 2,048 | 30.59 / 32.25 | 145.60 / 150.62 | 176.12 / 182.90 |
+| B200 | 8,192 | 422.59 / 428.79 | 1,361.40 / 1,370.24 | 1,783.89 / 1,798.89 |
+| B200 | 32,768 | 6,787 / 6,779 | 18,307 / 18,449 | 25,062 / 25,226 |
+| DGX Spark | 2,048 | 407 / 418 | 1,592 / 1,903 | 1,999 / 2,322 |
+| DGX Spark | 8,192 | 5,476 / 5,920 | 18,628 / 21,470 | 24,240 / 27,389 |
+| DGX Spark | 32,768 | 89,409 / 97,542 | 271,755 / 303,672 | 361,330 / 401,264 |
+
+On DGX Spark, Ryft took 13.9%, 11.5% and 10.0% less time in total. Most of the savings
+came from the backward pass. On B200, Ryft took 3.7% less time at 2,048 tokens and 0.8%
+less at 8,192. The latter is a small lead in two rounds. The largest difference between
+the two reference runs within a round at that length was 0.33%.
+
+At 32,768 tokens on B200 we call it a **tie**. The 0.65% difference in total time fell
+within the 0.71% variation between two FlashAttention-4 runs. Ryft's forward kernel was
+slightly slower at that length.
+
+### What We Compared
+
+- Ryft used `FORMULAS=derived` and the schedules in `3c9e631e0` with the benchmark renamed
+  as in `78744a153`.
+  For each shape, the assembled kernel images matched those of the original example at
+  `919a648d6` byte for byte. Small timing differences between those two builds therefore
+  tell us about run-to-run variation.
+- On B200 we ran FlashAttention-4 4.0.0b45 through PyTorch 2.16.0+cu132 and CuTe DSL 4.9.0.
+  Each length used a separate B200, with all comparisons for that length on the same GPU.
+  Ryft used `ptxas` 13.2.51 and the driver was 595.91.07.
+- On DGX Spark we replayed FlashAttention-4 4.0.0b45 kernels and launch parameters captured
+  for the GB10 (48 SMs, `sm_121a`). We ran the graph on the Spark using a CUDA driver launcher.
+  This measures the captured kernels. We did not run the Python package on Spark.
+  Ryft used `ptxas` 13.5.37 and the driver was 580.173.02.
+- The [process measurements][measurements] list one row per process. We ran FlashAttention-4
+  (`fa4`), Ryft (`current`), FlashAttention-4 again (`fa4b`) and the original example (`before`),
+  then reversed that order in the second round. One B200 process at 8,192 tokens had a 0.68 ms
+  pause. We repeated the whole round. The table shows medians of the two Ryft and four reference
+  process medians for each length.
+- Each process saved O, dQ, dK and dV for every token and channel of the first and last groups
+  of heads. The largest relative L2 error across these samples was below 0.25% against an FP64
+  calculation stored in FP32. Every sampled value was within `0.015625 + 0.03125 × abs(reference)`
+  of that round's `fa4` result. The device tests above check full arrays on separate fixtures.
+
 ## Earlier Measurements
 
 These measurements come from the original PTX attention example, before the schedules moved
-into Ryft. They provide a baseline for a fresh comparison. A ratio below one means the Ryft
+into Ryft. A ratio below one means the Ryft
 pass took less time. Each pair gives the handwritten and derived times divided by the
 FlashAttention-4 4.0.0b45 time with a causal mask on B200. The figures use the median of
 12 processes with `ptxas` 13.4.92.
@@ -415,6 +464,7 @@ On DGX Spark, both passes together took 0.86, 0.88 and 0.90 of the time of Flash
 [tour]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/flash_attention_4.rs
 [gram]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/ptx_matrix_product.rs
 [benchmark]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/benchmarks/flash_attention_4/main.rs
+[measurements]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/benchmarks/flash_attention_4/measurements.csv
 [reference]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/benchmarks/flash_attention_4/reference.py
 [trace]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/benchmarks/flash_attention_4/trace.py
 [protocol]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/benchmarks/flash_attention_4/benchmark.rs
