@@ -66,6 +66,9 @@
 //! The caller writes files larger than [`CONCURRENT_WRITE_BYTE_LIMIT`] directly. With a finite write budget, splits
 //! across inner dimensions, compression or indexed shards, the caller writes one storage object at a time.
 //!
+//! A distributed save to an object store uses the same number of threads in each process. Each thread streams one shard
+//! at a time. [Memory limits](ryft_core::MemoryLimits) for writes or downloads select the calling thread.
+//!
 //! During a distributed save, processes can fill disjoint ranges of a plain chunk on a shared file system. Object
 //! stores, compression and indexed shards require one writer per storage object. Processes stage tiles that cross
 //! ownership boundaries and take turns assembling the final objects. The primary writes the metadata.
@@ -126,6 +129,7 @@ use std::fmt::Write;
 use std::io::SeekFrom;
 use std::iter::once;
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, Builder};
@@ -170,6 +174,10 @@ pub const CONCURRENT_WRITE_BYTE_LIMIT: usize = 8 << 20;
 /// Default number of threads that can write [`ZarrFormat`] files at once, including the caller. Workers spend most
 /// of their time waiting for storage, so this limit is independent of the processor's core count.
 pub const DEFAULT_WRITE_CONCURRENCY: usize = 32;
+
+/// Largest number of chunks of an array that a read fetches from an object store at once. Each one needs a buffer for
+/// the requested part of its chunk.
+const READ_CONCURRENCY: usize = 16;
 
 /// Minimum length of a non-final multipart upload part on stores such as S3.
 const MINIMUM_PART_BYTES: usize = 5 << 20;
@@ -452,7 +460,7 @@ impl ZarrFormat {
                 layout.write_metadata(directory)?;
             }
         }
-        self.writer(directory, layouts, shared)
+        self.writer(directory, Arc::new(layouts), shared)
     }
 
     /// Initializes a writer for the prepared layouts. All arrays share the compression level, so the writer can reuse
@@ -460,10 +468,11 @@ impl ZarrFormat {
     fn writer(
         &self,
         directory: &FileSystemPath,
-        layouts: Vec<ZarrArrayLayout>,
+        layouts: Arc<Vec<ZarrArrayLayout>>,
         shared: bool,
     ) -> Result<ZarrShardWriter, CheckpointError> {
         Ok(ZarrShardWriter {
+            format: self.clone(),
             directory: directory.clone(),
             layouts,
             shared,
@@ -514,7 +523,7 @@ impl ArrayFormat for ZarrFormat {
                     || (layout.byte_count != 0 && layout.grid.chunk_byte_count > layout.byte_count)
             })
         {
-            let mut writer = self.writer(directory, layouts, false)?;
+            let mut writer = self.writer(directory, Arc::new(layouts), false)?;
             for (index, specification) in specifications.iter().enumerate() {
                 context.validate_not_canceled()?;
                 writer.layouts[index].write_metadata(directory)?;
@@ -832,11 +841,14 @@ impl ArrayCheckpoint for ZarrCheckpoint {
 /// Routes one process's tile ranges to chunk files, keeping only the current file open. Shared writers can return
 /// to a chunk while peers fill other columns. Sequential writers must finish a chunk before moving to the next.
 struct ZarrShardWriter {
+    /// Settings for additional writers.
+    format: ZarrFormat,
+
     /// Root of the Zarr group.
     directory: FileSystemPath,
 
-    /// Layout of each array in specification order.
-    layouts: Vec<ZarrArrayLayout>,
+    /// Layout of each array in specification order. All writers of a process share them.
+    layouts: Arc<Vec<ZarrArrayLayout>>,
 
     /// Whether processes can write disjoint ranges of the same file.
     shared: bool,
@@ -901,6 +913,17 @@ impl ShardWriter for ZarrShardWriter {
             let part = available.div_ceil(2).min(maximum);
             encoding.write_bytes + if maximum >= MINIMUM_PART_BYTES { part.max(MINIMUM_PART_BYTES) } else { part }
         })
+    }
+
+    fn additional_writers(&self) -> Result<Vec<Box<dyn ShardWriter + Send>>, CheckpointError> {
+        // On a shared file system, several tiles can belong to one file.
+        let count = if self.shared { 0 } else { self.format.write_concurrency - 1 };
+        (0..count)
+            .map(|_| {
+                let writer = self.format.writer(&self.directory, self.layouts.clone(), self.shared)?;
+                Ok(Box::new(writer) as Box<dyn ShardWriter + Send>)
+            })
+            .collect()
     }
 
     fn write_at(&mut self, index: usize, mut offset: u64, mut bytes: &[u8]) -> Result<(), CheckpointError> {
@@ -1446,20 +1469,92 @@ impl ZarrArrayStorage {
         bytes: &mut [u8],
     ) -> Result<(), CheckpointError> {
         let shape = array.shape();
+        let context = self.node.context();
+        let is_concurrent = !self.node.filesystem().supports_shared_writes()
+            && MemoryBudget::Read.limit(context) == usize::MAX
+            && MemoryBudget::Read.capacity(context) == usize::MAX;
+        let mut spans = Vec::new();
         loop {
             // A preceding run that overlaps the request has already filled these bytes.
             if span.previous_end <= range.start {
-                let path = self.grid.path(&self.node, shape, self.separator, span.chunk);
-                self.grid.read_chunk(&path, 0, shape, &range, span, bytes)?;
+                if is_concurrent {
+                    spans.push(span);
+                } else {
+                    let path = self.grid.path(&self.node, shape, self.separator, span.chunk);
+                    self.grid.read_chunk(&path, 0, shape, &range, span, bytes)?;
+                }
             }
 
             let start = span.start + span.length;
             if start == range.end {
-                return Ok(());
+                break;
             }
 
             span = self.grid.span(shape, start, range.end);
         }
+
+        if let [span] = spans[..] {
+            let path = self.grid.path(&self.node, shape, self.separator, span.chunk);
+            return self.grid.read_chunk(&path, 0, shape, &range, span, bytes);
+        }
+
+        self.read_chunks(shape, &range, &spans, bytes)
+    }
+
+    /// Reads several chunks at once, each starting with one of `spans`. Object stores answer many requests at the same
+    /// time, and each of them is much slower than the network. The caller copies the rows to their logical positions.
+    fn read_chunks(
+        &self,
+        shape: &[usize],
+        range: &Range<u64>,
+        spans: &[ZarrSpan],
+        bytes: &mut [u8],
+    ) -> Result<(), CheckpointError> {
+        let next = AtomicUsize::new(0);
+        let capacity = bytes.len();
+        let (sender, receiver) = sync_channel(0);
+        thread::scope(|scope| {
+            // An early return drops the receiver, which stops the threads after their current request.
+            let receiver = receiver;
+            for _ in 0..READ_CONCURRENCY.min(spans.len()) {
+                let sender = sender.clone();
+                let next = &next;
+                let run = move || {
+                    while let Some(&span) = spans.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let path = self.grid.path(&self.node, shape, self.separator, span.chunk);
+                        let mut following = Some(span);
+                        while let Some(first) = following {
+                            let run = self.grid.combined_run(shape, range, first, capacity);
+                            following = (run.next < range.end).then(|| self.grid.span(shape, run.next, range.end));
+                            let data = path
+                                .context()
+                                .validate_not_canceled()
+                                .and_then(|()| path.read_range(first.offset..run.offset + run.length));
+                            let is_failure = data.is_err();
+                            if sender.send((first, run, data)).is_err() || is_failure {
+                                return;
+                            }
+                        }
+                    }
+                };
+                Builder::new().name("ryft-checkpoint-zarr-read".to_string()).spawn_scoped(scope, run).map_err(
+                    |error| {
+                        CheckpointError::FileSystem(FileSystemError::Io {
+                            path: self.node.to_string(),
+                            message: error.to_string(),
+                        })
+                    },
+                )?;
+            }
+
+            // The loop ends once all threads have dropped their senders.
+            drop(sender);
+            for (first, last, data) in &receiver {
+                self.grid.copy_rows(shape, range, first, last, &data?, bytes);
+            }
+
+            Ok(())
+        })
     }
 }
 
@@ -2051,16 +2146,7 @@ impl ZarrGrid {
         let combine = MemoryBudget::Read.capacity(context) == usize::MAX;
         loop {
             context.validate_not_canceled()?;
-            let mut last = first;
-            let mut length = first.length as usize;
-            while combine && last.next < range.end {
-                let next = self.span(shape, last.next, range.end);
-                length += next.length as usize;
-                if !read_fits(next.offset + next.length - first.offset, length, bytes.len()) {
-                    break;
-                }
-                last = next;
-            }
+            let last = if combine { self.combined_run(shape, range, first, bytes.len()) } else { first };
 
             if first.start == last.start {
                 path.read_range_into(base + first.offset, &mut bytes[first.destination(range.start)])?;
@@ -2070,15 +2156,7 @@ impl ZarrGrid {
                 // Count the whole read, including gaps between rows, until the last row reaches its destination.
                 let _reservation = MemoryBudget::Read.reserve(context, (end - first.offset) as usize)?;
                 let data = path.read_range(base + first.offset..base + end)?;
-                let mut span = first;
-                loop {
-                    let source = (span.offset - first.offset) as usize;
-                    bytes[span.destination(range.start)].copy_from_slice(&data[source..source + span.length as usize]);
-                    if span.start == last.start {
-                        break;
-                    }
-                    span = self.span(shape, span.next, range.end);
-                }
+                self.copy_rows(shape, range, first, last, &data, bytes);
             }
 
             if last.next >= range.end {
@@ -2086,6 +2164,43 @@ impl ZarrGrid {
             }
 
             first = self.span(shape, last.next, range.end);
+        }
+    }
+
+    /// Returns the last row of a chunk that one read of at most `capacity` bytes can fetch together with `first`.
+    fn combined_run(&self, shape: &[usize], range: &Range<u64>, first: ZarrSpan, capacity: usize) -> ZarrSpan {
+        let mut last = first;
+        let mut length = first.length as usize;
+        while last.next < range.end {
+            let next = self.span(shape, last.next, range.end);
+            length += next.length as usize;
+            if !read_fits(next.offset + next.length - first.offset, length, capacity) {
+                break;
+            }
+            last = next;
+        }
+        last
+    }
+
+    /// Copies the rows of a chunk from `first` to `last` to their logical positions in `bytes`. The `data` starts with
+    /// the first row and includes the gaps between rows.
+    fn copy_rows(
+        &self,
+        shape: &[usize],
+        range: &Range<u64>,
+        first: ZarrSpan,
+        last: ZarrSpan,
+        data: &[u8],
+        bytes: &mut [u8],
+    ) {
+        let mut span = first;
+        loop {
+            let source = (span.offset - first.offset) as usize;
+            bytes[span.destination(range.start)].copy_from_slice(&data[source..source + span.length as usize]);
+            if span.start == last.start {
+                return;
+            }
+            span = self.span(shape, span.next, range.end);
         }
     }
 }
@@ -3458,6 +3573,30 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "object-store")]
+    #[test]
+    fn test_zarr_checkpoint_read_bytes_object_store() {
+        // Both dimensions are split, and there are more chunks than threads. The last ones have padding.
+        let directory = test_object_store_root();
+        let values = (0..9 * 11).collect::<Vec<u8>>();
+        let array = Array::matrix(9, 11, values.clone()).unwrap();
+        assert_eq!(write(ZarrFormat::new().with_chunk_shape("a", [2, 3]), &directory, &[("a", array)]), Ok(()));
+        let checkpoint = ZarrCheckpoint::open(&directory).unwrap();
+        for range in [0..99, 1..98, 5..40, 22..44, 10..13, 7..8] {
+            let expected = values[range.start as usize..range.end as usize].to_vec();
+            assert_eq!(checkpoint.read_bytes("a", range), Ok(expected));
+        }
+
+        // A failed request must stop the other threads instead of leaving them waiting for the caller.
+        let path = directory.join("a/c/2/1");
+        assert_eq!(path.remove(), Ok(()));
+        assert!(matches!(
+            checkpoint.read_bytes("a", 0..99),
+            Err(CheckpointError::FileSystem(FileSystemError::Io { path: missing, .. })) if missing == path.to_string(),
+        ));
+        assert_eq!(checkpoint.read_bytes("a", 0..22), Ok(values[..22].to_vec()));
+    }
+
     #[test]
     fn test_zarr_checkpoint_read_bytes_indexed() {
         let temporary = tempfile::tempdir().unwrap();
@@ -3631,6 +3770,45 @@ mod tests {
         // Hold the padded object, inner chunk and index while measuring the remaining upload space.
         let _encoding = MemoryBudget::Write.reserve(&context, (17 << 20) + 260).unwrap();
         assert_eq!(MemoryBudget::Write.limit(&context), MINIMUM_PART_BYTES);
+    }
+
+    #[test]
+    fn test_zarr_shard_writer_additional_writers() {
+        // Processes and threads can write to the same file on a local disk, so one writer is enough there.
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = FileSystemPath::from(temporary.path());
+        let format = ZarrFormat::new().with_chunk_shape("a", [2]).with_write_concurrency(3);
+        let arrays = [ArrayDescriptor::new("a", DataType::U8, [4], 0..4)];
+        let writer = format.shard_writer(&directory, &arrays, &|_| None, true).unwrap().unwrap();
+        assert!(writer.additional_writers().unwrap().is_empty());
+    }
+
+    #[cfg(feature = "object-store")]
+    #[test]
+    fn test_zarr_shard_writer_additional_writers_object_store() {
+        let directory = test_object_store_root();
+        let format = ZarrFormat::new().with_chunk_shape("a", [2]);
+        #[cfg(feature = "zstd")]
+        let format = format.with_zstd(1);
+        let arrays = [ArrayDescriptor::new("a", DataType::U8, [4], 0..4)];
+        let sequential = format.clone().with_write_concurrency(1);
+        let writer = sequential.shard_writer(&directory, &arrays, &|_| None, true).unwrap().unwrap();
+        assert!(writer.additional_writers().unwrap().is_empty());
+
+        // Each writer keeps its own open chunk, so the writes of two chunks can alternate.
+        let format = format.with_write_concurrency(3);
+        let mut first = format.shard_writer(&directory, &arrays, &|_| None, true).unwrap().unwrap();
+        let mut writers = first.additional_writers().unwrap();
+        assert_eq!(writers.len(), 2);
+        let mut second = writers.pop().unwrap();
+        assert_eq!(second.chunk_shape(0), Some([2].as_slice()));
+        assert_eq!(first.write_at(0, 0, &[1]), Ok(()));
+        assert_eq!(second.write_at(0, 2, &[3]), Ok(()));
+        assert_eq!(first.write_at(0, 1, &[2]), Ok(()));
+        assert_eq!(second.write_at(0, 3, &[4]), Ok(()));
+        assert_eq!(first.finish(), Ok(()));
+        assert_eq!(second.finish(), Ok(()));
+        assert_eq!(ZarrCheckpoint::open(&directory).unwrap().read_bytes("a", 0..4), Ok(vec![1, 2, 3, 4]));
     }
 
     #[test]
