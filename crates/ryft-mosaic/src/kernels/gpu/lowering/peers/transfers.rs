@@ -52,7 +52,7 @@ pub(super) fn multimem_access(transfer: &PeerTransfer, ranks: usize) -> Option<&
 
     let integer = matches!(source.data_type(), DataType::I32 | DataType::U32 | DataType::I64 | DataType::U64);
     let access = match transfer.reduction() {
-        // XLA maps only outputs symmetrically.
+        // Inputs keep ordinary addresses even with a symmetric mapping, which only avoids the exchange of addresses.
         Some(_) if integer && matches!(source.buffer(), PeerBuffer::Output(_)) => source,
         None if integer
             || matches!(source.data_type(), DataType::F32 | DataType::F64)
@@ -128,17 +128,19 @@ impl<'c, 't> PeerMemory<'c, 't> {
         block: &mut DetachedBlock<'c, 't>,
         rank: KernelValue<'c, 't>,
         globals: &[KernelValue<'c, 't>],
+        inputs: &[usize],
         outputs: &[usize],
     ) -> Result<(), Error> {
         let location = lowering.location;
         let owner = append(block, arith::index_castui(rank, lowering.mlir_context.index_type(), location)?)?;
         // The ordinary arguments omit the counter input. Its local memref follows all the ordinary outputs.
         let counters = (self.counters, *globals.last().unwrap());
-        let buffers = outputs.iter().map(|&output| {
+        let inputs = inputs.iter().map(|&input| (input, globals[input]));
+        let outputs = outputs.iter().map(|&output| {
             let buffer = self.counters + output;
             (buffer + 1, globals[buffer])
         });
-        for (slot, argument) in buffers.chain([counters]) {
+        for (slot, argument) in inputs.chain(outputs).chain([counters]) {
             let allocation = self.address_on(lowering, block, slot, owner)?;
             let pointer = append(block, memref::extract_aligned_pointer_as_index(argument, location)?)?;
             let word = lowering.mlir_context.signless_integer_type(64);

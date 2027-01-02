@@ -39,6 +39,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The errors for WGMMA and native `NVFP4` products now name either the compute capability or the number of threads,
   instead of both. Those for dynamic grids and register limits name either the compute capability or the PTX version.
 - A rejected kernel no longer reports its native instructions as applied.
+- With `MosaicGpuCustomCallAdapter::bind_multimem_peers` on more than two devices, the devices now read each other's
+  inputs of up to 32 MiB from collective memory if they share no other buffer outside of it. XLA first copies inputs of
+  the program there, which takes less time than exchanging their addresses in every call. On eight B200s, a call of a
+  direct reduce-scatter with inputs of 4.5 MiB takes about 31 µs less (10%).
 - The configuration key of the compiler now covers every source file that affects generated code. Existing compiled
   kernels and tuning results are therefore invalidated once.
 - Kernels with `Mma::Wgmma` products now defer element-wise operations to their consumers, which usually lowers their

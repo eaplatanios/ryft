@@ -445,16 +445,17 @@ peer outputs to its successor, wrapping at the ends. A single block can run sign
 after the kernel body and at each `ExplicitKernel::exchange`. For a grid of independent blocks, run the body first
 without exchange points. The last block to finish performs the remaining steps for its device.
 
-For example, a collective matrix product can send its left input to the next device while multiplying by the local right
-input. Write the tile into a peer output and call `kernel.exchange(&[tile], &[tile])?` once. Each rank signals its
+For example, a collective matrix product can send its left input to the next device while multiplying by the local
+right input. Write the tile into a peer output and call `kernel.exchange(&[tile], &[tile])?` once. Each rank signals its
 successor and waits for its predecessor. The second product then reads the incoming tile directly from local memory.
 This uses one output buffer per device. The verifier rules out further writes to that buffer and any transfer step
 involving it.
 
 On CUDA systems with multicast memory, `MosaicGpuCustomCallAdapter::bind_multimem_peers` lets a single instruction
 store to every device or reduce integers across all devices. XLA allocates the affected outputs in collective memory.
-Floating-point reductions retain mesh order. To move data with XLA collectives instead, use
-[`KernelStagingContext::stage_peer_protocol`][xla-staging].
+If more than two devices otherwise share only inputs of at most 32 MiB, XLA also places these inputs there, so that
+every call can reuse the addresses. Floating-point reductions retain mesh order. To move data with XLA collectives
+instead, use [`KernelStagingContext::stage_peer_protocol`][xla-staging].
 
 `bind_peers` and `bind_multimem_peers` also accept devices of several processes if NVLink connects them, as within one
 machine. A device can then only access the outputs of the other devices, and the system needs multicast memory. Devices

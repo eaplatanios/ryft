@@ -64,7 +64,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ryft_core::{ArrayType, AtomId, DataType, EffectClass};
+use ryft_core::{ArrayAddressing, ArrayType, AtomId, DataType, EffectClass};
 use ryft_kernels::{
     KernelCallOperation, KernelExtension, KernelSchedule, PeerBinding, PeerBuffer, PeerProtocol, PeerSignal, PeerStep,
     PeerTransfer, VerifiedKernel,
@@ -84,6 +84,10 @@ mod transfers;
 /// device. One row of addresses per physical buffer follows, with the rank varying fastest. If any output is symmetric,
 /// a last row holds the multicast address of every buffer.
 const HEADER_WORDS: usize = 4;
+
+/// Maximum total size of the inputs that [`PeerPlan::with_symmetric_inputs`] maps. On four and eight B200s, copying this
+/// much took clearly less time than exchanging addresses. At 64 MiB, the copy no longer saved time on four.
+const MAXIMUM_SYMMETRIC_INPUT_BYTES: usize = 32 << 20;
 
 /// LLVM dialect encoding of the relaxed `AtomicOrdering`, which LLVM calls monotonic.
 const RELAXED: i64 = 2;
@@ -112,6 +116,10 @@ pub(crate) struct PeerPlan {
     /// A symmetric mapping of the counters and the listed ordinary results. An empty list
     /// requests only symmetric counters. With no mapping the counters use ordinary peer addresses.
     symmetric_outputs: Option<Arc<[usize]>>,
+
+    /// Input slots with a symmetric mapping, which requires one of the counters as well. See
+    /// [`Self::with_symmetric_inputs`].
+    symmetric_inputs: Arc<[usize]>,
 
     /// Steps of every participating device, indexed by rank.
     programs: Arc<[Program]>,
@@ -360,6 +368,7 @@ impl PeerPlan {
             source: source_hash(&kernel.definition().verify()?)?,
             bindings: kernel.peers().into(),
             symmetric_outputs: None,
+            symmetric_inputs: Arc::default(),
             programs: programs.into(),
             semaphores: count,
             blocks: kernel.definition().operation().grid().parallel_count().unwrap_or(0),
@@ -367,7 +376,7 @@ impl PeerPlan {
     }
 
     /// Requests a symmetric mapping of the counters and any eligible ordinary results.
-    /// A direct equal-shard reduction can multicast its final arrival without moving the inputs.
+    /// A direct equal-shard reduction can multicast its final arrival even without a symmetric result.
     ///
     /// # Errors
     ///
@@ -388,6 +397,39 @@ impl PeerPlan {
 
         self.symmetric_outputs = Some(outputs.into());
         Ok(self)
+    }
+
+    /// Adds a symmetric mapping of the inputs that other ranks read to a plan with symmetric counters and more than two
+    /// ranks, unless a rank still needs the ordinary address of another buffer on a peer or the inputs exceed
+    /// [`MAXIMUM_SYMMETRIC_INPUT_BYTES`].
+    ///
+    /// XLA exchanges ordinary peer addresses between the ranks in every call but reuses symmetric ones. For an input of
+    /// the whole program, it first inserts a copy to collective memory. Without any ordinary peer address, a call skips
+    /// the exchange, which takes longer than the copy of a small input. Between two B200s, the copy did not save time.
+    pub(crate) fn with_symmetric_inputs(mut self, operation: &KernelCallOperation) -> Self {
+        let slots = operation.parameter_slots().collect::<Vec<_>>();
+        let parameters = (0..slots.len()).collect::<Vec<_>>();
+        let peers = self.peer_buffers(&parameters, slots.len());
+        let types = operation.parameter_input_types().collect::<Vec<_>>();
+        let mut inputs = Vec::new();
+        let mut bytes = 0;
+        for (slots, _) in slots.into_iter().zip(peers).filter(|&(_, peer)| peer) {
+            match slots {
+                (_, Some(output)) if self.symmetric_outputs().contains(&output) => {}
+                (Some(input), None) => {
+                    let width = ArrayAddressing::element_byte_width_for_data_type(types[input].data_type());
+                    bytes += types[input].element_count().unwrap().unwrap() * width;
+                    inputs.push(input);
+                }
+                _ => return self,
+            }
+        }
+
+        if self.programs.len() > 2 && bytes <= MAXIMUM_SYMMETRIC_INPUT_BYTES {
+            self.symmetric_inputs = inputs.into();
+        }
+
+        self
     }
 
     /// Requests a symmetric mapping of the counters and of every ordinary result that another rank can access, which
@@ -452,6 +494,11 @@ impl PeerPlan {
     /// Result slots that need symmetric allocation, before the adapter appends the private counters.
     pub(crate) fn symmetric_outputs(&self) -> &[usize] {
         self.symmetric_outputs.as_deref().unwrap_or_default()
+    }
+
+    /// Input slots that need symmetric allocation.
+    pub(crate) fn symmetric_inputs(&self) -> &[usize] {
+        &self.symmetric_inputs
     }
 
     /// Number of participating devices in manual mesh order.
@@ -611,7 +658,7 @@ impl PeerPlan {
         // even when shared transfers use ordinary addresses. A multicast signal still needs an alias fence.
         let shared = self.blocks == 1 && blocks > 1;
         if self.symmetric_counters() {
-            memory.map_buffers(lowering, block, rank, arguments, self.symmetric_outputs())?;
+            memory.map_buffers(lowering, block, rank, arguments, &self.symmetric_inputs, self.symmetric_outputs())?;
         }
 
         memory.multicast = !self.symmetric_outputs().is_empty() && !self.multimem_outputs(shared).is_empty();
@@ -1993,6 +2040,51 @@ mod tests {
     }
 
     #[test]
+    fn test_peer_plan_with_symmetric_inputs() {
+        /// Checks the symmetric inputs of a plan in which each rank adds its part of all inputs and sends a few elements
+        /// to all ranks. With `store`, it also sends some through an ordinary address.
+        fn check<const N: usize>(elements: usize, store: bool, expected: &[usize]) {
+            let received = [elements, 4 * N, 4];
+            let (kernel, _) = transfer_kernel(N * elements, &received[..if store { 3 } else { 2 }], false);
+            let kernel = PeerKernel::new_with_ranks(kernel.definition().clone(), vec![], N).unwrap();
+            let window = PeerWindow::new;
+            let steps: [_; N] = std::array::from_fn(|rank| {
+                let (source, destination, reduction) = (window(1, rank * elements), window(2, 0), PeerReduction::Sum);
+                let mut steps = vec![
+                    PeerStep::LoadReduce { source, destination, elements, reduction },
+                    PeerStep::MulticastStore { source: window(1, 0), destination: window(3, 4 * rank), elements: 4 },
+                ];
+                if store {
+                    let (source, destination) = (window(1, 0), window(4, 0));
+                    steps.push(PeerStep::Store { rank: (rank + 1) % N, source, destination, elements: 4 });
+                }
+
+                steps.extend([
+                    PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 1 }]),
+                    PeerStep::Run,
+                    PeerStep::Wait { semaphore: 0, count: N as u32 },
+                    PeerStep::Run,
+                ]);
+                steps
+            });
+
+            let mesh = mesh(N);
+            let protocol = kernel.verify_protocol(&mesh, steps.each_ref().map(|steps| steps.as_slice())).unwrap();
+            let plan = PeerPlan::new(&protocol).unwrap().with_multimem(&Target::new(10, 0).unwrap()).unwrap();
+            let plan = plan.with_symmetric_inputs(kernel.definition().operation());
+            assert_eq!((plan.symmetric_inputs(), plan.symmetric_outputs()), (expected, &[1][..]));
+        }
+
+        // The input of the first case has exactly the maximum size, and that of the second one is larger.
+        let elements = MAXIMUM_SYMMETRIC_INPUT_BYTES / 16;
+        check::<4>(elements, false, &[1]);
+        check::<4>(elements + 4, false, &[]);
+        check::<4>(16, true, &[]);
+        check::<3>(16, false, &[1]);
+        check::<2>(16, false, &[]);
+    }
+
+    #[test]
     fn test_peer_plan_reorder() {
         let projection = double_projection_definition(16, 16);
         let body = projection.body().map_operations(|operation| Ok(operation.clone().with_extension())).unwrap();
@@ -2667,7 +2759,7 @@ mod tests {
         let symmetric = ordinary.clone().with_multimem(&target).unwrap();
         assert_eq!(symmetric.symmetric_outputs(), [0, 1]);
 
-        // Counts the uses of the offsets of symmetric outputs, the alias fences and the multicast stores.
+        // Counts the uses of the offsets of symmetric buffers, the alias fences and the multicast stores.
         let context = Context::new();
         let compile = |kernel: &PeerKernel<GpuOperation>, options: &Options, plan: &PeerPlan, workers| {
             let verified = kernel.definition().verify().unwrap();
@@ -2682,9 +2774,10 @@ mod tests {
                 .map(|operation| operation.result(0).unwrap().as_ref())
                 .collect::<Vec<_>>();
 
-            // The last offset belongs to the counters. Count only uses of the ordinary outputs.
-            assert_eq!(offsets.len(), plan.symmetric_outputs().len() + usize::from(plan.symmetric_counters()));
-            let offsets = &offsets[..plan.symmetric_outputs().len()];
+            // The last offset belongs to the counters. Count only uses of the ordinary inputs and outputs.
+            let buffers = plan.symmetric_inputs().len() + plan.symmetric_outputs().len();
+            assert_eq!(offsets.len(), buffers + usize::from(plan.symmetric_counters()));
+            let offsets = &offsets[..buffers];
             let uses = operations
                 .iter()
                 .filter(|operation| operation.operand_values().any(|value| offsets.contains(&value.unwrap())))
@@ -2738,6 +2831,12 @@ mod tests {
 
         let blocks = "16 blocks to store 65536 and load 65536 bytes before the body";
         let expected = ([3, 4, 2], KernelSetting::Applied(blocks.into()));
+        assert_eq!(compile(&kernel, &options, &mixed, 148), expected);
+
+        // The address of a symmetric input also includes its offset, for the two sources of each reduction and for the
+        // source of each multicast. It needs no more fences or multicasts.
+        let mixed = PeerPlan { symmetric_inputs: [1].into(), ..mixed };
+        let expected = ([9, 4, 2], KernelSetting::Applied(blocks.into()));
         assert_eq!(compile(&kernel, &options, &mixed, 148), expected);
     }
 
@@ -4188,11 +4287,71 @@ mod tests {
                 MosaicGpuCustomCallAdapter::bind_peers(&protocol, target.clone(), options.clone(), schedule).unwrap();
             check_binding(&session, &protocol, native, &types, &cases);
 
-            // Only the output of the multicast can be symmetric. A reduction of inputs needs ordinary addresses.
+            // Only the output of the multicast can use `multimem`, not the reduction of inputs.
             let native = MosaicGpuCustomCallAdapter::bind_multimem_peers(&protocol, target, options, schedule);
             assert_eq!(native.is_ok(), reduction.is_none());
             if let Ok(native) = native {
                 check_binding(&session, &protocol, native, &types, &cases);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires four peer-connected B200 GPUs and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_bind_multimem_peers_input_reduction_gpu() {
+        let session = gpu_session();
+        let (mesh, sharding) = vector_mesh(&session, 4);
+        let elements = 1 << 14;
+        let parameters =
+            [(4 * elements, KernelParameterAccess::ReadOnly), (elements, KernelParameterAccess::WriteOnly)].map(
+                |(elements, access)| {
+                    KernelParameter::whole_array(ArrayType::new_static(DataType::U32, [elements]), access).unwrap()
+                },
+            );
+        let operation = KernelCallOperation::new(Grid::empty(), parameters.to_vec()).unwrap();
+        let launch = Launch::new(128).unwrap();
+        let (definition, choice) =
+            ExplicitKernel::trace(operation, launch, |kernel, references, _| kernel.exchange(&[], &[&references[1]]))
+                .unwrap();
+        let kernel = PeerKernel::new_with_ranks(definition, vec![], 4).unwrap();
+        let steps = [0, 1, 2, 3].map(|rank| {
+            let (source, destination) = (PeerWindow::new(0, rank * elements), PeerWindow::new(1, 0));
+            let reduction = PeerReduction::Sum;
+            [PeerStep::LoadReduce { source, destination, elements, reduction }, PeerStep::Run, PeerStep::Run]
+        });
+        let protocol = kernel.verify_protocol(&mesh, steps.each_ref().map(|steps| steps.as_slice())).unwrap();
+        let native = MosaicGpuCustomCallAdapter::bind_multimem_peers(
+            &protocol,
+            Target::new(10, 0).unwrap(),
+            Options::default().with_launch(launch).with_loop_schedule(choice),
+            KernelSchedule::default(),
+        )
+        .unwrap();
+
+        // XLA copies an input of the program to collective memory. It computes the doubled input there directly.
+        let types = [ArrayType::new_static(DataType::U32, [16 * elements]).with_sharding(sharding).unwrap()];
+        for factor in [1, 2] {
+            let compiled = compile_body(&session, &mesh, native.binding().clone(), &types, 1, |mut inputs| {
+                if factor == 2 {
+                    inputs[0] = inputs[0].add(&inputs[0])?;
+                }
+
+                stage_native(&native, inputs)
+            });
+
+            for salt in 0..3 {
+                let values = (0..16 * elements as u32).map(|index| 3 * index + salt).collect::<Vec<_>>();
+                let bytes = values.iter().copied().flat_map(u32::to_ne_bytes).collect::<Vec<_>>();
+                let array = XlaArray::from_host_buffer(&session, types[0].clone(), mesh.clone(), None, bytes).unwrap();
+                let outputs = compiled.executable().execute(&session, vec![XlaValue::Array(array)]).unwrap();
+                let [XlaValue::Array(output)] = outputs.as_slice() else { panic!("expected one array") };
+                for rank in 0..4 {
+                    let sums = (rank * elements..)
+                        .take(elements)
+                        .map(|index| factor * (0..4).map(|shard| values[index + 4 * shard * elements]).sum::<u32>());
+                    let bytes = output.device_shard(rank).unwrap().copy_to_host_bytes().unwrap();
+                    assert!(bytes == sums.flat_map(u32::to_ne_bytes).collect::<Vec<_>>(), "device {rank} differs");
+                }
             }
         }
     }

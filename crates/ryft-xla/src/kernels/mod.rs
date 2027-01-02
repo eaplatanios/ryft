@@ -301,6 +301,9 @@ const KERNEL_ATTRIBUTE_PREFIX: &str = "ryft.kernel.";
 /// Number of private U32 counters appended to each side of a native peer custom call during lowering.
 pub(crate) const PEER_COUNTERS_ATTRIBUTE: &str = "ryft.kernel.peer_counters";
 
+/// Increasing U64 indices of the native peer custom call inputs that XLA allocates in collective memory.
+pub(crate) const PEER_COLLECTIVE_INPUTS_ATTRIBUTE: &str = "ryft.kernel.peer_collective_inputs";
+
 /// Increasing U64 indices of the native peer custom call outputs that XLA allocates in collective memory.
 pub(crate) const PEER_COLLECTIVE_OUTPUTS_ATTRIBUTE: &str = "ryft.kernel.peer_collective_outputs";
 
